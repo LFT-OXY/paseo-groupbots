@@ -50,13 +50,55 @@ describe("web chat list measurements", () => {
     platform.OS = "ios";
     const observer = vi.fn();
     vi.stubGlobal("ResizeObserver", observer);
-    const { scrollWebListToEnd, watchWebListSize } = await import("../client/web");
+    const { scrollWebListToEnd, scrollWebListToOffset, readWebListScroll, scrollWebRowIntoView, watchWebListSize } = await import("../client/web");
     const list = { getScrollableNode: vi.fn(() => { throw new Error("native ref has no DOM node"); }) };
     const changed = vi.fn();
     scrollWebListToEnd(list);
+    scrollWebListToOffset(list, 120);
+    expect(readWebListScroll(list)).toBeNull();
+    expect(scrollWebRowIntoView(list, "e1")).toBe(false);
     watchWebListSize(list, changed)();
     expect(list.getScrollableNode).not.toHaveBeenCalled();
     expect(observer).not.toHaveBeenCalled();
     expect(changed).not.toHaveBeenCalled();
+  });
+
+  it("scrolls to offset, reads metrics, and locates rows by data-row-key on web", async () => {
+    const { scrollWebListToOffset, readWebListScroll, scrollWebRowIntoView } = await import("../client/web");
+    const scrollIntoView = vi.fn();
+    const node = {
+      scrollTop: 240,
+      scrollHeight: 1600,
+      clientHeight: 500,
+      firstElementChild: {},
+      scroll: vi.fn(),
+      querySelectorAll: () => [
+        { getAttribute: () => "e1", scrollIntoView },
+        { getAttribute: () => "e2", scrollIntoView: vi.fn() },
+      ],
+    };
+    const list = { getScrollableNode: () => node };
+    scrollWebListToOffset(list, -20);
+    scrollWebListToOffset(list, 360, true);
+    expect(node.scroll.mock.calls).toEqual([[{ top: 0, behavior: "instant" }], [{ top: 360, behavior: "smooth" }]]);
+    expect(readWebListScroll(list)).toEqual({ top: 240, height: 1600, viewport: 500 });
+    expect(scrollWebRowIntoView(list, "e1")).toBe(true);
+    expect(scrollIntoView).toHaveBeenCalledWith({ block: "center", behavior: "instant" });
+    expect(scrollWebRowIntoView(list, "missing")).toBe(false);
+  });
+
+  it("injects composer scrollbar-gutter style once on web", async () => {
+    const appended: Array<{ id: string; textContent: string | null }> = [];
+    vi.stubGlobal("document", {
+      getElementById: (id: string) => appended.find((node) => node.id === id) ?? null,
+      createElement: () => ({ id: "", textContent: null }),
+      head: { appendChild: (node: { id: string; textContent: string | null }) => appended.push(node) },
+    });
+    const { ensureComposerScrollbarStyle } = await import("../client/web");
+    ensureComposerScrollbarStyle();
+    ensureComposerScrollbarStyle();
+    expect(appended).toHaveLength(1);
+    expect(appended[0]!.textContent).toContain("scrollbar-gutter: stable");
+    expect(appended[0]!.textContent).toContain('data-pb-composer-input="true"');
   });
 });

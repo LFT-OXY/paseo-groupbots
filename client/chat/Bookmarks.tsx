@@ -4,12 +4,14 @@ import { Fragment, useEffect, useMemo, useRef, useState } from "react";
 import { bookmarkKey, setMessageBookmark, type MessageBookmark } from "../../shared/bookmarks";
 import { errorText } from "../native";
 import { useBotSettings } from "../useBotSettings";
+import { useI18n } from "../i18n";
 
 type Colors = PluginTheme["colors"];
 
 export function useMessageBookmarks(botId: string, hostId: string, chatId: string | null) {
   const { settings, commit } = useBotSettings();
   const toast = useToast();
+  const { bi } = useI18n();
   const pending = useRef(new Set<string>());
   const entries = settings.status === "ready" ? settings.values.bookmarks : undefined;
   const bookmarks = useMemo(() => (entries ?? []).filter((entry) => entry.botId === botId && entry.hostId === hostId), [entries, botId, hostId]);
@@ -20,7 +22,7 @@ export function useMessageBookmarks(botId: string, hostId: string, chatId: strin
     pending.current.add(key);
     try {
       const ok = await commit((values) => ({ ...values, bookmarks: setMessageBookmark(values.bookmarks ?? [], bookmark, saved) }));
-      if (ok) toast.show(saved ? "Message saved" : "Bookmark removed", { variant: "success" });
+      if (ok) toast.show(saved ? bi("Message saved", "已收藏消息") : bi("Bookmark removed", "已取消收藏"), { variant: "success" });
     } catch (error) { toast.error(errorText(error)); }
     finally { pending.current.delete(key); }
   };
@@ -28,22 +30,23 @@ export function useMessageBookmarks(botId: string, hostId: string, chatId: strin
 }
 
 export function BookmarksSheet({ botName, bookmarks, onOpen, onRemove, onClose }: { colors: Colors; botName: string; bookmarks: readonly MessageBookmark[]; onOpen(bookmark: MessageBookmark): void; onRemove(bookmark: MessageBookmark): void; onClose(): void }) {
+  const { bi } = useI18n();
   const [query, setQuery] = useState("");
   const [limit, setLimit] = useState(50);
   useEffect(() => setLimit(50), [query]);
   const search = query.trim().toLocaleLowerCase();
-  const shown = bookmarks.filter((entry) => !search || `${entry.chatTitle} ${entry.role === "user" ? "You" : botName}`.toLocaleLowerCase().includes(search));
-  return <Modal title={`Saved messages · ${botName}`} open onOpenChange={(open) => !open && onClose()}>
+  const shown = bookmarks.filter((entry) => !search || `${entry.chatTitle} ${entry.role === "user" ? bi("You", "你") : botName}`.toLocaleLowerCase().includes(search));
+  return <Modal title={bi("Saved messages · {bot}", "收藏的消息 · {bot}", { bot: botName })} open onOpenChange={(open) => !open && onClose()}>
     <Modal.Content>
-      <SettingsSection title="Saved messages" info="Bookmarks open the original message in its chat. They sync with this host and stay out of bot and team exports.">
+      <SettingsSection title={bi("Saved messages", "收藏的消息")} info={bi("Bookmarks open the original message in its chat. They sync with this host and stay out of bot and team exports.", "点击书签可定位回原会话消息。书签仅在当前宿主同步，不会包含在 Bot 或团队导出文件中。")}>
         <SettingsCard>
-          {bookmarks.length ? <SettingsInput label="Find saved chats" initialValue={query} onChangeText={setQuery} placeholder="Chat title or author" /> : null}
-          {!shown.length ? <SettingsRow label={search ? "No matches" : "No saved messages"} hint={search ? "No saved messages match this search." : "Use the bookmark icon beneath a message to save it here."} /> : null}
+          {bookmarks.length ? <SettingsInput label={bi("Find saved chats", "搜索收藏消息")} initialValue={query} onChangeText={setQuery} placeholder={bi("Chat title or author", "会话标题或发送者")} /> : null}
+          {!shown.length ? <SettingsRow label={search ? bi("No matches", "无匹配结果") : bi("No saved messages", "暂无收藏消息")} hint={search ? bi("No saved messages match this search.", "没有符合条件的收藏消息。") : bi("Use the bookmark icon beneath a message to save it here.", "点击消息下方的书签图标即可收藏到此处。")} /> : null}
           {shown.slice(0, limit).map((entry) => <Fragment key={bookmarkKey(entry)}>
-            <SettingsAction label={entry.chatTitle || "Untitled chat"} hint={`${entry.role === "user" ? "Your message" : `${botName}’s reply`} · ${entry.messageAt ? new Date(entry.messageAt).toLocaleString() : `Message ${entry.rowKey.slice(1)}`}`} actionLabel="Open" onPress={() => onOpen(entry)} />
-            <SettingsAction label="Bookmark" hint={`Saved from ${entry.chatTitle || "Untitled chat"}`} actionLabel="Remove" onPress={() => onRemove(entry)} />
+            <SettingsAction label={entry.chatTitle || bi("Untitled chat", "未命名会话")} hint={`${entry.role === "user" ? bi("Your message", "你的消息") : bi("{bot}’s reply", "{bot} 的回复", { bot: botName })} · ${entry.messageAt ? new Date(entry.messageAt).toLocaleString() : bi("Message {id}", "消息 {id}", { id: entry.rowKey.slice(1) })}`} actionLabel={bi("Open", "打开")} onPress={() => onOpen(entry)} />
+            <SettingsAction label={bi("Bookmark", "书签")} hint={bi("Saved from {title}", "收藏自「{title}」", { title: entry.chatTitle || bi("Untitled chat", "未命名会话") })} actionLabel={bi("Remove", "移除")} onPress={() => onRemove(entry)} />
           </Fragment>)}
-          {shown.length > limit ? <SettingsAction label={`${shown.length - limit} more saved messages`} actionLabel="Show more" onPress={() => setLimit((value) => value + 50)} /> : null}
+          {shown.length > limit ? <SettingsAction label={bi("{count} more saved messages", "还有 {count} 条收藏消息", { count: shown.length - limit })} actionLabel={bi("Show more", "展开更多")} onPress={() => setLimit((value) => value + 50)} /> : null}
         </SettingsCard>
       </SettingsSection>
     </Modal.Content>

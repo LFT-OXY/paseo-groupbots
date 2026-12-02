@@ -25,6 +25,7 @@ import { HandoffCard } from "./HandoffCard";
 import { extractToolSources } from "../../../shared/tool-results";
 import { SourceCards } from "./SourceCards";
 import { CopyButton, ExpandableBadge, isWeb, MessageAction, SpeakButton, Spinner } from "./ui";
+import { useI18n } from "../../i18n";
 
 type Colors = PluginTheme["colors"];
 type ImageAttachment = Extract<ComposerAttachment, { kind: "image" }>;
@@ -104,10 +105,11 @@ export function RowContent({ row, context, compactBottom }: { row: StreamRow; co
 }
 
 function MessageActions({ row, context }: { row: Extract<StreamRow, { kind: "user" | "assistant" }>; context: RowContext }) {
+  const { bi } = useI18n();
   const saved = context.bookmarkedRows?.has(row.key) ?? false;
   return <>
-    {context.quoteMessage && row.text.trim() ? <MessageAction colors={context.colors} icon="Reply" label="Quote in reply" onPress={() => context.quoteMessage?.(row)} /> : null}
-    {context.bookmarkMessage ? <MessageAction colors={context.colors} icon={saved ? "BookmarkCheck" : "Bookmark"} label={saved ? "Remove bookmark" : "Save message"} active={saved} onPress={() => context.bookmarkMessage?.(row, !saved)} /> : null}
+    {context.quoteMessage && row.text.trim() ? <MessageAction colors={context.colors} icon="Reply" label={bi("Quote in reply", "引用回复")} onPress={() => context.quoteMessage?.(row)} /> : null}
+    {context.bookmarkMessage ? <MessageAction colors={context.colors} icon={saved ? "BookmarkCheck" : "Bookmark"} label={saved ? bi("Remove bookmark", "取消收藏") : bi("Save message", "收藏消息")} active={saved} onPress={() => context.bookmarkMessage?.(row, !saved)} /> : null}
   </>;
 }
 

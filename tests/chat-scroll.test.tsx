@@ -5,7 +5,11 @@ import type { ChatState } from "../client/useChat";
 
 const mocked = vi.hoisted(() => ({
   list: { scrollToOffset: vi.fn(), scrollToIndex: vi.fn(), scrollToEnd: vi.fn() },
+  webList: { getScrollableNode: vi.fn() },
   measuredEnd: vi.fn(),
+  scrollOffset: vi.fn(),
+  scrollRow: vi.fn(() => true),
+  measureRowTop: vi.fn<(list: unknown, key: string) => number | null>(() => null),
   resize: null as (() => void) | null,
   disconnect: vi.fn(),
 }));
@@ -17,6 +21,7 @@ vi.mock("@getpaseo/plugin/client/ui", async () => {
   const React = await import("react");
   return {
     FlatList: React.forwardRef((props: object, ref) => { React.useImperativeHandle(ref, () => mocked.list); return React.createElement("FlatList", props); }),
+    ScrollView: React.forwardRef((props: object, ref) => { React.useImperativeHandle(ref, () => mocked.webList); return React.createElement("ScrollView", props); }),
     Icon: "Icon", useToast: () => ({ error: vi.fn() }),
   };
 });
@@ -30,7 +35,10 @@ vi.mock("../client/speech", () => ({ canSpeak: false, speak: vi.fn(), stopSpeaki
 vi.mock("../client/sent-attachments", () => ({ sentAttachments: () => [] }));
 vi.mock("../client/ui/Tooltip", () => ({ tooltip: () => ({}) }));
 vi.mock("../client/web", () => ({
+  measureWebRowTop: mocked.measureRowTop,
   scrollWebListToEnd: mocked.measuredEnd,
+  scrollWebListToOffset: mocked.scrollOffset,
+  scrollWebRowIntoView: mocked.scrollRow,
   watchWebListSize: (_list: unknown, changed: () => void) => { mocked.resize = changed; changed(); return mocked.disconnect; },
 }));
 
@@ -50,7 +58,7 @@ async function mount(overrides: Partial<ChatStreamProps> = {}) {
   await act(async () => { root = create(<ChatStream {...props} />); });
   return {
     props,
-    list: () => root!.root.findByType("FlatList" as never).props,
+    list: () => root!.root.findByType((props.platform === "web" ? "ScrollView" : "FlatList") as never).props,
     surface: () => root!.root.findAllByType("View" as never)[0]!.props,
     update: async (patch: Partial<ChatStreamProps>) => { Object.assign(props, patch); await act(async () => { root!.update(<ChatStream {...props} />); }); },
   };
@@ -97,7 +105,7 @@ describe("opening chat scroll position", () => {
     await act(async () => { view.surface().onWheel(); view.list().onScroll(scrolled(800)); });
     const button = root!.root.findByProps({ accessibilityLabel: "Scroll to bottom" });
     await act(async () => { button.props.onPress(); });
-    expect(mocked.measuredEnd).toHaveBeenLastCalledWith(mocked.list, true);
+    expect(mocked.measuredEnd).toHaveBeenLastCalledWith(mocked.webList, true);
     mocked.measuredEnd.mockClear();
     await act(async () => { view.list().onScroll(scrolled(1100)); mocked.resize?.(); });
     expect(mocked.measuredEnd).toHaveBeenCalledOnce();
@@ -106,7 +114,7 @@ describe("opening chat scroll position", () => {
   it("lets a search reveal override opening follow so later layout cannot hide the result", async () => {
     await mount({ findOpen: true });
     await act(async () => { root!.root.findByType("FindBar" as never).props.onQuery("old prompt"); });
-    expect(mocked.list.scrollToIndex).toHaveBeenCalledWith({ index: 0, animated: false, viewPosition: 0.3 });
+    expect(mocked.scrollRow).toHaveBeenCalledWith(mocked.webList, "e1", false);
     mocked.measuredEnd.mockClear();
     mocked.resize?.();
     expect(mocked.measuredEnd).not.toHaveBeenCalled();
@@ -117,16 +125,20 @@ describe("opening chat scroll position", () => {
     const bookmark = { botId: "bot", hostId: "host", chatId: "chat", rowKey: "e1", role: "user" as const, messageAt: 0, chatTitle: "chat", createdAt: new Date(0).toISOString() };
     const complete = vi.fn();
     await view.update({ chat: { ...view.props.chat, agent: { status: "idle", pendingPermissions: [] } as unknown as NonNullable<ChatState["agent"]> }, revealBookmark: bookmark, onRevealComplete: complete });
-    expect(mocked.list.scrollToIndex).toHaveBeenCalledWith({ index: 0, animated: false, viewPosition: 0.3 });
+    expect(mocked.scrollRow).toHaveBeenCalledWith(mocked.webList, "e1", false);
     expect(complete).toHaveBeenCalled();
     mocked.measuredEnd.mockClear();
     mocked.resize?.();
     expect(mocked.measuredEnd).not.toHaveBeenCalled();
   });
 
-  it("leaves inverted native scrolling unchanged and releases the web observer on unmount", async () => {
+  it("uses ScrollView with data-row-key on web and keeps inverted FlatList on native", async () => {
     const webView = await mount();
-    expect(webView.list().inverted).toBe(false);
+    expect(root!.root.findAllByType("FlatList" as never)).toHaveLength(0);
+    expect(root!.root.findAllByType("ScrollView" as never)).toHaveLength(1);
+    const rowViews = root!.root.findAllByType("View" as never).filter((node) => node.props.dataSet?.rowKey);
+    expect(rowViews.map((node) => node.props.dataSet.rowKey)).toEqual(["e1", "e2"]);
+    expect(webView.surface().style).toMatchObject({ minHeight: 0, overflow: "hidden" });
     await act(async () => { root!.unmount(); });
     root = undefined;
     expect(mocked.disconnect).toHaveBeenCalledOnce();
@@ -136,6 +148,115 @@ describe("opening chat scroll position", () => {
     expect(nativeView.list().inverted).toBe(true);
     expect(mocked.resize).toBeNull();
     await act(async () => { nativeView.list().onScroll(scrolled(100)); });
+    expect(mocked.measuredEnd).not.toHaveBeenCalled();
+  });
+
+  it("pauses web scroll mutations while hidden and restores bottom or reading offset on return", async () => {
+    const view = await mount({ visible: true });
+    mocked.measuredEnd.mockClear();
+    mocked.scrollOffset.mockClear();
+    // 隐藏态下的 scroll/contentSizeChange 不会破坏贴底状态或触发滚动。
+    await view.update({ visible: false });
+    await act(async () => {
+      view.list().onScroll(scrolled(0, 2000, 0));
+      view.list().onContentSizeChange(800, 2400);
+    });
+    expect(mocked.measuredEnd).not.toHaveBeenCalled();
+    expect(mocked.scrollOffset).not.toHaveBeenCalled();
+    // 切回可见时，之前在贴底态则自动恢复贴底。
+    await view.update({ visible: true });
+    expect(mocked.measuredEnd).toHaveBeenCalledWith(mocked.webList, false);
+
+    // 上滚阅读历史到 420 后隐藏再切回，应恢复到 420 而不是拉回底部。
+    await act(async () => {
+      view.surface().onWheel();
+      view.list().onScroll(scrolled(420, 2400, 500));
+    });
+    mocked.measuredEnd.mockClear();
+    mocked.scrollOffset.mockClear();
+    await view.update({ visible: false });
+    await view.update({ visible: true });
+    expect(mocked.scrollOffset).toHaveBeenCalledWith(mocked.webList, 420, false);
+    expect(mocked.measuredEnd).not.toHaveBeenCalled();
+  });
+
+  it("compensates scrollTop by content height delta when older history prepends on web", async () => {
+    const view = await mount();
+    await act(async () => {
+      view.surface().onWheel();
+      view.list().onScroll(scrolled(40, 2000, 500));
+    });
+    expect(view.props.chat.loadOlder).toHaveBeenCalledOnce();
+    mocked.scrollOffset.mockClear();
+    const olderEntry = { seqStart: 0, seqEnd: 0, timestamp: new Date(-1000).toISOString(), provider: "claude", item: { type: "user_message", text: "earlier prompt" } };
+    await view.update({ chat: { ...view.props.chat, entries: [olderEntry, ...entries] as ChatState["entries"] } });
+    await act(async () => {
+      view.list().onContentSizeChange(800, 2600);
+    });
+    expect(mocked.scrollOffset).toHaveBeenCalledWith(mocked.webList, 640, false);
+  });
+
+  it("compensates only the 600px prepended delta (640px, not 720px) when prepending 600px and growing tail by 80px in the same batch", async () => {
+    let rowTop = 100;
+    mocked.measureRowTop.mockImplementation((_list, key) => (key === "e1" ? rowTop : null));
+    const view = await mount();
+    await act(async () => {
+      view.surface().onWheel();
+      view.list().onScroll(scrolled(40, 2000, 500));
+    });
+    expect(view.props.chat.loadOlder).toHaveBeenCalledOnce();
+    mocked.scrollOffset.mockClear();
+    mocked.measuredEnd.mockClear();
+
+    // 同一批次：上方前插 600px（锚点行 e1 相对容器顶部由 100 移至 700），同时尾部追加 80px（总高 2000 -> 2680）。
+    rowTop = 700;
+    const olderEntry = { seqStart: 0, seqEnd: 0, timestamp: new Date(-1000).toISOString(), provider: "claude", item: { type: "user_message", text: "earlier prompt" } };
+    const tailEntry = { seqStart: 3, seqEnd: 3, timestamp: new Date(2).toISOString(), provider: "claude", item: { type: "assistant_message", text: "streamed tail chunk" } };
+    await view.update({ chat: { ...view.props.chat, entries: [olderEntry, ...entries, tailEntry] as ChatState["entries"] } });
+    await act(async () => {
+      view.list().onContentSizeChange(800, 2680);
+    });
+    expect(mocked.scrollOffset).toHaveBeenCalledTimes(1);
+    expect(mocked.scrollOffset).toHaveBeenCalledWith(mocked.webList, 640, false);
+    expect(mocked.measuredEnd).not.toHaveBeenCalled();
+  });
+
+  it("keeps scrollTop at 40px when tail grows by 80px without prepending older rows", async () => {
+    const view = await mount();
+    await act(async () => {
+      view.surface().onWheel();
+      view.list().onScroll(scrolled(40, 2000, 500));
+    });
+    expect(view.props.chat.loadOlder).toHaveBeenCalledOnce();
+    mocked.scrollOffset.mockClear();
+    mocked.measuredEnd.mockClear();
+    // 仅尾部流式增长 80px，没有在顶部前插旧行时，不得修改 scrollTop。
+    const tailEntry = { seqStart: 3, seqEnd: 3, timestamp: new Date(2).toISOString(), provider: "claude", item: { type: "assistant_message", text: "streamed tail chunk" } };
+    await view.update({ chat: { ...view.props.chat, entries: [...entries, tailEntry] as ChatState["entries"] } });
+    await act(async () => {
+      view.list().onContentSizeChange(800, 2080);
+    });
+    expect(mocked.scrollOffset).not.toHaveBeenCalled();
+    expect(mocked.measuredEnd).not.toHaveBeenCalled();
+  });
+
+  it("preserves reading offset 420px when a user message arrives while hidden", async () => {
+    const view = await mount({ visible: true });
+    await act(async () => {
+      view.surface().onWheel();
+      view.list().onScroll(scrolled(420, 2400, 500));
+    });
+    mocked.measuredEnd.mockClear();
+    mocked.scrollOffset.mockClear();
+
+    await view.update({ visible: false });
+    const newUserEntry = { seqStart: 3, seqEnd: 3, timestamp: new Date(2).toISOString(), provider: "claude", item: { type: "user_message", text: "follow up while hidden" } };
+    await view.update({ chat: { ...view.props.chat, entries: [...entries, newUserEntry] as ChatState["entries"] } });
+    expect(mocked.measuredEnd).not.toHaveBeenCalled();
+    expect(mocked.scrollOffset).not.toHaveBeenCalled();
+
+    await view.update({ visible: true });
+    expect(mocked.scrollOffset).toHaveBeenCalledWith(mocked.webList, 420, false);
     expect(mocked.measuredEnd).not.toHaveBeenCalled();
   });
 });

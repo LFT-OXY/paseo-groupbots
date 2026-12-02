@@ -47,6 +47,8 @@ import { useSurfaceVisibility } from "./useSurfaceVisibility";
 import { useDraftStore } from "./chat/composer/drafts";
 import { composerDraftKey } from "./chat/composer/logic";
 import { beginDraftCreation } from "./chat/composer/draft-creation";
+import { setI18nHostScope, syncLanguagePreference, useI18n } from "./i18n";
+import { mergeSidebarUi } from "./ui-state";
 
 type Colors = PluginTheme["colors"];
 
@@ -60,6 +62,7 @@ const SAVE_DELAY_MS = 600;
 interface BotsSurfaceProps extends PluginScreenProps {
   screen?: BotScreen;
   openScreen?(input: PluginOpenScreenInput): void;
+  openSettings?(id?: string): void;
 }
 
 export function BotsSurface(props: BotsSurfaceProps) {
@@ -75,8 +78,9 @@ export function BotsSurface(props: BotsSurfaceProps) {
 }
 
 
-function BotsSurfaceContent({ theme, layout, host, navigation, params, screen = "bots", openScreen }: BotsSurfaceProps) {
+function BotsSurfaceContent({ theme, layout, host, navigation, params, screen = "bots", openScreen, openSettings }: BotsSurfaceProps) {
   const { colors } = theme;
+  const { t, bi } = useI18n();
   const { settings, latest, commit } = useBotSettings();
   const toast = useToast();
   const menu = useMenu();
@@ -174,14 +178,20 @@ function BotsSurfaceContent({ theme, layout, host, navigation, params, screen = 
   // Save pending edits when the surface closes.
   useEffect(() => () => void flush(), []);
 
-  const currentUi = (): BotListUi =>
-    uiRef.current ?? (latest.current.status === "ready" ? latest.current.values.ui : undefined) ?? DEFAULT_BOT_LIST_UI;
+  const currentUi = (): BotListUi => {
+    const persisted = (latest.current.status === "ready" ? latest.current.values.ui : undefined) ?? DEFAULT_BOT_LIST_UI;
+    return uiRef.current ? mergeSidebarUi(persisted, uiRef.current) : persisted;
+  };
 
   const updateUi = (mutate: (current: BotListUi) => BotListUi) => {
-    const next = mutate(currentUi());
+    const persisted = (latest.current.status === "ready" ? latest.current.values.ui : undefined) ?? DEFAULT_BOT_LIST_UI;
+    const next = mergeSidebarUi(persisted, mutate(currentUi()));
     uiRef.current = next;
     setUiOverride(next);
-    void commit((values) => ({ ...values, ui: uiRef.current ?? next }));
+    void commit((values) => {
+      const latestPersisted = values.ui ?? DEFAULT_BOT_LIST_UI;
+      return { ...values, ui: mergeSidebarUi(latestPersisted, uiRef.current ?? next) };
+    });
   };
 
   /** Applies a patch to the saved bot and to any unsaved draft of it, so autosave can't undo it. */
@@ -256,24 +266,54 @@ function BotsSurfaceContent({ theme, layout, host, navigation, params, screen = 
     if (intent?.kind === "new-bot") setCreating(true);
   }, []);
 
+  // 将持久化的语言设置同步到全局 i18n store（按宿主隔离缓存），确保跨端/刷新后立即生效。
+  useEffect(() => {
+    setI18nHostScope(host.id);
+  }, [host.id]);
+
+  const persistedLanguage = settings.status === "ready" ? (settings.values.ui?.language ?? DEFAULT_BOT_LIST_UI.language) : null;
+  useEffect(() => {
+    if (persistedLanguage) syncLanguagePreference(persistedLanguage);
+  }, [persistedLanguage]);
+
+  // 来自原生交接卡（handoff=1）的跳转：若用户启用原生会话视图且宿主可用，仅自动分流一次，失败时留在内嵌页。
+  const handoffRoutedRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (settings.status !== "ready" || params.handoff !== "1" || !params.botId || !params.chatId) return;
+    const key = `${params.botId}:${params.chatId}`;
+    if (handoffRoutedRef.current === key) return;
+    handoffRoutedRef.current = key;
+    if (!settings.values.ui?.openChatsInPaseo || !navigation?.openAgent) return;
+    const bot = settings.values.bots.find((entry) => entry.id === params.botId);
+    if (!bot) return;
+    const botHost = resolveHost(bot.hostId);
+    if (!botHost.online) return;
+    try {
+      navigation.openAgent({ agentId: params.chatId, serverId: botHost.key });
+    } catch {
+      // 导航异常时安全停留在当前内嵌会话页
+    }
+  }, [settings.status, settings.status === "ready" ? settings.values.ui?.openChatsInPaseo : false, params.handoff, params.botId, params.chatId, navigation]);
+
   if (settings.status !== "ready") {
     return (
       <View style={{ flex: 1, padding: 24, gap: 12, backgroundColor: colors.surface0, justifyContent: settings.status === "loading" ? "center" : "flex-start", alignItems: settings.status === "loading" ? "center" : "stretch" }}>
         {settings.status === "loading" ? (
-          <ActivityIndicator size="large" color={colors.foregroundMuted} accessibilityLabel="Loading bots" />
+          <ActivityIndicator size="large" color={colors.foregroundMuted} accessibilityLabel={t("chat.loadingBots")} />
         ) : (
-          <Text style={{ fontSize: ui(14), color: colors.statusDanger }}>Couldn't read bots: {settings.error}</Text>
+          <Text style={{ fontSize: ui(14), color: colors.statusDanger }}>{t("chat.couldntReadBots", { error: settings.error })}</Text>
         )}
         {settings.status === "invalid" ? (
           <SettingsCard>
-            <SettingsAction label="Reset bots" hint="Replaces the unreadable bot list with an empty one." actionLabel="Reset" onPress={() => void confirmDialog({ title: "Reset bot settings?", message: "This replaces all saved bot definitions, teams and preferences on this host with empty settings. Existing chats and memory files stay on the host.", confirmLabel: "Reset settings", destructive: true }).then((confirmed) => confirmed && settings.reset())} />
+            <SettingsAction label={t("dialog.resetBots.label")} hint={t("dialog.resetBots.hint")} actionLabel={t("dialog.resetBots.action")} onPress={() => void confirmDialog({ title: t("dialog.resetBots.title"), message: t("dialog.resetBots.message"), confirmLabel: t("dialog.resetBots.confirm"), destructive: true }).then((confirmed) => confirmed && settings.reset())} />
           </SettingsCard>
         ) : null}
       </View>
     );
   }
 
-  const listUi = uiOverride ?? settings.values.ui ?? DEFAULT_BOT_LIST_UI;
+  const persistedUi = settings.values.ui ?? DEFAULT_BOT_LIST_UI;
+  const listUi = uiOverride ? mergeSidebarUi(persistedUi, uiOverride) : persistedUi;
   const columns = fitColumns(
     surfaceWidth || 1600,
     dragWidths.list ?? listUi.listWidth,
@@ -296,9 +336,27 @@ function BotsSurfaceContent({ theme, layout, host, navigation, params, screen = 
 
   // ------------------------------------------------------------ actions
 
+  /** Opens a chat in Paseo's native agent view when the host is online and navigation supports it. */
+  const openChatInPaseo = (bot: Bot, chatId: string): boolean => {
+    const openAgent = navigation?.openAgent;
+    if (!openAgent) return false;
+    const botHost = resolveHost(bot.hostId);
+    if (!botHost.online) return false;
+    try {
+      openAgent({ agentId: chatId, serverId: botHost.key });
+      return true;
+    } catch {
+      return false;
+    }
+  };
+
   /** Opens a chat, showing its bot in the list: expanded, and its team's tab open. */
-  const select = (next: Selection, nextPanel = panel) => {
+  const select = (next: Selection, nextPanel = panel, options?: { forceEmbedded?: boolean }) => {
     const bot = allBots.find((entry) => entry.id === next.botId);
+    const openInPaseo = (latest.current.status === "ready" ? latest.current.values.ui?.openChatsInPaseo : undefined) ?? persistedUi.openChatsInPaseo;
+    if (!options?.forceEmbedded && openInPaseo && next.chatId !== null && bot && openChatInPaseo(bot, next.chatId)) {
+      return;
+    }
     const tab = openTab && tabOf(next.botId, groups) !== openTab.id ? tabOf(next.botId, groups) : null;
     if (tab || currentUi().collapsed.includes(next.botId)) {
       updateUi((current) => ({ ...current, tab: tab ?? current.tab, collapsed: current.collapsed.filter((id) => id !== next.botId) }));
@@ -408,7 +466,7 @@ function BotsSurfaceContent({ theme, layout, host, navigation, params, screen = 
   const copy = (text: string, done: string) =>
     void copyText(text)
       .then(() => toast.show(done, { variant: "success" }))
-      .catch(() => toast.error("Unable to copy"));
+      .catch(() => toast.error(bi("Unable to copy", "无法复制")));
 
   const openBotMenu = (bot: Bot, anchor: LayoutRectangle, source: MenuSource) => {
     const botHost = resolveHost(bot.hostId);
@@ -419,7 +477,7 @@ function BotsSurfaceContent({ theme, layout, host, navigation, params, screen = 
       anchor,
       align: source === "kebab" ? "end" : "start",
       width: 220,
-      title: "Bot actions",
+      title: t("sidebar.botActions"),
       entries: botMenuEntries({
         bot,
         onOpenInPaseo: openWorkspace && workspaceId && botHost.online ? () => openWorkspace({ workspaceId, serverId: botHost.key }) : undefined,
@@ -428,20 +486,20 @@ function BotsSurfaceContent({ theme, layout, host, navigation, params, screen = 
         onMoveUp: moveBot(bot, -1),
         onMoveDown: moveBot(bot, 1),
         onRename: () => setRenaming(bot),
-        onDuplicate: () => duplicate(bot).catch((error: unknown) => toast.error(`Couldn't duplicate: ${errorText(error)}`)),
+        onDuplicate: () => duplicate(bot).catch((error: unknown) => toast.error(bi("Couldn't duplicate: {error}", "复制失败：{error}", { error: errorText(error) }))),
         onExport: () => setExporting(bot),
-        onCopyId: () => copy(bot.id, "Bot ID copied"),
+        onCopyId: () => copy(bot.id, t("chat.botIdCopied")),
         onSaveAsPreset: () =>
           void flush()
             .then(() => commit((values) => ({ ...values, presets: [...(values.presets ?? []), presetFromBot(values.bots.find((entry) => entry.id === bot.id) ?? bot)] })))
-            .then((saved) => saved && toast.show(`Saved ${bot.name} as a preset. It's under New bot.`, { variant: "success" })),
+            .then((saved) => saved && toast.show(bi("Saved {name} as a preset. It's under New bot.", "已将 {name} 保存为预设，可在「新建 Bot」中使用。", { name: bot.name }), { variant: "success" })),
         onToggleArchive: () => void updateBot(bot.id, { archived: !bot.archived }),
         onDelete: async () => {
           const confirmed = await confirmDialog({
-            title: "Delete bot?",
-            message: `Delete "${bot.name}"?\n\nIts chats stay on the host and remain in Paseo's history.`,
-            confirmLabel: "Delete",
-            cancelLabel: "Cancel",
+            title: bi("Delete bot?", "删除 Bot？"),
+            message: bi('Delete "{name}"?\n\nIts chats stay on the host and remain in Paseo\'s history.', "确定删除「{name}」？\n\n其历史会话会保留在宿主机与 Paseo 历史记录中。", { name: bot.name }),
+            confirmLabel: t("common.delete"),
+            cancelLabel: t("common.cancel"),
             destructive: true,
           });
           if (confirmed) await remove(bot);
@@ -451,7 +509,13 @@ function BotsSurfaceContent({ theme, layout, host, navigation, params, screen = 
   };
 
   const deleteTeam = async (group: BotGroup) => {
-    const confirmed = await confirmDialog({ title: "Delete team?", message: `Delete the "${group.name}" team? Its bots stay, without a team.`, confirmLabel: "Delete", cancelLabel: "Cancel", destructive: true });
+    const confirmed = await confirmDialog({
+      title: bi("Delete team?", "删除团队？"),
+      message: bi('Delete the "{name}" team? Its bots stay, without a team.', "确定删除团队「{name}」？团队内的 Bot 会保留并移出团队。", { name: group.name }),
+      confirmLabel: t("common.delete"),
+      cancelLabel: t("common.cancel"),
+      destructive: true,
+    });
     if (!confirmed) return false;
     await commit((values) => ({ ...values, groups: (values.groups ?? []).filter((entry) => entry.id !== group.id) }));
     return true;
@@ -462,12 +526,12 @@ function BotsSurfaceContent({ theme, layout, host, navigation, params, screen = 
       anchor,
       align: "end",
       width: 200,
-      title: "Team actions",
+      title: bi("Team actions", "团队操作"),
       entries: [
-        { label: "Edit team", icon: "Pencil", onSelect: () => setEditingTeam(group) },
-        { label: "Team map", icon: "Network", onSelect: () => setTeamMap(true) },
+        { label: t("team.editTeam"), icon: "Pencil", onSelect: () => setEditingTeam(group) },
+        { label: t("team.teamMap"), icon: "Network", onSelect: () => setTeamMap(true) },
         { kind: "separator" },
-        { label: "Delete team", icon: "Trash2", destructive: true, onSelect: () => void deleteTeam(group) },
+        { label: t("team.deleteTeam"), icon: "Trash2", destructive: true, onSelect: () => void deleteTeam(group) },
       ],
     });
 
@@ -483,22 +547,22 @@ function BotsSurfaceContent({ theme, layout, host, navigation, params, screen = 
       anchor,
       align: source === "kebab" ? "end" : "start",
       width: 260,
-      title: "Chat actions",
+      title: t("sidebar.chatActions"),
       entries: chatMenuEntries({
         pinned: context.pinned,
-        onCopyPath: () => (chat.cwd ? copy(chat.cwd, "Path copied") : toast.error("Chat path not available")),
-        onCopyId: () => copy(chat.id, "Chat ID copied"),
+        onCopyPath: () => (chat.cwd ? copy(chat.cwd, t("chat.pathCopied")) : toast.error(t("chat.pathUnavailable"))),
+        onCopyId: () => copy(chat.id, t("chat.chatIdCopied")),
         onCopyTranscript: async () => {
           if (!botHost.api) {
-            toast.error("Host is not connected");
+            toast.error(t("common.hostNotConnected"));
             return;
           }
           try {
             const entries = await fullTimeline(botHost.api, chat.id);
             await copyText(chatTranscript({ title: displayTitle(chat.title), botName: bot.name, entries, exportedAt: new Date() }));
-            toast.show("Transcript copied", { variant: "success" });
+            toast.show(t("chat.transcriptCopied"), { variant: "success" });
           } catch (error) {
-            toast.error(`Couldn't copy the transcript: ${errorText(error)}`);
+            toast.error(t("chat.transcriptError", { error: errorText(error) }));
           }
         },
         onTogglePin: () =>
@@ -507,9 +571,10 @@ function BotsSurfaceContent({ theme, layout, host, navigation, params, screen = 
           ),
         move: context.pinned || listUi.chatSort !== "manual" ? null : { up: move(-1), down: move(1) },
         onOpenInPaseo: openAgent && botHost.online ? () => openAgent({ agentId: chat.id, serverId: botHost.key }) : undefined,
+        onOpenInBots: listUi.openChatsInPaseo ? () => select({ botId: bot.id, chatId: chat.id }, panel, { forceEmbedded: true }) : undefined,
         onArchive: async () => {
           if (!botHost.api) {
-            toast.error("Host is not connected");
+            toast.error(t("common.hostNotConnected"));
             return;
           }
           try {
@@ -518,7 +583,7 @@ function BotsSurfaceContent({ theme, layout, host, navigation, params, screen = 
             if (context.pinned) updateUi(unpin);
             await queryClient.invalidateQueries({ queryKey: ["paseo-bots", "chats", botHost.key, bot.id] });
           } catch (error) {
-            toast.error(`Failed to archive chat: ${errorText(error)}`);
+            toast.error(t("chat.archiveError", { error: errorText(error) }));
           }
         },
       }),
@@ -530,19 +595,25 @@ function BotsSurfaceContent({ theme, layout, host, navigation, params, screen = 
       anchor,
       align: "end",
       width: 232,
-      title: "Bots",
+      title: t("common.bots"),
       entries: [
         {
-          label: "Archived bots",
-          trailing: listUi.showArchived ? "Shown" : archivedCount ? `Hidden (${archivedCount})` : "Hidden",
+          label: t("sidebar.archivedBots"),
+          trailing: listUi.showArchived ? t("sidebar.shown") : archivedCount ? t("sidebar.hiddenCount", { count: archivedCount }) : t("sidebar.hidden"),
           onSelect: () => updateUi((current) => ({ ...current, showArchived: !current.showArchived })),
         },
         {
-          label: "Chat order",
-          trailing: listUi.chatSort === "manual" ? "Manual" : "Last activity",
+          label: t("sidebar.chatOrder"),
+          trailing: listUi.chatSort === "manual" ? t("sidebar.manual") : t("sidebar.lastActivity"),
           onSelect: () => updateUi((current) => ({ ...current, chatSort: current.chatSort === "manual" ? "activity" : "manual" })),
         },
-        ...(openScreen ? [{ kind: "separator" as const }, { label: "Manage routines", icon: "Clock", onSelect: () => openScreen({ screenId: "bot-routines" }) }] : []),
+        ...(openScreen || openSettings
+          ? [
+              { kind: "separator" as const },
+              ...(openScreen ? [{ label: t("sidebar.manageRoutines"), icon: "Clock", onSelect: () => openScreen({ screenId: "bot-routines" }) }] : []),
+              ...(openSettings ? [{ label: t("sidebar.pluginSettings"), icon: "Settings", onSelect: () => openSettings("bots-settings") }] : []),
+            ]
+          : []),
       ],
     });
   };
@@ -580,6 +651,7 @@ function BotsSurfaceContent({ theme, layout, host, navigation, params, screen = 
       onDisplayMenu={openDisplayMenu}
       onEditTeam={setEditingTeam}
       onTeamMap={() => routed ? openScreen!(teamMapScreen()) : setTeamMap(true)}
+      onOpenSettings={openSettings ? () => openSettings("bots-settings") : undefined}
     />
   );
 
@@ -601,6 +673,7 @@ function BotsSurfaceContent({ theme, layout, host, navigation, params, screen = 
       layout={layout}
       keyboardOpen={keyboardHeight > 0}
       typeVersion={typeVersion}
+      visible={surfaceVisibility.visible}
       onBack={layout.compact && !routed ? () => setSelection(null) : undefined}
       onBotMenu={(anchor) => (anchor ? openBotMenu(selectedBot, anchor, "kebab") : openBotMenuFromPane(selectedBot))}
       onTogglePanel={() => routed ? openPanel(selectedBot, null) : setPanel({ open: !panel.open, section: panel.section })}
@@ -609,10 +682,15 @@ function BotsSurfaceContent({ theme, layout, host, navigation, params, screen = 
         // Finish the originating draft without interrupting a different conversation.
         if (selectionRef.current !== selectionKey) return;
         const next = { botId: selectedBot.id, chatId };
-        if (surfaceVisibility.isVisible()) select(next);
-        else setSelection(next);
+        // 先绑定新 chatId，避免导航降级或页面隐藏时丢失新会话 ID。
+        setSelection(next);
+        if (!surfaceVisibility.isVisible()) return;
+        const openInPaseo = (latest.current.status === "ready" ? latest.current.values.ui?.openChatsInPaseo : undefined) ?? persistedUi.openChatsInPaseo;
+        if (openInPaseo && openChatInPaseo(selectedBot, chatId)) return;
+        select(next, panel, { forceEmbedded: true });
       }}
       onOpenChat={(chatId) => select({ botId: selectedBot.id, chatId })}
+      onOpenChatInBots={(chatId) => select({ botId: selectedBot.id, chatId }, panel, { forceEmbedded: true })}
       onOpenBotChat={(botId, chatId) => select({ botId, chatId })}
     />
   ) : null;
@@ -663,9 +741,9 @@ function BotsSurfaceContent({ theme, layout, host, navigation, params, screen = 
         onRestore={(snapshot) => {
           patchBot(selectedBot.id, snapshot);
           setPanelVersion((version) => version + 1);
-          toast.show("Restored. Undo it from History if needed.", { variant: "success" });
+          toast.show(t("chat.restored"), { variant: "success" });
         }}
-        onSetup={() => select({ botId: selectedBot.id, chatId: null, prompt: SETUP_PROMPT, title: "Setup" })}
+        onSetup={() => select({ botId: selectedBot.id, chatId: null, prompt: SETUP_PROMPT, title: bi("Setup", "初始化设置") })}
         onOpenChat={(chatId) => {
           select({ botId: selectedBot.id, chatId });
           // On phones the panel covers the chat.
@@ -690,7 +768,7 @@ function BotsSurfaceContent({ theme, layout, host, navigation, params, screen = 
 
   // On desktop Skills & Tools takes over the screen, like Paseo's settings.
   if (libraryScreen && !layout.compact) {
-    return <View ref={surfaceVisibility.ref} collapsable={false} style={{ flex: 1, backgroundColor: colors.surface0, paddingBottom: keyboardHeight }}>{libraryScreen}</View>;
+    return <View ref={surfaceVisibility.ref} collapsable={false} style={{ flex: 1, minHeight: 0, overflow: "hidden", backgroundColor: colors.surface0, paddingBottom: keyboardHeight }}>{libraryScreen}</View>;
   }
 
   return (
@@ -699,11 +777,11 @@ function BotsSurfaceContent({ theme, layout, host, navigation, params, screen = 
     <View
       ref={surfaceVisibility.ref}
       collapsable={false}
-      style={{ flex: 1, backgroundColor: colors.surface0, paddingBottom: keyboardHeight }}
+      style={{ flex: 1, minHeight: 0, overflow: "hidden", backgroundColor: colors.surface0, paddingBottom: keyboardHeight }}
       onLayout={(event) => setSurfaceWidth(event.nativeEvent.layout.width)}
     >
       {routed ? (
-        <View ref={paneRef} collapsable={false} style={{ flex: 1 }}>
+        <View ref={paneRef} collapsable={false} style={{ flex: 1, minHeight: 0, overflow: "hidden" }}>
           {screen !== "bots" ? <MobileNavigation colors={colors} screen={screen} params={params} openScreen={openScreen!} /> : null}
           {libraryScreen ?? settingsPanel ?? (selection || teamMap ? pane : (
             <>
@@ -713,7 +791,7 @@ function BotsSurfaceContent({ theme, layout, host, navigation, params, screen = 
           ))}
         </View>
       ) : layout.compact ? (
-        <View ref={paneRef} collapsable={false} style={{ flex: 1 }}>
+        <View ref={paneRef} collapsable={false} style={{ flex: 1, minHeight: 0, overflow: "hidden" }}>
           {tabProps ? <TeamTabSwitcher {...tabProps} /> : null}
           {sidebar}
           {selection || teamMap ? <SlideOver onClose={() => (teamMap ? setTeamMap(false) : setSelection(null))}>{pane}</SlideOver> : null}
@@ -727,14 +805,14 @@ function BotsSurfaceContent({ theme, layout, host, navigation, params, screen = 
       ) : (
         <>
           {tabProps ? <TeamTabsRow {...tabProps} /> : null}
-          <View style={{ flex: 1, flexDirection: "row" }}>
-            <View style={{ width: columns.list, borderRightWidth: 1, borderRightColor: colors.border, backgroundColor: nativeTokens(colors).surfaceSidebar }}>
+          <View style={{ flex: 1, minHeight: 0, flexDirection: "row", overflow: "hidden" }}>
+            <View style={{ width: columns.list, minHeight: 0, borderRightWidth: 1, borderRightColor: colors.border, backgroundColor: nativeTokens(colors).surfaceSidebar }}>
               {sidebar}
               <ResizeHandle side="right" width={columns.list} onResize={(width) => setDragWidths((current) => ({ ...current, list: width }))} onCommit={(width) => commitWidth("listWidth", width)} />
             </View>
-            <View ref={paneRef} collapsable={false} style={{ flex: 1, minWidth: 0 }}>{pane}</View>
+            <View ref={paneRef} collapsable={false} style={{ flex: 1, minWidth: 0, minHeight: 0, overflow: "hidden" }}>{pane}</View>
             {settingsPanel && columns.panel !== null ? (
-              <View style={{ width: columns.panel, borderLeftWidth: 1, borderLeftColor: colors.border }}>
+              <View style={{ width: columns.panel, minHeight: 0, borderLeftWidth: 1, borderLeftColor: colors.border }}>
                 {settingsPanel}
                 <ResizeHandle side="left" width={columns.panel} onResize={(width) => setDragWidths((current) => ({ ...current, panel: width }))} onCommit={(width) => commitWidth("panelWidth", width)} />
               </View>
@@ -769,7 +847,7 @@ function BotsSurfaceContent({ theme, layout, host, navigation, params, screen = 
           localHost={localHost}
           onDefaultsChange={(patch) => { void commit((values) => ({ ...values, defaults: { ...(values.defaults ?? DEFAULT_BOT_DEFAULTS), ...patch } })); }}
           onDeletePreset={async (preset) => {
-            if (await confirmDialog({ title: "Delete preset", message: `Delete the "${preset.name}" preset? Bots made from it stay.`, confirmLabel: "Delete", destructive: true })) {
+            if (await confirmDialog({ title: t("dialog.deletePreset.title"), message: t("dialog.deletePreset.message", { name: preset.name }), confirmLabel: t("common.delete"), destructive: true })) {
               await commit((values) => ({ ...values, presets: (values.presets ?? []).filter((entry) => entry.id !== preset.id) }));
             }
           }}
@@ -789,7 +867,7 @@ function BotsSurfaceContent({ theme, layout, host, navigation, params, screen = 
                 select({ botId: first.id, chatId: null }, { open: true, section: "overview" });
                 setPanel({ open: true, section: "overview" });
               }
-              if (bots.length > 1) toast.show(`Added ${bots.length} bots`, { variant: "success" });
+              if (bots.length > 1) toast.show(t("chat.addedBots", { count: bots.length }), { variant: "success" });
             }
           }}
         />
@@ -800,12 +878,12 @@ function BotsSurfaceContent({ theme, layout, host, navigation, params, screen = 
       {renaming ? (
         <RenameDialog
           colors={colors}
-          title="Rename bot"
+          title={t("menu.renameBot")}
           initialValue={renaming.name}
           placeholder={renaming.name}
           onClose={() => setRenaming(null)}
           onSubmit={async (name) => {
-            if (!(await updateBot(renaming.id, { name }, true))) throw new Error("Unable to save");
+            if (!(await updateBot(renaming.id, { name }, true))) throw new Error(t("common.unableToSave"));
             // The identity section holds its own copy of the name.
             if (panel.open && selection?.botId === renaming.id) setPanelVersion((version) => version + 1);
           }}
@@ -857,15 +935,17 @@ interface SelectedChatProps {
   layout: PluginScreenProps["layout"];
   keyboardOpen: boolean;
   typeVersion: number;
+  visible: boolean;
   onBack?(): void;
   onBotMenu(anchor: LayoutRectangle | null): void;
   onTogglePanel(): void;
   onStarted(chatId: string): void;
   onOpenChat(chatId: string): void;
+  onOpenChatInBots(chatId: string): void;
   onOpenBotChat?(botId: string, chatId: string): void;
 }
 
-function SelectedChat({ colors, bot, library, selection, selectionIdentity, localHost, panelOpen, hostHeader, layout, keyboardOpen, typeVersion, onBack, onBotMenu, onTogglePanel, onStarted, onOpenChat, onOpenBotChat }: SelectedChatProps) {
+function SelectedChat({ colors, bot, library, selection, selectionIdentity, localHost, panelOpen, hostHeader, layout, keyboardOpen, typeVersion, visible, onBack, onBotMenu, onTogglePanel, onStarted, onOpenChat, onOpenChatInBots, onOpenBotChat }: SelectedChatProps) {
   const host = useBotHost(bot.hostId, localHost);
   const chat = useChat(host.api, selection.chatId, host.isLocal);
   const ensureHome = useRpc(ensureBotHomeRpc);
@@ -943,11 +1023,13 @@ function SelectedChat({ colors, bot, library, selection, selectionIdentity, loca
       layout={layout}
       keyboardOpen={keyboardOpen}
       typeVersion={typeVersion}
+      visible={visible}
       onBack={onBack}
       onBotMenu={onBotMenu}
       onTogglePanel={onTogglePanel}
       onStart={start}
       onOpenChat={onOpenChat}
+      onOpenChatInBots={onOpenChatInBots}
       onOpenBotChat={onOpenBotChat}
     />
   );

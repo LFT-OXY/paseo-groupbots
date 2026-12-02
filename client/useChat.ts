@@ -87,6 +87,10 @@ export function useChat(api: PaseoApi | null, agentId: string | null, restoreCar
     // on daemons that don't support whole-turn pagination yet.
     const restoreWindow = async (tail: TimelinePage): Promise<TimelinePage> => {
       let result = tail;
+      if (result.entries.length === 0) {
+        if (result.hasOlder) throw new Error("Chat history returned an incomplete page. Retry to load it again.");
+        return result;
+      }
       const oldest = startCursor && startCursor.epoch === tail.startCursor?.epoch ? startCursor.seq : null;
       const count = Math.max(entries.length, tail.entries.length);
       while (!disposed && result.startCursor && result.entries.length > 0) {
@@ -138,8 +142,18 @@ export function useChat(api: PaseoApi | null, agentId: string | null, restoreCar
           if (page.error) throw new Error(page.error);
           // A new epoch or a gap means our cursor no longer lines up: the page is a fresh tail.
           const reset = replace || page.reset || page.staleCursor || page.gap;
+          // 增量拉取触发 reset/staleCursor/gap 但未携带 tail 数据时，主动补拉 tail，避免清空已有可见消息。
+          if (!replace && reset && page.entries.length === 0 && entries.length > 0) {
+            page = await handle.timeline.refetch({ direction: "tail", projection: "projected", limit: TIMELINE_PAGE_SIZE });
+            if (disposed) return;
+            if (page.error) throw new Error(page.error);
+          }
           if (reset) page = await restoreWindow(page);
           if (disposed) return;
+          // 同一 epoch 下的刷新若意外返回空结果，不覆盖本地已有消息，交由错误态重试。
+          if (reset && page.entries.length === 0 && entries.length > 0 && endCursor && page.epoch === endCursor.epoch && !page.reset) {
+            throw new Error("Chat history returned empty while refreshing. Retry to load it again.");
+          }
           if (reset) {
             startCursor = page.startCursor;
             endCursor = page.endCursor;

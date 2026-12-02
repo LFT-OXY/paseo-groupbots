@@ -5,7 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { EMPTY_LIBRARY, type Library } from "../shared/bot";
 import { botDataPath, pluginDataPath } from "../server/bot-home";
 import { CommandAllowlist } from "../server/commands";
-import { deleteSkill, importSkills, librarySkillPath, readSkill, writeSkill } from "../server/library";
+import { deleteSkill, importSkills, librarySkillPath, MAX_FILE_BYTES, readSkill, writeSkill } from "../server/library";
 import { MemoryJournal } from "../server/journal";
 import { acceptProposal, createProposal, dismissProposal } from "../server/proposals";
 import { exportBot, importBot, importTeam } from "../server/share";
@@ -104,8 +104,8 @@ describe("durable user data", () => {
 
   it("keeps an existing skill intact when a refresh cannot download a bounded file", async () => {
     await writeSkill({ id: "keep", text: "original" });
-    vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response("x".repeat(512 * 1024 + 1)));
-    await expect(importSkills({ source: "https://example.test/keep/SKILL.md" })).rejects.toThrow("512 KB");
+    vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response("x".repeat(MAX_FILE_BYTES + 1)));
+    await expect(importSkills({ source: "https://example.test/keep/SKILL.md" })).rejects.toThrow("2 MB");
     expect((await readSkill({ id: "keep" })).text).toBe("original");
   });
 

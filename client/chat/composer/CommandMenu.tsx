@@ -3,6 +3,7 @@ import { ScrollView } from "@getpaseo/plugin/client/ui";
 import { Pressable, Text, View } from "react-native";
 import { nativeTokens } from "../../native";
 import { ui } from "../../typography";
+import { useI18n } from "../../i18n";
 import type { SlashCommand } from "./logic";
 
 type Colors = PluginTheme["colors"];
@@ -29,8 +30,9 @@ export function CommandMenu({
   onHover(index: number): void;
   onSelect(command: SlashCommand): void;
 }) {
+  const { bi } = useI18n();
   const tokens = nativeTokens(colors);
-  const empty = loading ? "Loading..." : error ?? "No results found.";
+  const empty = loading ? bi("Loading...", "加载中...") : error ?? bi("No results found.", "未找到匹配的命令。");
   return (
     <View
       accessibilityRole="menu"

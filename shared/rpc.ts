@@ -1,6 +1,6 @@
 import { defineRpc } from "@getpaseo/plugin";
 import { z } from "zod";
-import { BotGroupSchema, BotMcpServerSchema, BotSchema, McpServerConfigSchema, McpToolSchema, TeamFileTeamSchema } from "./bot";
+import { BotGroupSchema, BotMcpServerSchema, BotSchema, McpServerConfigSchema, McpToolSchema, TeamFileTeamSchema, utf8Bytes } from "./bot";
 import { ProposalSchema, ProposalSkillSchema } from "./proposals";
 
 const BotId = z.string().regex(/^[a-z0-9-]+$/);
@@ -110,7 +110,50 @@ const ImportedSkillSchema = z.object({ id: SkillName, description: z.string(), s
 export const skillImportRpc = defineRpc({
   name: "bots.library.import-skills",
   input: z.object({ source: z.string().min(1).max(500) }),
-  output: z.object({ skills: z.array(ImportedSkillSchema) }),
+  output: z.object({ skills: z.array(ImportedSkillSchema), skipped: z.array(z.object({ skillId: SkillName, files: z.array(z.string()) })).optional() }),
+});
+
+export const skillImportStartRpc = defineRpc({
+  name: "bots.library.import-skills-start",
+  input: z.object({ source: z.string().min(1).max(500) }),
+  output: z.object({ jobId: z.string().min(1) }),
+});
+
+export const skillImportStatusRpc = defineRpc({
+  name: "bots.library.import-skills-status",
+  input: z.object({ jobId: z.string().min(1) }),
+  output: z.discriminatedUnion("status", [
+    z.object({ status: z.literal("running") }),
+    z.object({
+      status: z.literal("done"),
+      seq: z.number().int().positive().optional(),
+      skills: z.array(ImportedSkillSchema),
+      skipped: z.array(z.object({ skillId: SkillName, files: z.array(z.string()) })).optional(),
+    }),
+    z.object({ status: z.literal("error"), error: z.string() }),
+  ]),
+});
+
+const PendingSkillImportSchema = z.object({
+  jobId: z.string().min(1),
+  seq: z.number().int().positive().optional(),
+  skills: z.array(ImportedSkillSchema),
+  skipped: z.array(z.object({ skillId: SkillName, files: z.array(z.string()) })).optional(),
+});
+
+export const skillImportPendingRpc = defineRpc({
+  name: "bots.library.import-skills-pending",
+  input: z.object({}),
+  output: z.object({
+    pending: z.array(PendingSkillImportSchema),
+    hasRunning: z.boolean().optional(),
+  }),
+});
+
+export const skillImportAckRpc = defineRpc({
+  name: "bots.library.import-skills-ack",
+  input: z.object({ jobIds: z.array(z.string().min(1)).max(100) }),
+  output: z.object({ ok: z.boolean() }),
 });
 
 export const skillReadRpc = defineRpc({
@@ -122,7 +165,7 @@ export const skillReadRpc = defineRpc({
 /** Creates or replaces a library skill's SKILL.md; returns its frontmatter description and hash. */
 export const skillWriteRpc = defineRpc({
   name: "bots.library.write-skill",
-  input: z.object({ id: SkillName, text: z.string().max(256_000) }),
+  input: z.object({ id: SkillName, text: z.string().refine((text) => utf8Bytes(text) <= 2 * 1024 * 1024, "A skill file must be at most 2 MB.") }),
   output: z.object({ description: z.string(), sha: z.string() }),
 });
 

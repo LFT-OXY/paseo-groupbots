@@ -17,6 +17,7 @@ import { SearchField } from "./panel/controls";
 import { contextMenuProps, measureAnchor } from "./ui/Menu";
 import { tooltip } from "./ui/Tooltip";
 import { trackSidebarPosition } from "./web";
+import { useI18n } from "./i18n";
 
 // Paseo's sidebar, reproduced from components/left-sidebar.tsx, sidebar-workspace-list.tsx
 // and components/sidebar/*: bot rows are project rows, chat rows are workspace rows.
@@ -67,6 +68,7 @@ interface BotSidebarProps {
   onDisplayMenu(anchor: LayoutRectangle): void;
   onEditTeam(group: BotGroup): void;
   onTeamMap(): void;
+  onOpenSettings?(): void;
 }
 
 const noSelect = { userSelect: "none" } as object;
@@ -74,7 +76,8 @@ const noSelect = { userSelect: "none" } as object;
 const CHEVRON_COLOR = "#9ca3af";
 
 export function BotSidebar(props: BotSidebarProps) {
-  const { colors, bots, openTab, ui: listUi, hiddenArchivedCount, bottomInset, onNewBot, onShowArchived, onTeamMap, onEditTeam } = props;
+  const { colors, bots, openTab, ui: listUi, hiddenArchivedCount, bottomInset, onNewBot, onShowArchived, onTeamMap, onEditTeam, onOpenSettings } = props;
+  const { t } = useI18n();
   const tokens = nativeTokens(colors);
   const [query, setQuery] = useState("");
   const listRef = useRef<NativeScrollView>(null);
@@ -104,13 +107,13 @@ export function BotSidebar(props: BotSidebarProps) {
     return (
       <View style={{ flex: 1, paddingBottom: bottomInset, backgroundColor: tokens.surfaceSidebar }}>
         <Splash colors={colors} background={tokens.surfaceSidebar} />
-        <Footer colors={colors} onNewBot={onNewBot} onTeamMap={onTeamMap} />
+        <Footer colors={colors} onNewBot={onNewBot} onTeamMap={onTeamMap} onOpenSettings={onOpenSettings} />
       </View>
     );
   }
   return (
     <View style={{ flex: 1, paddingBottom: bottomInset, backgroundColor: tokens.surfaceSidebar }}>
-      {available.length || query ? <View style={{ paddingHorizontal: 8, paddingTop: 8, paddingBottom: 6 }}><SearchField colors={colors} value={query} onChangeText={setQuery} placeholder="Find bots…" /></View> : null}
+      {available.length || query ? <View style={{ paddingHorizontal: 8, paddingTop: 8, paddingBottom: 6 }}><SearchField colors={colors} value={query} onChangeText={setQuery} placeholder={t("sidebar.findBots")} /></View> : null}
       <ScrollView
         ref={listRef}
         testID="bots-chat-list"
@@ -124,22 +127,22 @@ export function BotSidebar(props: BotSidebarProps) {
         {shown.map((bot) => (
           <BotGroup key={bot.id} {...rowProps} tokens={tokens} bot={bot} lead={bot.id === leadId} pinnedIds={pinnedIds} />
         ))}
-        {terms.length > 0 && shown.length === 0 ? <EmptyState colors={colors} title="No matching bots" description="Search by name, role or description." action={{ icon: "X", label: "Clear search", onPress: () => setQuery("") }} /> : openTab?.group && shown.length === 0 ? (
-          <EmptyState colors={colors} title="No bots on this team" description="Add bots to it in the team's settings." action={{ icon: "Pencil", label: "Edit team", onPress: () => onEditTeam(openTab.group!) }} />
+        {terms.length > 0 && shown.length === 0 ? <EmptyState colors={colors} title={t("sidebar.noMatchingBots")} description={t("sidebar.noMatchingBotsDesc")} action={{ icon: "X", label: t("sidebar.clearSearch"), onPress: () => setQuery("") }} /> : openTab?.group && shown.length === 0 ? (
+          <EmptyState colors={colors} title={t("sidebar.noBotsOnTeam")} description={t("sidebar.noBotsOnTeamDesc")} action={{ icon: "Pencil", label: t("sidebar.editTeam"), onPress: () => onEditTeam(openTab.group!) }} />
         ) : bots.length === 0 ? (
           hiddenArchivedCount > 0 ? (
             <EmptyState
               colors={colors}
-              title="All bots are archived"
-              description="Show archived bots to see them here."
-              action={{ icon: "Archive", label: "Show archived", onPress: onShowArchived }}
+              title={t("sidebar.allBotsArchived")}
+              description={t("sidebar.allBotsArchivedDesc")}
+              action={{ icon: "Archive", label: t("sidebar.showArchived"), onPress: onShowArchived }}
             />
           ) : (
-            <EmptyState colors={colors} title="No bots yet" description="Create a bot to get started" action={{ icon: "Plus", label: "New bot", onPress: onNewBot }} />
+            <EmptyState colors={colors} title={t("sidebar.noBotsYet")} description={t("sidebar.noBotsYetDesc")} action={{ icon: "Plus", label: t("sidebar.newBot"), onPress: onNewBot }} />
           )
         ) : null}
       </ScrollView>
-      <Footer colors={colors} onNewBot={onNewBot} onTeamMap={onTeamMap} />
+      <Footer colors={colors} onNewBot={onNewBot} onTeamMap={onTeamMap} onOpenSettings={onOpenSettings} />
     </View>
   );
 }
@@ -147,16 +150,17 @@ export function BotSidebar(props: BotSidebarProps) {
 // ------------------------------------------------------------------ header / footer / empty
 
 function SectionHeader({ colors, onDisplayMenu }: { colors: Colors; onDisplayMenu(anchor: LayoutRectangle): void }) {
+  const { t } = useI18n();
   const ref = useRef<View>(null);
   const { hovered, hoverProps } = useHover();
   return (
     <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8, paddingLeft: 8, paddingRight: 4, paddingTop: 4, paddingBottom: 4 }}>
-      <Text style={[{ fontSize: ui(12), color: colors.foregroundMuted }, noSelect]}>Bots</Text>
+      <Text style={[{ fontSize: ui(12), color: colors.foregroundMuted }, noSelect]}>{t("common.bots")}</Text>
       <Pressable
         ref={ref}
         accessibilityRole="button"
-        accessibilityLabel="Bot list options"
-        {...tooltip("Bot list options", "bottom")}
+        accessibilityLabel={t("sidebar.botListOptions")}
+        {...tooltip(t("sidebar.botListOptions"), "bottom")}
         onPress={() => void measureAnchor(ref).then((anchor) => anchor && onDisplayMenu(anchor))}
         {...hoverProps}
         style={{ width: 28, height: 28, alignItems: "center", justifyContent: "center", borderRadius: 6, backgroundColor: hovered ? colors.surface1 : "transparent" }}
@@ -167,14 +171,15 @@ function SectionHeader({ colors, onDisplayMenu }: { colors: Colors; onDisplayMen
   );
 }
 
-function Footer({ colors, onNewBot, onTeamMap }: { colors: Colors; onNewBot(): void; onTeamMap(): void }) {
+function Footer({ colors, onNewBot, onTeamMap, onOpenSettings }: { colors: Colors; onNewBot(): void; onTeamMap(): void; onOpenSettings?(): void }) {
+  const { t } = useI18n();
   const openLibrary = useOpenLibrary();
   const { hovered, hoverProps } = useHover();
   return (
     <View style={{ flexDirection: "row", alignItems: "center", gap: 8, paddingHorizontal: 8, paddingVertical: 12, borderTopWidth: 1, borderTopColor: colors.border }}>
       <Pressable
         accessibilityRole="button"
-        accessibilityLabel="New bot"
+        accessibilityLabel={t("sidebar.newBot")}
         onPress={onNewBot}
         {...hoverProps}
         style={({ pressed }) => [
@@ -195,11 +200,12 @@ function Footer({ colors, onNewBot, onTeamMap }: { colors: Colors; onNewBot(): v
       >
         <Icon name="Plus" size={14} color={hovered ? colors.foreground : colors.foregroundMuted} />
         <Text numberOfLines={1} style={{ minWidth: 0, flexShrink: 1, fontSize: ui(14), color: hovered ? colors.foreground : colors.foregroundMuted }}>
-          New bot
+          {t("sidebar.newBot")}
         </Text>
       </Pressable>
-      <FooterIconButton colors={colors} icon="Network" label="Team map" onPress={onTeamMap} />
-      <FooterIconButton colors={colors} icon="Blocks" label="Skills & Tools" onPress={() => openLibrary()} />
+      <FooterIconButton colors={colors} icon="Network" label={t("team.teamMap")} onPress={onTeamMap} />
+      <FooterIconButton colors={colors} icon="Blocks" label={t("sidebar.skillsAndTools")} onPress={() => openLibrary()} />
+      {onOpenSettings ? <FooterIconButton colors={colors} icon="Settings" label={t("sidebar.pluginSettings")} onPress={onOpenSettings} /> : null}
     </View>
   );
 }
@@ -270,6 +276,7 @@ type PinnedProps = BotSidebarProps & { pins: BotListUi["pinnedChats"]; botById: 
 
 function PinnedSection(props: PinnedProps) {
   const { colors, pins, ui: listUi, touch, onTogglePinnedSection } = props;
+  const { t } = useI18n();
   const collapsed = listUi.pinnedCollapsed;
   const [expanded, setExpanded] = useState(false);
   const visible = expanded ? pins : pins.slice(0, SIDEBAR_GROUP_LIMIT);
@@ -278,13 +285,13 @@ function PinnedSection(props: PinnedProps) {
     <View style={{ marginBottom: 4 }}>
       <Pressable
         accessibilityRole="button"
-        accessibilityLabel="Pinned"
+        accessibilityLabel={t("sidebar.pinned")}
         accessibilityState={{ expanded: !collapsed }}
         onPress={onTogglePinnedSection}
         {...hoverProps}
         style={[{ minHeight: 36, flexDirection: "row", alignItems: "center", alignSelf: "flex-start", gap: 4, paddingHorizontal: 8, paddingVertical: 4 }, noSelect]}
       >
-        <Text style={{ fontSize: ui(12), color: colors.foregroundMuted }}>Pinned</Text>
+        <Text style={{ fontSize: ui(12), color: colors.foregroundMuted }}>{t("sidebar.pinned")}</Text>
         {hovered || touch ? <Icon name={collapsed ? "ChevronRight" : "ChevronDown"} size={12} color={colors.foregroundMuted} /> : null}
       </Pressable>
       {collapsed ? null : (
@@ -378,6 +385,7 @@ function BotGroup(props: GroupProps) {
 }
 
 function BotRow({ colors, tokens, bot, lead, touch, isOpen, aggregate, hostLabel, onToggle, onSelect, onBotMenu }: GroupProps & { isOpen: boolean; aggregate: ChatBucket | null; hostLabel: string | null }) {
+  const { t, bi } = useI18n();
   const [hovered, setHovered] = useState(false);
   const kebabRef = useRef<View>(null);
   const plus = useHover();
@@ -427,7 +435,7 @@ function BotRow({ colors, tokens, bot, lead, touch, isOpen, aggregate, hostLabel
         </View>
         <Text numberOfLines={1} style={{ minWidth: 0, flexShrink: 1, fontSize: ui(14), color: colors.foregroundMuted, opacity: bot.archived ? 0.6 : 1 }}>
           {bot.name}
-          {hostLabel ? ` · ${hostLabel} offline` : ""}
+          {hostLabel ? bi(" · {host} offline", " · {host} 离线", { host: hostLabel }) : ""}
         </Text>
         {lead ? <Icon name="Crown" size={12} color={colors.foregroundMuted} /> : null}
       </View>
@@ -435,8 +443,8 @@ function BotRow({ colors, tokens, bot, lead, touch, isOpen, aggregate, hostLabel
         <View style={{ width: 24, height: 24, alignItems: "center", justifyContent: "center", flexShrink: 0, opacity: actionsVisible ? 1 : 0 }} pointerEvents={actionsVisible ? "auto" : "none"}>
           <Pressable
             accessibilityRole="button"
-            accessibilityLabel={`New chat with ${bot.name}`}
-            {...tooltip("New chat", "bottom")}
+            accessibilityLabel={bi("New chat with {name}", "与 {name} 发起新会话", { name: bot.name })}
+            {...tooltip(t("sidebar.newChat"), "bottom")}
             hitSlop={8}
             onPress={() => onSelect({ botId: bot.id, chatId: null })}
             {...plus.hoverProps}
@@ -456,7 +464,7 @@ function BotRow({ colors, tokens, bot, lead, touch, isOpen, aggregate, hostLabel
           <KebabButton
             colors={colors}
             buttonRef={kebabRef}
-            label="Bot actions"
+            label={t("sidebar.botActions")}
             box
             onPress={() => void measureAnchor(kebabRef).then((anchor) => anchor && onBotMenu(bot, anchor, "kebab"))}
           />
@@ -483,10 +491,11 @@ interface ChatRowProps {
 
 /** Paseo's workspace row (sidebar-workspace-list.tsx workspaceRow + sidebar-workspace-row-content.tsx). */
 const ChatRow = memo(function ChatRow({ colors, tokens, chat, bot, selected, touch, hoisted, onPress, onMenu }: ChatRowProps) {
+  const { t, bi } = useI18n();
   const [hovered, setHovered] = useState(false);
   const kebabRef = useRef<View>(null);
   const bucket = chatBucket(chat);
-  const title = displayTitle(chat.title);
+  const title = chat.title?.trim() ? displayTitle(chat.title) : t("chat.newChat");
   const showKebab = hovered || touch;
   const background = selected ? tokens.surfaceSidebarSelected : hovered ? colors.surface1 : "transparent";
   // As in BotRow: the press target sits behind the content and the ⋮ is its sibling, so a
@@ -550,7 +559,7 @@ const ChatRow = memo(function ChatRow({ colors, tokens, chat, bot, selected, tou
           {/* A short scrim in the row's colour hides the title's tail under the kebab, as native does. */}
           {touch ? null : <View pointerEvents="none" style={{ width: 16, backgroundColor: hovered ? colors.surface1 : "transparent" }} />}
           <View style={{ backgroundColor: selected ? tokens.surfaceSidebarSelected : colors.surface1 }}>
-            <KebabButton colors={colors} buttonRef={kebabRef} label="Chat actions" onPress={() => void measureAnchor(kebabRef).then((anchor) => anchor && onMenu(anchor, "kebab"))} />
+            <KebabButton colors={colors} buttonRef={kebabRef} label={t("sidebar.chatActions")} onPress={() => void measureAnchor(kebabRef).then((anchor) => anchor && onMenu(anchor, "kebab"))} />
           </View>
         </View>
       ) : null}
@@ -560,11 +569,12 @@ const ChatRow = memo(function ChatRow({ colors, tokens, chat, bot, selected, tou
 
 /** Paseo's NewWorkspaceGhostRow: the one row indented 16 so it reads as belonging to its bot. */
 function NewChatGhostRow({ colors, tokens, selected, onPress }: { colors: Colors; tokens: NativeTokens; selected: boolean; onPress(): void }) {
+  const { t } = useI18n();
   const { hovered, hoverProps } = useHover();
   return (
     <Pressable
       accessibilityRole="button"
-      accessibilityLabel="New chat"
+      accessibilityLabel={t("sidebar.newChat")}
       accessibilityState={{ selected }}
       onPress={onPress}
       {...hoverProps}
@@ -590,7 +600,7 @@ function NewChatGhostRow({ colors, tokens, selected, onPress }: { colors: Colors
             <Icon name="Plus" size={14} color={hovered || pressed || selected ? colors.foreground : colors.foregroundMuted} />
           </View>
           <Text numberOfLines={1} style={{ minWidth: 0, flexShrink: 1, fontSize: ui(14), color: hovered || pressed || selected ? colors.foreground : colors.foregroundMuted }}>
-            New chat
+            {t("sidebar.newChat")}
           </Text>
         </>
       )}
@@ -600,8 +610,9 @@ function NewChatGhostRow({ colors, tokens, selected, onPress }: { colors: Colors
 
 /** Paseo's SidebarGroupToggleRow. */
 function ShowMoreRow({ colors, expanded, onPress }: { colors: Colors; expanded: boolean; onPress(): void }) {
+  const { t, bi } = useI18n();
   const { hovered, hoverProps } = useHover();
-  const label = expanded ? "Show less" : "Show more";
+  const label = expanded ? t("sidebar.showLess") : bi("Show more", "展开更多");
   return (
     <Pressable
       accessibilityRole="button"

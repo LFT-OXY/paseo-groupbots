@@ -6,7 +6,7 @@ import { useEffect, useState } from "react";
 import { View, type LayoutRectangle } from "react-native";
 import { EMPTY_LIBRARY, type Bot, type BotMcpServer, type BotSettingsValues, type Library, type LibraryMcpServer, type LibrarySkill } from "../../shared/bot";
 import { addMcpServers, forgetItem, newMcpServerId, renameGrants, setBotUses, updateMcpServer, updateSkill, upsertSkills, type LibraryKind } from "../../shared/library";
-import { appsConnectRpc, skillDeleteRpc } from "../../shared/rpc";
+import { appsConnectRpc, skillDeleteRpc, skillImportAckRpc, skillImportPendingRpc } from "../../shared/rpc";
 import type { LibraryTarget } from "../navigation";
 import { errorText, nativeTokens } from "../native";
 import { SlideOver } from "../ui/Columns";
@@ -18,8 +18,10 @@ import { LibraryList } from "./LibraryList";
 import { McpPage } from "./McpPage";
 import { BLANK_SERVER, ImportSheet, ServerSheet, type McpDraft } from "./McpSheets";
 import { BackBar, PAGE_STYLE } from "./parts";
-import { ImportSkillsSheet, NewSkillSheet, type SavedSkill } from "./SkillSheets";
+import { ImportSkillsSheet, NewSkillSheet } from "./SkillSheets";
+import { ackPendingInBatches, applyPendingSkillImportBatch, reconcilePendingSkillImports, type SavedSkill } from "./import-job";
 import { skillQueryKey, SkillPage } from "./SkillPage";
+import { useI18n } from "../i18n";
 
 
 /** Settings sidebar width (constants/layout.ts SETTINGS_DESKTOP_SIDEBAR_WIDTH). */
@@ -51,11 +53,14 @@ interface LibraryViewProps {
  * that pushes the page.
  */
 export function LibraryView({ colors, layout, values, commit, target, onTarget: setTarget, onBack, bottomInset, hostNavigation = false }: LibraryViewProps) {
+  const { bi } = useI18n();
   const compact = layout.compact;
   const toast = useToast();
   const menu = useMenu();
   const queryClient = useQueryClient();
   const deleteSkillFiles = useRpc(skillDeleteRpc);
+  const listPendingImports = useRpc(skillImportPendingRpc);
+  const ackPendingImports = useRpc(skillImportAckRpc);
   const [query, setQuery] = useState("");
   const [sheet, setSheet] = useState<Sheet | null>(null);
   const connectApp = useRpc(appsConnectRpc);
@@ -74,7 +79,7 @@ export function LibraryView({ colors, layout, values, commit, target, onTarget: 
     const account = appAccounts.data?.accounts.find((entry) => entry.slug === pending.slug && entry.status === "connected" && !pending.known.includes(entry.id));
     if (account) {
       const name = appCatalog.data?.apps.find((app) => app.slug === pending.slug)?.name ?? pending.slug;
-      toast.show(`Connected ${name}`, { variant: "success" });
+      toast.show(bi("Connected {name}", "已连接 {name}", { name }), { variant: "success" });
       setPending(null);
       setTarget({ kind: "app", id: pending.slug });
       void invalidateApps();
@@ -96,17 +101,96 @@ export function LibraryView({ colors, layout, values, commit, target, onTarget: 
       return { ...values, library: next.library ?? current, bots: next.bots ?? values.bots };
     });
 
-  const addSkills = async (skills: SavedSkill[]) => {
-    if (skills.length === 0) return;
-    if (!(await save((current) => ({ library: upsertSkills(current, skills) })))) return;
+  const addSkills = async (skills: SavedSkill[], skippedCount = 0, jobId?: string, seq?: number): Promise<boolean> => {
+    if (skills.length === 0) return false;
+    let appliedSkills: SavedSkill[] = skills;
+    if (!(await save((current) => {
+      if (jobId) {
+        // 前台带 jobId/seq 的导入统一走原子去重（不推进全局水位线）；若已被消费则不覆盖 reviewedSha，仅补 ack。
+        const applied = applyPendingSkillImportBatch(current, [{ jobId, ...(typeof seq === "number" ? { seq } : {}), skills }]);
+        appliedSkills = applied.appliedSkills;
+        return { library: applied.library };
+      }
+      return { library: upsertSkills(current, skills) };
+    }))) return false;
+    if (jobId) void ackPendingInBatches([jobId], ackPendingImports).catch(() => {});
     for (const skill of skills) void queryClient.invalidateQueries({ queryKey: skillQueryKey(skill.id) });
-    const unreviewed = skills.filter((skill) => !skill.reviewedSha).length;
-    toast.show(
-      `${skills.length === 1 ? `Added ${skills[0]!.id}` : `Added ${skills.length} skills`}${unreviewed ? `. Review ${unreviewed === 1 ? "it" : "them"} before bots use ${unreviewed === 1 ? "it" : "them"}.` : ""}`,
-      { variant: "success" },
-    );
+    if (appliedSkills.length > 0) {
+      const unreviewed = appliedSkills.filter((skill) => !skill.reviewedSha).length;
+      const base = appliedSkills.length === 1
+        ? bi("Added {id}", "已添加技能 {id}", { id: appliedSkills[0]!.id })
+        : bi("Added {count} skills", "已添加 {count} 个技能", { count: appliedSkills.length });
+      const skippedNote = skippedCount > 0
+        ? bi(" ({count} skipped file(s))", "（已跳过 {count} 个非文本或超大文件）", { count: skippedCount })
+        : "";
+      const reviewNote = unreviewed
+        ? bi(". Review {pronoun} before bots use {pronoun}.", "。启用前请先复核内容。", { pronoun: unreviewed === 1 ? "it" : "them" })
+        : "";
+      toast.show(`${base}${skippedNote}${reviewNote}`, { variant: "success" });
+    }
     setTarget({ kind: "skill", id: skills[0]!.id });
+    return true;
   };
+
+  // 打开技能库时分批认领服务端已落盘但尚未登记的异步导入；
+  // 若服务端仍有任务运行中、保存返回 false 或发生瞬时网络错误，按退避间隔持续重试直到确认无运行中/待处理任务。
+  useEffect(() => {
+    let active = true;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    let retryDelayMs = 1000;
+    const scheduleRetry = (backoff: boolean) => {
+      if (!active) return;
+      const delay = backoff ? retryDelayMs : 1000;
+      retryDelayMs = backoff ? Math.min(retryDelayMs * 2, 8000) : 1000;
+      timer = setTimeout(() => { void poll(); }, delay);
+    };
+    const poll = async () => {
+      try {
+        const result = await reconcilePendingSkillImports({
+          listPending: () => listPendingImports({}),
+          ackPending: (input) => ackPendingImports(input),
+          commitBatch: async (records) => {
+            if (!active) return { saved: false, appliedSkills: [], skippedCount: 0 };
+            let appliedSkills: SavedSkill[] = [];
+            let skippedCount = 0;
+            // 在 commit 回调内部依据最新水位线与 appliedImportJobIds 原子去重，避免并发覆盖 reviewedSha。
+            const saved = await save((current) => {
+              const applied = applyPendingSkillImportBatch(current, records, { advanceWatermark: true });
+              appliedSkills = applied.appliedSkills;
+              skippedCount = applied.skippedCount;
+              return { library: applied.library };
+            });
+            if (!saved) return { saved: false, appliedSkills: [], skippedCount: 0 };
+            if (appliedSkills.length > 0) {
+              for (const skill of appliedSkills) void queryClient.invalidateQueries({ queryKey: skillQueryKey(skill.id) });
+              const base = appliedSkills.length === 1
+                ? bi("Added {id}", "已添加技能 {id}", { id: appliedSkills[0]!.id })
+                : bi("Added {count} skills", "已添加 {count} 个技能", { count: appliedSkills.length });
+              const skippedNote = skippedCount > 0
+                ? bi(" ({count} skipped file(s))", "（已跳过 {count} 个非文本或超大文件）", { count: skippedCount })
+                : "";
+              toast.show(`${base}${skippedNote}`, { variant: "success" });
+            }
+            return { saved: true, appliedSkills, skippedCount };
+          },
+        });
+        if (result.needsRetry) {
+          scheduleRetry(true);
+        } else if (result.hasRunning) {
+          scheduleRetry(false);
+        } else {
+          retryDelayMs = 1000;
+        }
+      } catch {
+        scheduleRetry(true);
+      }
+    };
+    void poll();
+    return () => {
+      active = false;
+      if (timer) clearTimeout(timer);
+    };
+  }, []);
 
   const addServers = async (drafts: BotMcpServer[]) => {
     let ids: string[] = [];
@@ -142,7 +226,7 @@ export function LibraryView({ colors, layout, values, commit, target, onTarget: 
       await openExternalUrl(url);
     } catch (error) {
       setPending(null);
-      toast.error(`Couldn't start the sign-in: ${errorText(error)}`);
+      toast.error(bi("Couldn't start the sign-in: {error}", "无法启动登录：{error}", { error: errorText(error) }));
     }
   };
 
@@ -158,7 +242,7 @@ export function LibraryView({ colors, layout, values, commit, target, onTarget: 
     try {
       await deleteSkillFiles({ id });
     } catch (error) {
-      toast.error(`Couldn't delete the files: ${errorText(error)}`);
+      toast.error(bi("Couldn't delete the files: {error}", "删除文件失败：{error}", { error: errorText(error) }));
       return;
     }
     if (await save((current, currentBots) => ({ library: { ...current, skills: current.skills.filter((skill) => skill.id !== id) }, bots: forgetItem(currentBots, "skill", id) }))) {
@@ -177,10 +261,10 @@ export function LibraryView({ colors, layout, values, commit, target, onTarget: 
       anchor,
       align: "end",
       width: 220,
-      title: "Add skill",
+      title: bi("Add skill", "添加技能"),
       entries: [
-        { label: "Import skills", icon: "Download", onSelect: () => setSheet({ kind: "import-skills" }) },
-        { label: "New skill", icon: "FilePlus", onSelect: () => setSheet({ kind: "new-skill" }) },
+        { label: bi("Import skills", "导入技能"), icon: "Download", onSelect: () => setSheet({ kind: "import-skills" }) },
+        { label: bi("New skill", "新建技能"), icon: "FilePlus", onSelect: () => setSheet({ kind: "new-skill" }) },
       ],
     });
 
@@ -189,10 +273,10 @@ export function LibraryView({ colors, layout, values, commit, target, onTarget: 
       anchor,
       align: "end",
       width: 220,
-      title: "Add MCP server",
+      title: bi("Add MCP server", "添加 MCP 服务"),
       entries: [
-        { label: "New server", icon: "Plus", onSelect: () => setSheet({ kind: "new-server", initial: BLANK_SERVER }) },
-        { label: "Import config", icon: "Import", onSelect: () => setSheet({ kind: "paste-servers" }) },
+        { label: bi("New server", "新建服务"), icon: "Plus", onSelect: () => setSheet({ kind: "new-server", initial: BLANK_SERVER }) },
+        { label: bi("Import config", "导入配置"), icon: "Import", onSelect: () => setSheet({ kind: "paste-servers" }) },
       ],
     });
 
@@ -210,7 +294,7 @@ export function LibraryView({ colors, layout, values, commit, target, onTarget: 
     shown?.kind === "app" && appAccountsFor.length
       ? (appCatalog.data?.apps.find((entry) => entry.slug === shown.id) ?? { slug: shown.id, name: shown.id, description: "", logo: null, domain: null, noAuth: false })
       : undefined;
-  const pageTitle = skill ? skill.id : server ? server.name : app ? app.name : shown?.kind === "apps" ? "Connected apps" : "";
+  const pageTitle = skill ? skill.id : server ? server.name : app ? app.name : shown?.kind === "apps" ? bi("Connected apps", "已连接应用") : "";
   const showTitle = !compact;
 
   const page = skill ? (
@@ -222,7 +306,16 @@ export function LibraryView({ colors, layout, values, commit, target, onTarget: 
       showTitle={showTitle}
       onPatch={(patch) => patchSkill(skill.id, patch)}
       onToggleBot={(bot, on) => toggleBot("skill", skill.id, bot, on)}
-      onImported={(skills) => void save((current) => ({ library: upsertSkills(current, skills) }))}
+      onImported={(skills, _skippedCount, jobId, seq) => {
+        void save((current) => {
+          if (jobId) {
+            return { library: applyPendingSkillImportBatch(current, [{ jobId, ...(typeof seq === "number" ? { seq } : {}), skills }]).library };
+          }
+          return { library: upsertSkills(current, skills) };
+        }).then((ok) => {
+          if (ok && jobId) void ackPendingInBatches([jobId], ackPendingImports).catch(() => {});
+        });
+      }}
       onDelete={() => void removeSkill(skill.id)}
     />
   ) : server ? (
@@ -283,7 +376,7 @@ export function LibraryView({ colors, layout, values, commit, target, onTarget: 
         // Phones stack a page over the list, so a swipe or Back returns to it.
         <View style={{ flex: 1 }}>
           <View style={{ flex: 1, backgroundColor: nativeTokens(colors).surfaceSidebar }}>
-            <BackBar colors={colors} title="Skills & Tools" backLabel="Back to bots" onBack={onBack} />
+            <BackBar colors={colors} title={bi("Skills & Tools", "技能与工具")} backLabel={bi("Back to bots", "返回 Bots")} onBack={onBack} />
             {list}
           </View>
           {shown ? (
@@ -306,9 +399,9 @@ export function LibraryView({ colors, layout, values, commit, target, onTarget: 
         <ImportSkillsSheet
           colors={colors}
           onClose={() => setSheet(null)}
-          onImported={(skills) => {
+          onImported={(skills, skippedCount, jobId, seq) => {
             setSheet(null);
-            void addSkills(skills);
+            void addSkills(skills, skippedCount, jobId, seq);
           }}
         />
       ) : null}

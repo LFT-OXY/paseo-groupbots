@@ -4,6 +4,7 @@ import { Pressable, View } from "react-native";
 import { nativeTokens } from "../../native";
 import { measureAnchor, useMenu } from "../../ui/Menu";
 import { tooltip, tooltipsShown } from "../../ui/Tooltip";
+import { useI18n } from "../../i18n";
 import { formatSessionCost, formatTokenCount, meterTone, ringRotations, type ContextUsage } from "./logic";
 
 type Colors = PluginTheme["colors"];
@@ -19,6 +20,7 @@ const AMBER_500 = "#f59e0b";
  * compact) pressing opens the same lines in a small anchored panel.
  */
 export function ContextMeter({ colors, usage, pending, glyphSize }: { colors: Colors; usage: ContextUsage | null; pending: boolean; glyphSize: number }) {
+  const { bi } = useI18n();
   const tokens = nativeTokens(colors);
   const menu = useMenu();
   const anchor = useRef<View>(null);
@@ -35,7 +37,9 @@ export function ContextMeter({ colors, usage, pending, glyphSize }: { colors: Co
   const progress = tone === "danger" ? colors.statusDanger : tone === "warning" ? AMBER_500 : colors.foregroundMuted;
   const cost = usage.costUsd !== null ? formatSessionCost(usage.costUsd) : null;
   const tokensLine = `${formatTokenCount(usage.used)} / ${formatTokenCount(usage.max)} tokens`;
-  const costLine = cost ? `Session cost ${cost}` : null;
+  const costLine = cost ? bi("Session cost {cost}", "会话费用 {cost}", { cost }) : null;
+  const usedLine = bi("{percent}% used", "已用 {percent}%", { percent: rounded });
+  const title = bi("Context window", "上下文窗口");
   const open = async () => {
     if (tooltipsShown()) return;
     const rect = await measureAnchor(anchor);
@@ -45,9 +49,9 @@ export function ContextMeter({ colors, usage, pending, glyphSize }: { colors: Co
       anchor: rect,
       align: "end",
       width: 220,
-      title: "Context window",
+      title,
       entries: [
-        { label: `${rounded}% used`, onSelect: noop },
+        { label: usedLine, onSelect: noop },
         { label: tokensLine, onSelect: noop },
         ...(costLine ? [{ label: costLine, onSelect: noop }] : []),
       ],
@@ -57,8 +61,8 @@ export function ContextMeter({ colors, usage, pending, glyphSize }: { colors: Co
     <Pressable
       ref={anchor}
       accessibilityRole="button"
-      accessibilityLabel={`Context window ${rounded}% used`}
-      {...tooltip("Context window", "top", { lines: [`${rounded}% used`], details: costLine ? [tokensLine, costLine] : [tokensLine], delay: 0 })}
+      accessibilityLabel={`${title} ${usedLine}`}
+      {...tooltip(title, "top", { lines: [usedLine], details: costLine ? [tokensLine, costLine] : [tokensLine], delay: 0 })}
       onPress={() => void open()}
       style={{ width: 28, height: 28, borderRadius: 14, alignItems: "center", justifyContent: "center" }}
     >

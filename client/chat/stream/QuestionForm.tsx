@@ -16,6 +16,7 @@ import {
   type QuestionFormQuestion,
 } from "./question";
 import { isWeb, Spinner } from "./ui";
+import { useI18n } from "../../i18n";
 
 type Colors = PluginTheme["colors"];
 
@@ -29,6 +30,7 @@ interface QuestionFormCardProps {
 
 /** Paseo's QuestionFormCard (components/question-form-card.tsx). */
 export function QuestionFormCard({ colors, input, compact, isResponding, onRespond }: QuestionFormCardProps) {
+  const { bi } = useI18n();
   const tokens = nativeTokens(colors);
   const questions = useMemo(() => parseQuestionFormQuestions(input), [input]);
   const [selections, setSelections] = useState<Record<number, Set<number>>>({});
@@ -45,7 +47,7 @@ export function QuestionFormCard({ colors, input, compact, isResponding, onRespo
   const activeAnswered = isQuestionAnswered(question, index, selections, otherTexts);
   const isLast = index === questions.length - 1;
   const primaryDisabled = isResponding || (isLast ? !allAnswered : !activeAnswered);
-  const primaryLabel = isLast ? "Submit" : "Next";
+  const primaryLabel = isLast ? bi("Submit", "提交") : bi("Next", "下一步");
   const dismissLabel = resolveDismissLabel(questions);
   const selected = selections[index] ?? new Set<number>();
   const otherText = otherTexts[index] ?? "";
@@ -103,7 +105,7 @@ export function QuestionFormCard({ colors, input, compact, isResponding, onRespo
     submit();
   };
 
-  const placeholder = question.placeholder ?? (question.options.length === 0 ? "Type your answer..." : "Other...");
+  const placeholder = question.placeholder ?? (question.options.length === 0 ? bi("Type your answer...", "请输入回答...") : bi("Other...", "其他..."));
 
   return (
     <View style={{ padding: 12, borderRadius: 8, borderWidth: 1, gap: 12, backgroundColor: colors.surface1, borderColor: colors.border }}>

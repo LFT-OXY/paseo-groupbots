@@ -18,6 +18,7 @@ import { useBotSettings } from "../../useBotSettings";
 import { decideProposal } from "../proposal-decision";
 import { PlanCard } from "./PlanCard";
 import { CardButton } from "./ui";
+import { useI18n } from "../../i18n";
 
 type Colors = PluginTheme["colors"];
 
@@ -33,6 +34,7 @@ const OUTCOME = { pending: "pending", accepted: "approved", dismissed: "rejected
  * setup changes are applied together.
  */
 export function ProposalCard({ colors, compact, proposalId }: { colors: Colors; compact: boolean; proposalId: string }) {
+  const { bi } = useI18n();
   const get = useRpc(proposalGetRpc);
   const accept = useRpc(proposalAcceptRpc);
   const prepare = useRpc(proposalPrepareRpc);
@@ -55,7 +57,7 @@ export function ProposalCard({ colors, compact, proposalId }: { colors: Colors; 
 
   if (query.isPending) return null;
   if (!proposal) {
-    return <Text style={{ marginVertical: 12, fontSize: ui(14), color: colors.foregroundMuted }}>{query.isError ? `Couldn't load the proposal: ${errorText(query.error)}` : "This proposal is no longer available."}</Text>;
+    return <Text style={{ marginVertical: 12, fontSize: ui(14), color: colors.foregroundMuted }}>{query.isError ? bi("Couldn't load the proposal: {error}", "无法加载提议：{error}", { error: errorText(query.error) }) : bi("This proposal is no longer available.", "该提议已不可用。")}</Text>;
   }
 
   const values = settings.status === "ready" ? settings.values : null;
@@ -82,7 +84,7 @@ export function ProposalCard({ colors, compact, proposalId }: { colors: Colors; 
       queryClient.setQueryData(proposalQueryKey(proposal.id), { proposal: saved });
       if (saved.kind === "skill" && saved.status === "accepted") void queryClient.invalidateQueries({ queryKey: skillQueryKey(saved.data.name) });
     } catch (error) {
-      toast.error(`Couldn't finish the proposal: ${errorText(error)}`);
+      toast.error(bi("Couldn't finish the proposal: {error}", "无法完成该提议：{error}", { error: errorText(error) }));
       void query.refetch();
     } finally {
       decisionLock.current = false;
@@ -94,22 +96,22 @@ export function ProposalCard({ colors, compact, proposalId }: { colors: Colors; 
   const footer =
     proposal.status === "pending" ? (
       <>
-        {!receipt && view.warnings.length ? <Alert colors={colors} variant="warning" title="Check these first" description={view.warnings} /> : null}
-        {(receipt ? ["Your decision is saved. Finish it to update this card and notify the proposing chat."] : view.notes).map((note) => (
+        {!receipt && view.warnings.length ? <Alert colors={colors} variant="warning" title={bi("Check these first", "请先核对以下提醒")} description={view.warnings} /> : null}
+        {(receipt ? [bi("Your decision is saved. Finish it to update this card and notify the proposing chat.", "你的决定已保存，请完成同步以更新卡片并通知对应会话。")] : view.notes).map((note) => (
           <Text key={note} style={{ fontSize: ui(14), color: colors.foregroundMuted }}>
             {note}
           </Text>
         ))}
         <View style={compact ? { gap: 8, marginTop: 4 } : { gap: 8, marginTop: 4, flexDirection: "row", flexWrap: "wrap", alignItems: "center" }}>
-          {receipt ? <CardButton colors={colors} label={receipt.status === "accepted" ? "Finish saving" : "Finish dismissal"} icon="RefreshCw" primary busy={!!busy || !values} spinning={!!busy} onPress={() => void decide(receipt.status)} /> : <>
-            <CardButton colors={colors} label="Dismiss" icon="X" busy={!!busy || !values} spinning={busy === "dismiss"} onPress={() => void decide("dismissed")} />
+          {receipt ? <CardButton colors={colors} label={receipt.status === "accepted" ? bi("Finish saving", "完成保存") : bi("Finish dismissal", "完成忽略")} icon="RefreshCw" primary busy={!!busy || !values} spinning={!!busy} onPress={() => void decide(receipt.status)} /> : <>
+            <CardButton colors={colors} label={bi("Dismiss", "忽略")} icon="X" busy={!!busy || !values} spinning={busy === "dismiss"} onPress={() => void decide("dismissed")} />
             <CardButton colors={colors} label={view.action} icon="Check" primary busy={!!busy || !values} spinning={busy === "save"} onPress={() => void decide("accepted")} />
           </>}
         </View>
       </>
     ) : proposal.notification && proposal.notification.status !== "sent" ? <>
-      {proposal.notification.status === "waiting" ? <Text style={{ fontSize: ui(14), color: colors.foregroundMuted }}>Decision saved. The chat will be notified when the bot finishes its current turn and any permission request is resolved.</Text> : <Alert colors={colors} variant="warning" title="Decision saved" description={proposal.notification.error ?? "The proposing chat has not been notified yet."} />}
-      {proposal.notification.status !== "unavailable" ? <CardButton colors={colors} label="Retry notification" icon="RefreshCw" busy={!!busy} spinning={!!busy} onPress={() => void decide(proposal.status === "accepted" ? "accepted" : "dismissed")} /> : null}
+      {proposal.notification.status === "waiting" ? <Text style={{ fontSize: ui(14), color: colors.foregroundMuted }}>{bi("Decision saved. The chat will be notified when the bot finishes its current turn and any permission request is resolved.", "决定已保存。待 Bot 完成当前回复并处理完权限请求后，将通知该会话。")}</Text> : <Alert colors={colors} variant="warning" title={bi("Decision saved", "决定已保存")} description={proposal.notification.error ?? bi("The proposing chat has not been notified yet.", "尚未通知发起提议的会话。")} />}
+      {proposal.notification.status !== "unavailable" ? <CardButton colors={colors} label={bi("Retry notification", "重试通知")} icon="RefreshCw" busy={!!busy} spinning={!!busy} onPress={() => void decide(proposal.status === "accepted" ? "accepted" : "dismissed")} /> : null}
     </> : undefined;
 
   return <PlanCard colors={colors} title={view.titles[proposal.status]} description={view.description} text={view.text} outcome={OUTCOME[proposal.status]} footer={footer} />;

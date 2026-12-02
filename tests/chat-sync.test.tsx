@@ -24,6 +24,7 @@ async function mount(initial: ReturnType<typeof entry>[]) {
   let pauseBefore: Promise<void> | null = null;
   let beforeFlags: { gap?: boolean; epoch?: string } | null = null;
   let afterFlag: "reset" | "staleCursor" | "gap" | null = null;
+  let emptyAfterReset = false;
   const handle = {
     current: () => null,
     subscribe: () => () => {},
@@ -40,6 +41,10 @@ async function mount(initial: ReturnType<typeof entry>[]) {
         }
         const flag = options.direction === "after" ? afterFlag : null;
         afterFlag = null;
+        if (options.direction === "after" && flag && emptyAfterReset) {
+          emptyAfterReset = false;
+          return { entries: [], epoch, startCursor: null, endCursor: null, hasOlder: false, hasNewer: false, reset: flag === "reset", staleCursor: flag === "staleCursor", gap: flag === "gap", error: null, agent: null };
+        }
         const stale = !!flag || (options.cursor && options.cursor.epoch !== epoch);
         const eligible = options.direction === "tail" || stale ? entries : entries.filter(e => options.direction === "before" ? e.seqStart < options.cursor!.seq : e.seqEnd > options.cursor!.seq);
         const selected = options.direction === "after" && !stale ? eligible.slice(0, options.limit) : eligible.slice(-options.limit);
@@ -63,8 +68,9 @@ async function mount(initial: ReturnType<typeof entry>[]) {
       return async () => { await act(async () => { pauseBefore = null; release(); }); };
     },
     invalidOlder: (flags: NonNullable<typeof beforeFlags>) => { beforeFlags = flags; },
-    resetAfter: async (flag: NonNullable<typeof afterFlag>) => {
+    resetAfter: async (flag: NonNullable<typeof afterFlag>, empty = false) => {
       afterFlag = flag;
+      emptyAfterReset = empty;
       await act(async () => { listener({ event: { type: "append" } }); await vi.advanceTimersByTimeAsync(80); });
     },
   };
@@ -160,5 +166,23 @@ describe("chat history synchronization", () => {
     expect(chat.state().entries).toEqual([]);
     await chat.resetAfter("gap");
     expect(chat.requests.mock.calls.at(-1)?.[0]).toMatchObject({ direction: "tail" });
+  });
+
+  it("refetches tail instead of blanking visible messages when incremental staleCursor returns empty", async () => {
+    vi.useFakeTimers();
+    const initial = [entry(1, "user_message", "keep visible"), entry(2, "assistant_message", "answer")];
+    const chat = await mount(initial);
+    await chat.resetAfter("staleCursor", true);
+    expect(chat.state().entries.map((item) => item.seqStart)).toEqual([1, 2]);
+    expect(chat.requests.mock.calls.at(-1)?.[0]).toMatchObject({ direction: "tail" });
+    expect(chat.state().error).toBeNull();
+  });
+
+  it("keeps visible messages and surfaces an error if a same-epoch tail refresh unexpectedly returns empty", async () => {
+    const initial = [entry(1, "user_message", "keep visible"), entry(2, "assistant_message", "answer")];
+    const chat = await mount(initial);
+    await chat.replace([], "first");
+    expect(chat.state().entries.map((item) => item.seqStart)).toEqual([1, 2]);
+    expect(chat.state().error).toContain("Retry");
   });
 });

@@ -14,6 +14,7 @@ import { useMenu } from "../ui/Menu";
 import { Alert, type BadgeVariant, Button, CardNote, DrillRow, InputField, KebabButton, PressableRow, RowText, SectionLink, SheetFooter, StatusBadge, TextAreaField } from "./controls";
 import type { PanelProps } from "./BotPanel";
 import { RoutineStopRequests, routineStopNotice, visibleRoutineRuns } from "./routine-runs";
+import { useI18n } from "../i18n";
 
 type Colors = PanelProps["colors"];
 
@@ -71,6 +72,7 @@ function runTime(at: Date, now: Date): string {
 }
 
 export function RoutinesSection({ colors, bot, localHost, onPatch, flush, onOpenChat }: PanelProps) {
+  const { bi } = useI18n();
   const host = useBotHost(bot.hostId, localHost);
   const status = useRpc(routineStatusRpc);
   const runNow = useRpc(routineRunNowRpc);
@@ -137,7 +139,7 @@ export function RoutinesSection({ colors, bot, localHost, onPatch, flush, onOpen
     try {
       await flush();
       await copyText((await webhook({ routineId: routine.id })).url);
-      toast.show("Webhook URL copied", { variant: "success" });
+      toast.show(bi("Webhook URL copied", "Webhook 链接已复制"), { variant: "success" });
     } catch (error) {
       toast.error(errorText(error));
     }
@@ -145,16 +147,16 @@ export function RoutinesSection({ colors, bot, localHost, onPatch, flush, onOpen
 
   const remove = async (routine: Routine) => {
     const confirmed = await confirmDialog({
-      title: "Delete routine",
-      message: `Delete "${routine.name}"? This cannot be undone.`,
-      confirmLabel: "Delete",
+      title: bi("Delete routine", "删除定时任务"),
+      message: bi("Delete \"{name}\"? This cannot be undone.", "确定删除「{name}」？此操作不可撤销。", { name: routine.name }),
+      confirmLabel: bi("Delete", "删除"),
       destructive: true,
     });
     if (confirmed) setRoutines(bot.routines.filter((entry) => entry.id !== routine.id));
   };
 
   if (!host.isLocal) {
-    return <Alert colors={colors} description="Routines run on the host that stores the bot. Switch the bot to this host to schedule it." />;
+    return <Alert colors={colors} description={bi("Routines run on the host that stores the bot. Switch the bot to this host to schedule it.", "定时任务仅在保存该 Bot 的宿主机上运行。请将 Bot 切换至本机以配置定时任务。")} />;
   }
 
   const now = new Date();
@@ -176,41 +178,41 @@ export function RoutinesSection({ colors, bot, localHost, onPatch, flush, onOpen
         </View>
       ) : null}
       <SettingsSection
-        title="Routines"
-        info="Each run starts a new chat under this bot with the routine's prompt, at the bot's mode. Runs missed by under 12 hours catch up once."
-        trailing={<SectionLink colors={colors} label="New routine" onPress={() => setEditing("new")} />}
+        title={bi("Routines", "定时任务")}
+        info={bi("Each run starts a new chat under this bot with the routine's prompt, at the bot's mode. Runs missed by under 12 hours catch up once.", "每次运行会以任务提示词在该 Bot 下发起新会话；错过不超过 12 小时的任务会自动补跑一次。")}
+        trailing={<SectionLink colors={colors} label={bi("New routine", "新建任务")} onPress={() => setEditing("new")} />}
       >
         <SettingsCard>
-          {bot.routines.length === 0 ? <CardNote colors={colors} text="No routines yet" /> : null}
+          {bot.routines.length === 0 ? <CardNote colors={colors} text={bi("No routines yet", "暂无定时任务")} /> : null}
           {bot.routines.map((routine) => {
             const record = recordOf(routine);
             const next = nextRun(scheduleFor(routine.schedule), new Date(record?.lastRunAt ?? routine.createdAt), now);
             const badge = routineState(routine, next);
             return (
-              <PressableRow key={routine.id} colors={colors} accessibilityLabel={`Edit routine ${routine.name}`} onPress={() => setEditing(routine)}>
+              <PressableRow key={routine.id} colors={colors} accessibilityLabel={bi("Edit routine {name}", "编辑定时任务 {name}", { name: routine.name })} onPress={() => setEditing(routine)}>
                 {() => (
                   <>
-                    <RowText colors={colors} label={routine.name || "Untitled routine"} hint={routineMeta(routine, record?.runs.at(-1), next)} hintLines={2} />
+                    <RowText colors={colors} label={routine.name || bi("Untitled routine", "未命名任务")} hint={routineMeta(routine, record?.runs.at(-1), next)} hintLines={2} />
                     <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
-                      <StatusBadge colors={colors} label={badge.label} variant={badge.variant} />
+                      <StatusBadge colors={colors} label={badge.label === "Paused" ? bi("Paused", "已暂停") : badge.label === "Finished" ? bi("Finished", "已结束") : bi("Active", "运行中")} variant={badge.variant} />
                       <KebabButton
                         colors={colors}
-                        label="Routine actions"
+                        label={bi("Routine actions", "任务操作")}
                         onOpen={(anchor) =>
                           menu.open({
                             anchor,
                             align: "end",
                             width: 220,
-                            title: routine.name || "Routine",
+                            title: routine.name || bi("Routine", "定时任务"),
                             entries: [
-                              { label: "Edit routine", icon: "Pencil", onSelect: () => setEditing(routine) },
+                              { label: bi("Edit routine", "编辑任务"), icon: "Pencil", onSelect: () => setEditing(routine) },
                               routine.enabled
-                                ? { label: "Pause routine", icon: "Pause", onSelect: () => update(routine.id, { enabled: false }) }
-                                : { label: "Resume routine", icon: "Play", onSelect: () => update(routine.id, { enabled: true }) },
-                              { label: "Run now", icon: "RotateCw", disabled: !routine.prompt.trim(), pendingLabel: "Starting...", onSelect: () => run(routine) },
-                              ...(routine.schedule.kind === "webhook" ? [{ label: "Copy webhook URL", icon: "Webhook", onSelect: () => copyWebhook(routine) }] : []),
+                                ? { label: bi("Pause routine", "暂停任务"), icon: "Pause", onSelect: () => update(routine.id, { enabled: false }) }
+                                : { label: bi("Resume routine", "恢复任务"), icon: "Play", onSelect: () => update(routine.id, { enabled: true }) },
+                              { label: bi("Run now", "立即运行"), icon: "RotateCw", disabled: !routine.prompt.trim(), pendingLabel: bi("Starting...", "启动中..."), onSelect: () => run(routine) },
+                              ...(routine.schedule.kind === "webhook" ? [{ label: bi("Copy webhook URL", "复制 Webhook 链接"), icon: "Webhook", onSelect: () => copyWebhook(routine) }] : []),
                               { kind: "separator" as const },
-                              { label: "Delete routine", icon: "Trash2", destructive: true, onSelect: () => void remove(routine) },
+                              { label: bi("Delete routine", "删除任务"), icon: "Trash2", destructive: true, onSelect: () => void remove(routine) },
                             ],
                           })
                         }

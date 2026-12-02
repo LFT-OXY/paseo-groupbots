@@ -11,6 +11,7 @@ import { CONTENT_MAX_WIDTH, nativeTokens, useHover } from "../native";
 import { Button } from "../panel/controls";
 import { ui } from "../typography";
 import { tooltip } from "../ui/Tooltip";
+import { useI18n } from "../i18n";
 
 type Colors = PluginTheme["colors"];
 
@@ -47,6 +48,7 @@ export function TeamMap({
   onEditTeam(group: BotGroup): void;
   onOpenBot(bot: Bot): void;
 }) {
+  const { bi } = useI18n();
   const tokens = nativeTokens(colors);
   const live = bots.filter((bot) => !bot.archived);
   const teamed = new Set(groups.flatMap((group) => [...group.memberIds, ...(group.leadId ? [group.leadId] : [])]));
@@ -57,45 +59,46 @@ export function TeamMap({
     <View style={{ flex: 1, backgroundColor: colors.surface0 }}>
       <View style={{ height: compact ? 56 : 36, flexDirection: "row", alignItems: "center", gap: 8, paddingHorizontal: compact ? 4 : 12, borderBottomWidth: 1, borderBottomColor: colors.border }}>
         {onBack && !hostHeader ? (
-          <Pressable accessibilityRole="button" accessibilityLabel="Back to bots" {...tooltip("Back to bots", "bottom")} onPress={onBack} style={({ pressed }) => ({ padding: 12, borderRadius: 8, backgroundColor: pressed ? tokens.interactionHighlight : "transparent" })}>
+          <Pressable accessibilityRole="button" accessibilityLabel={bi("Back to bots", "返回 Bots")} {...tooltip(bi("Back to bots", "返回 Bots"), "bottom")} onPress={onBack} style={({ pressed }) => ({ padding: 12, borderRadius: 8, backgroundColor: pressed ? tokens.interactionHighlight : "transparent" })}>
             <Icon name="ArrowLeft" size={20} color={colors.foregroundMuted} />
           </Pressable>
         ) : null}
-        {hostHeader ? null : <Text style={{ fontSize: ui(14), fontWeight: "300", color: colors.foreground }}>Team map</Text>}
-        {compact ? null : <Text numberOfLines={1} style={{ flexShrink: 1, minWidth: 0, fontSize: ui(14), color: colors.foregroundMuted }}>Your bots, their teams and who leads them</Text>}
+        {hostHeader ? null : <Text style={{ fontSize: ui(14), fontWeight: "300", color: colors.foreground }}>{bi("Team map", "团队视图")}</Text>}
+        {compact ? null : <Text numberOfLines={1} style={{ flexShrink: 1, minWidth: 0, fontSize: ui(14), color: colors.foregroundMuted }}>{bi("Your bots, their teams and who leads them", "查看所有 Bot、所属团队及负责人")}</Text>}
         <View style={{ flex: 1 }} />
-        <Button colors={colors} variant="ghost" label="Team file" icon="ArrowLeftRight" onPress={onTeamFile} />
-        <Button colors={colors} variant="ghost" label="New team" icon="Plus" onPress={onNewTeam} />
+        <Button colors={colors} variant="ghost" label={bi("Team file", "团队文件")} icon="ArrowLeftRight" onPress={onTeamFile} />
+        <Button colors={colors} variant="ghost" label={bi("New team", "新建团队")} icon="Plus" onPress={onNewTeam} />
       </View>
       <ScrollView style={{ flex: 1 }} contentContainerStyle={{ padding: compact ? 16 : 24, paddingBottom: (compact ? 16 : 24) + bottomInset, alignItems: "center" }}>
         <View style={{ width: "100%", maxWidth: CONTENT_MAX_WIDTH, gap: 16 }}>
           {groups.length === 0 ? (
             <View style={{ padding: 24, borderRadius: 12, backgroundColor: colors.surface1, alignItems: "center", gap: 12 }}>
-              <Text style={{ fontSize: ui(14), color: colors.foreground }}>No teams yet</Text>
+              <Text style={{ fontSize: ui(14), color: colors.foreground }}>{bi("No teams yet", "暂无团队")}</Text>
               <Text style={{ fontSize: ui(14), color: colors.foregroundMuted, textAlign: "center", maxWidth: 420 }}>
-                A team is a few bots with a Chief of Staff, who takes your requests and hands parts to the others.
+                {bi("A team is a few bots with a Chief of Staff, who takes your requests and hands parts to the others.", "团队由多名 Bot 与一位负责人组成，由负责人接收需求并拆解分发给成员协作。")}
               </Text>
-              <Button colors={colors} variant="default" label="New team" icon="Plus" onPress={onNewTeam} />
+              <Button colors={colors} variant="default" label={bi("New team", "新建团队")} icon="Plus" onPress={onNewTeam} />
             </View>
           ) : null}
           {groups.map((group) => {
             const { lead, members } = groupBots(group, live);
+            const count = members.length + (lead ? 1 : 0);
             return (
-              <Tile key={group.id} colors={colors} logo={<TeamLogo group={group} size={24} />} title={group.name || "Untitled team"} meta={`${members.length + (lead ? 1 : 0)} ${members.length + (lead ? 1 : 0) === 1 ? "bot" : "bots"}`} onEdit={() => onEditTeam(group)}>
+              <Tile key={group.id} colors={colors} logo={<TeamLogo group={group} size={24} />} title={group.name || bi("Untitled team", "未命名团队")} meta={bi("{count} {unit}", "{count} 个 Bot", { count, unit: count === 1 ? "bot" : "bots" })} onEdit={() => onEditTeam(group)}>
                 <View style={compact ? { gap: 8 } : { flexDirection: "row", alignItems: "center", gap: 12 }}>
                   <View style={compact ? undefined : { width: 240 }}>
-                    {lead ? card(lead, true) : <Placeholder colors={colors} text="No Chief of Staff yet" />}
+                    {lead ? card(lead, true) : <Placeholder colors={colors} text={bi("No Chief of Staff yet", "暂未指定负责人")} />}
                   </View>
                   <View style={{ alignItems: "center" }}>
                     <Icon name={compact ? "ArrowDown" : "ArrowRight"} size={16} color={colors.foregroundMuted} />
                   </View>
-                  <View style={{ flex: compact ? undefined : 1, gap: 8 }}>{members.length ? members.map((bot) => card(bot)) : <Placeholder colors={colors} text="No other members" />}</View>
+                  <View style={{ flex: compact ? undefined : 1, gap: 8 }}>{members.length ? members.map((bot) => card(bot)) : <Placeholder colors={colors} text={bi("No other members", "暂无其他成员")} />}</View>
                 </View>
               </Tile>
             );
           })}
           {groups.length > 0 && loose.length > 0 ? (
-            <Tile colors={colors} title="Bots without a team" meta={`${loose.length} ${loose.length === 1 ? "bot" : "bots"}`}>
+            <Tile colors={colors} title={bi("Bots without a team", "未加入团队的 Bot")} meta={bi("{count} {unit}", "{count} 个 Bot", { count: loose.length, unit: loose.length === 1 ? "bot" : "bots" })}>
               <View style={{ gap: 8 }}>{loose.map((bot) => card(bot))}</View>
             </Tile>
           ) : null}

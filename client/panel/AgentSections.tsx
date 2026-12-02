@@ -12,6 +12,7 @@ import type { PanelProps } from "./BotPanel";
 import { AdvancedToggle, CardNote, DrillRow, InputField, SectionMeta, StatusBadge, TextAreaField } from "./controls";
 import { AppsPicker } from "./AppsPicker";
 import { LibraryPicker } from "./LibraryPicker";
+import { useI18n } from "../i18n";
 
 const MANAGED = "__managed__";
 /** Shown by a select whose value isn't one of its options (SettingsSelect displays the raw value). */
@@ -21,13 +22,14 @@ const ABSOLUTE_PATH = /^(\/|~(\/|$)|[A-Za-z]:[\\/]|\\\\)/;
 // ---------------------------------------------------------------- access
 
 export function AccessSection(props: PanelProps) {
+  const { bi } = useI18n();
   const { colors, bot, localHost, onPatch } = props;
   // A folder or grants already set count as in use, so they show.
   const [advanced, setAdvanced] = useState(bot.cwd !== null || bot.alwaysAllow.length > 0);
   return (
     <>
       <PaseoToolsSection colors={colors} bot={bot} localHost={localHost} />
-      <LibraryPicker {...props} kind="mcp" title="MCP servers" info="Added on top of the MCP servers the provider already loads. Paseo's own tools are always included. Add and edit servers in Skills & Tools." />
+      <LibraryPicker {...props} kind="mcp" title={bi("MCP servers", "MCP 服务")} info={bi("Added on top of the MCP servers the provider already loads. Paseo's own tools are always included. Add and edit servers in Skills & Tools.", "在模型服务商默认加载的 MCP 服务基础上额外挂载。可在「技能与工具」中添加或编辑。")} />
       <AppsPicker colors={colors} bot={bot} localHost={localHost} onPatch={onPatch} />
       <AdvancedToggle colors={colors} open={advanced} onToggle={() => setAdvanced(!advanced)} />
       {advanced ? (
@@ -41,22 +43,23 @@ export function AccessSection(props: PanelProps) {
 }
 
 function FolderSection({ colors, bot, localHost, onPatch }: PanelProps) {
+  const { bi } = useI18n();
   const host = useBotHost(bot.hostId, localHost);
   const workspaces = useHostWorkspaces(host);
   const [pathText, setPathText] = useState(bot.cwd ?? "");
   // Picking a folder from the list rewrites the path field; remounting resets its text.
   const [pathKey, setPathKey] = useState(0);
   const options = [
-    ...(host.isLocal ? [{ label: "Shared", value: MANAGED }] : []),
+    ...(host.isLocal ? [{ label: bi("Shared", "共享目录"), value: MANAGED }] : []),
     ...(workspaces.data ?? []).map((workspace) => ({ label: workspace.label, value: workspace.directory })),
   ];
-  const folderValue = bot.cwd === null ? (host.isLocal ? MANAGED : "Choose a folder") : options.some((option) => option.value === bot.cwd) ? bot.cwd : CUSTOM;
-  const pathError = pathText.trim() && !ABSOLUTE_PATH.test(pathText.trim()) ? "Use an absolute path" : null;
+  const folderValue = bot.cwd === null ? (host.isLocal ? MANAGED : bi("Choose a folder", "选择目录")) : options.some((option) => option.value === bot.cwd) ? bot.cwd : CUSTOM;
+  const pathError = pathText.trim() && !ABSOLUTE_PATH.test(pathText.trim()) ? bi("Use an absolute path", "请填写绝对路径") : null;
   return (
-    <SettingsSection title="Working folder" info="Where the bot's chats run. The shared folder keeps every bot chat in one Bots workspace.">
+    <SettingsSection title={bi("Working folder", "工作目录")} info={bi("Where the bot's chats run. The shared folder keeps every bot chat in one Bots workspace.", "Bot 会话的运行目录。使用共享目录会将所有 Bot 会话归入同一个 Bots 工作区。")}>
       <SettingsCard>
         <SettingsSelect
-          label="Folder"
+          label={bi("Folder", "目录")}
           value={folderValue}
           options={options}
           onValueChange={(next) => {
@@ -69,11 +72,11 @@ function FolderSection({ colors, bot, localHost, onPatch }: PanelProps) {
         <InputField
           colors={colors}
           key={pathKey}
-          label="Path"
-          hint={host.isLocal ? "Empty uses the shared Bots folder" : "A folder on the bot's host"}
+          label={bi("Path", "路径")}
+          hint={host.isLocal ? bi("Empty uses the shared Bots folder", "留空则使用共享 Bots 目录") : bi("A folder on the bot's host", "Bot 所在宿主机上的目录路径")}
           error={pathError}
           initialValue={pathText}
-          placeholder={host.isLocal ? "Shared Bots folder" : "/Users/me/work"}
+          placeholder={host.isLocal ? bi("Shared Bots folder", "共享 Bots 目录") : "/Users/me/work"}
           onChangeText={(text) => {
             setPathText(text);
             const trimmed = text.trim();
@@ -170,6 +173,7 @@ function PaseoToolsSection({ colors, bot, localHost }: Pick<PanelProps, "colors"
 // ---------------------------------------------------------------- model
 
 export function ModelSection({ colors, bot, localHost, onPatch }: PanelProps) {
+  const { bi } = useI18n();
   const host = useBotHost(bot.hostId, localHost);
   const hosts = useHosts();
   const providers = useProviders(host);
@@ -179,16 +183,16 @@ export function ModelSection({ colors, bot, localHost, onPatch }: PanelProps) {
   const model = models.find((entry) => entry.id === bot.model);
   const thinking = model?.thinkingOptions ?? models.find((entry) => entry.isDefault)?.thinkingOptions ?? [];
   const profile = (profiles.data ?? []).find((entry) => entry.provider === bot.provider && (entry.model ?? null) === bot.model);
-  const providerPlaceholder = providers.isLoading ? "Loading..." : "Choose a provider";
+  const providerPlaceholder = providers.isLoading ? bi("Loading...", "加载中...") : bi("Choose a provider", "选择服务商");
   // Another host counts as in use, so it shows.
   const [advanced, setAdvanced] = useState(bot.hostId !== null);
 
   return (
     <>
-      <SettingsSection title="Agent" info="The provider and model each new chat and routine run starts with.">
+      <SettingsSection title={bi("Agent", "模型与服务商")} info={bi("The provider and model each new chat and routine run starts with.", "每次新会话和定时任务默认使用的服务商与模型。")}>
         <SettingsCard>
           <SettingsSelect
-            label="Provider"
+            label={bi("Provider", "服务商")}
             value={bot.provider || providerPlaceholder}
             disabled={providers.isLoading}
             options={(providers.data ?? []).map((entry) => ({ label: (entry.label ?? entry.provider) + (entry.status === "ready" ? "" : ` (${entry.status})`), value: entry.provider }))}
@@ -198,17 +202,17 @@ export function ModelSection({ colors, bot, localHost, onPatch }: PanelProps) {
             }}
           />
           <SettingsSelect
-            label="Model"
-            value={provider ? (bot.model ?? "") : "Choose a provider first"}
+            label={bi("Model", "模型")}
+            value={provider ? (bot.model ?? "") : bi("Choose a provider first", "请先选择服务商")}
             disabled={!provider}
-            options={provider ? [{ label: "Default", value: "" }, ...models.map((entry) => ({ label: entry.label, value: entry.id }))] : []}
+            options={provider ? [{ label: bi("Default", "默认"), value: "" }, ...models.map((entry) => ({ label: entry.label, value: entry.id }))] : []}
             onValueChange={(value) => onPatch({ model: value || null, thinkingOptionId: null })}
           />
           {thinking.length > 0 ? (
             <SettingsSelect
-              label="Thinking"
+              label={bi("Thinking", "思考强度")}
               value={bot.thinkingOptionId ?? ""}
-              options={[{ label: "Default", value: "" }, ...thinking.map((option) => ({ label: option.label, value: option.id }))]}
+              options={[{ label: bi("Default", "默认"), value: "" }, ...thinking.map((option) => ({ label: option.label, value: option.id }))]}
               onValueChange={(value) => onPatch({ thinkingOptionId: value || null })}
             />
           ) : null}
@@ -217,12 +221,12 @@ export function ModelSection({ colors, bot, localHost, onPatch }: PanelProps) {
   
       <AdvancedToggle colors={colors} open={advanced} onToggle={() => setAdvanced(!advanced)} />
       {advanced ? (
-        <SettingsSection title="Where it runs" info="The Paseo host the bot's chats start on, and an agent profile that fills in the settings above.">
+        <SettingsSection title={bi("Where it runs", "运行位置")} info={bi("The Paseo host the bot's chats start on, and an agent profile that fills in the settings above.", "选择该 Bot 运行所在的 Paseo 宿主机，或直接套用预设代理配置。")}>
           <SettingsCard>
             <SettingsSelect
-              label="Host"
-              hint={host.isLocal ? "This host" : undefined}
-              error={host.online ? null : `${host.label} is offline, so its providers can't be listed`}
+              label={bi("Host", "宿主机")}
+              hint={host.isLocal ? bi("This host", "当前宿主机") : undefined}
+              error={host.online ? null : bi("{host} is offline, so its providers can't be listed", "{host} 当前离线，无法获取服务商列表", { host: host.label })}
               value={bot.hostId ?? ""}
               options={[
                 { label: localHost.label, value: "" },
@@ -234,8 +238,8 @@ export function ModelSection({ colors, bot, localHost, onPatch }: PanelProps) {
             />
             {(profiles.data ?? []).length > 0 ? (
               <SettingsSelect
-                label="Agent profile"
-                hint="Fills in provider, model, mode and thinking"
+                label={bi("Agent profile", "代理配置")}
+                hint={bi("Fills in provider, model, mode and thinking", "自动填充服务商、模型、权限模式与思考强度")}
                 value={profile?.id ?? CUSTOM}
                 options={profiles.data!.map((entry) => ({ label: entry.name, value: entry.id }))}
                 onValueChange={(id) => {
@@ -254,6 +258,7 @@ export function ModelSection({ colors, bot, localHost, onPatch }: PanelProps) {
 // ---------------------------------------------------------------- permissions
 
 export function PermissionsSection({ colors, bot, localHost, onPatch }: PanelProps) {
+  const { bi } = useI18n();
   const host = useBotHost(bot.hostId, localHost);
   const providers = useProviders(host);
   const provider = providers.data?.find((entry) => entry.provider === bot.provider);
@@ -261,29 +266,29 @@ export function PermissionsSection({ colors, bot, localHost, onPatch }: PanelPro
   const current = modes.find((mode) => mode.id === (bot.modeId ?? provider?.defaultModeId));
   return (
     <>
-      <SettingsSection title="Approval" info="How much the bot may do before asking you. Also applies to its routines.">
+      <SettingsSection title={bi("Approval", "审批策略")} info={bi("How much the bot may do before asking you. Also applies to its routines.", "控制 Bot 执行操作前是否需要你审批，同样适用于定时任务。")}>
         <SettingsCard>
           <SettingsSelect
-            label="Mode"
-            hint={provider ? (current?.description ? `${current.label}: ${current.description}` : undefined) : "Pick a provider under Model to see its modes"}
-            value={provider ? (bot.modeId ?? "") : "Choose a provider first"}
+            label={bi("Mode", "权限模式")}
+            hint={provider ? (current?.description ? `${current.label}: ${current.description}` : undefined) : bi("Pick a provider under Model to see its modes", "请先在「模型」中选择服务商")}
+            value={provider ? (bot.modeId ?? "") : bi("Choose a provider first", "请先选择服务商")}
             disabled={!provider}
-            options={provider ? [{ label: "Default", value: "" }, ...modes.map((mode) => ({ label: mode.label, value: mode.id }))] : []}
+            options={provider ? [{ label: bi("Default", "默认"), value: "" }, ...modes.map((mode) => ({ label: mode.label, value: mode.id }))] : []}
             onValueChange={(value) => onPatch({ modeId: value || null })}
           />
         </SettingsCard>
       </SettingsSection>
       {host.isLocal ? (
-        <SettingsSection title="Other bots" info="Whether this bot may ask other bots on this host for help. Each request starts a chat under the other bot, which works with its own settings.">
+        <SettingsSection title={bi("Other bots", "协作权限")} info={bi("Whether this bot may ask other bots on this host for help. Each request starts a chat under the other bot, which works with its own settings.", "控制该 Bot 是否可以向同宿主上的其他 Bot 求助。")}>
           <SettingsCard>
             <SettingsSelect
-              label="Contact other bots"
-              hint={bot.contactBots === "ask" ? "You approve each request, when the mode asks before using tools" : bot.contactBots === "allow" ? "Without asking you first" : "Never"}
+              label={bi("Contact other bots", "联系其他 Bot")}
+              hint={bot.contactBots === "ask" ? bi("You approve each request, when the mode asks before using tools", "每次发起求助前询问你") : bot.contactBots === "allow" ? bi("Without asking you first", "无需询问直接发起求助") : bi("Never", "禁止联系其他 Bot")}
               value={bot.contactBots}
               options={[
-                { label: "Ask first", value: "ask" },
-                { label: "Allowed", value: "allow" },
-                { label: "Off", value: "off" },
+                { label: bi("Ask first", "先询问"), value: "ask" },
+                { label: bi("Allowed", "允许"), value: "allow" },
+                { label: bi("Off", "关闭"), value: "off" },
               ]}
               onValueChange={(contactBots) => onPatch({ contactBots })}
             />
@@ -297,6 +302,7 @@ export function PermissionsSection({ colors, bot, localHost, onPatch }: PanelPro
 
 /** OpenMausBot's saved commands: each is one exact command in one folder, added from its approval card. */
 function AllowedCommands({ colors, bot }: Pick<PanelProps, "colors" | "bot">) {
+  const { bi } = useI18n();
   const list = useRpc(commandListRpc);
   const remove = useRpc(commandRemoveRpc);
   const toast = useToast();
@@ -305,23 +311,23 @@ function AllowedCommands({ colors, bot }: Pick<PanelProps, "colors" | "bot">) {
   const key = ["paseo-bots", "commands", bot.id];
   const rules = useQuery({ queryKey: key, queryFn: () => list({ botId: bot.id }) });
   const items = rules.data?.rules ?? [];
-  const info = "Commands this bot runs without asking you: the exact command, in the exact folder. Add one with Always allow on the command's approval card.";
+  const info = bi("Commands this bot runs without asking you: the exact command, in the exact folder. Add one with Always allow on the command's approval card.", "该 Bot 无需再次确认即可在指定目录下运行的精确命令。可在审批卡片点击「始终允许」添加。");
   return (
-    <SettingsSection title="Commands" info={info}>
+    <SettingsSection title={bi("Commands", "命令白名单")} info={info}>
       <SettingsCard>
-        <DrillRow colors={colors} label="Allowed commands" hint={rules.isLoading ? "Loading..." : items.length ? `${items.length} ${items.length === 1 ? "command" : "commands"}` : "None yet"} onPress={() => setOpen(true)} />
+        <DrillRow colors={colors} label={bi("Allowed commands", "已允许的命令")} hint={rules.isLoading ? bi("Loading...", "加载中...") : items.length ? bi("{count} {unit}", "{count} 条命令", { count: items.length, unit: items.length === 1 ? "command" : "commands" }) : bi("None yet", "暂无")} onPress={() => setOpen(true)} />
       </SettingsCard>
       {open ? (
-        <Modal title="Allowed commands" open onOpenChange={(next) => !next && setOpen(false)}>
+        <Modal title={bi("Allowed commands", "已允许的命令")} open onOpenChange={(next) => !next && setOpen(false)}>
           <Modal.Content>
             <SettingsCard>
-              {items.length === 0 ? <CardNote colors={colors} text="None yet. Add one with Always allow on a command's approval card." /> : null}
+              {items.length === 0 ? <CardNote colors={colors} text={bi("None yet. Add one with Always allow on a command's approval card.", "暂无白名单命令。可在命令审批卡片中点击「始终允许」添加。")} /> : null}
               {items.map((rule) => (
                 <SettingsAction
                   key={rule.id}
                   label={rule.command}
                   hint={rule.cwd}
-                  actionLabel="Remove"
+                  actionLabel={bi("Remove", "移除")}
                   onPress={() =>
                     void remove({ botId: bot.id, id: rule.id })
                       .then(() => queryClient.invalidateQueries({ queryKey: key }))

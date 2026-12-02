@@ -17,6 +17,7 @@ import { stopAgent } from "../stop-agent";
 import { measureAnchor, useMenu, type MenuEntry } from "../ui/Menu";
 import { decodeUtf8, domNode, focusWithRetries, listenForFileDrop, listenForImagePaste, pickFileHandles, surfaceIsVisible, type FileHandle } from "../web";
 import { content, ui } from "../typography";
+import { useI18n } from "../i18n";
 import type { ChatPaneProps, OutgoingMessage } from "../ChatPane";
 import { CommandMenu } from "./composer/CommandMenu";
 import { ContextMeter } from "./composer/ContextMeter";
@@ -93,6 +94,7 @@ const commandCache = new Map<string, Promise<{ commands: SlashCommand[]; error: 
 // auto-growing input, then a toolbar with "Add attachment" on the left and the context
 // meter and send/stop button on the right.
 function ChatComposer({ colors, bot, host, agentId, running, layout, keyboardOpen, agent, onStart, draftKey }: ComposerProps & { draftKey: string }) {
+  const { t, bi } = useI18n();
   const toast = useToast();
   const menu = useMenu();
   const upload = useRpc(uploadRpc);
@@ -266,7 +268,7 @@ function ChatComposer({ colors, bot, host, agentId, running, layout, keyboardOpe
       }
       await addFiles(files);
     } catch (error) {
-      toast.error(error instanceof Error ? error.message : "Failed to upload file");
+      toast.error(error instanceof Error ? error.message : bi("Failed to upload file", "上传文件失败"));
     }
   };
 
@@ -278,15 +280,15 @@ function ChatComposer({ colors, bot, host, agentId, running, layout, keyboardOpe
     // Plugins can't read the clipboard or open pickers on phones, so pasting text stands in there.
     const entries: MenuEntry[] = web
       ? [
-          { label: "Add image", icon: "Image", onSelect: () => void pick("image/*") },
-          { label: "Upload file", icon: "Paperclip", onSelect: () => void pick() },
+          { label: bi("Add image", "添加图片"), icon: "Image", onSelect: () => void pick("image/*") },
+          { label: bi("Upload file", "上传文件"), icon: "Paperclip", onSelect: () => void pick() },
         ]
-      : [{ label: "Paste text", icon: "ClipboardPaste", onSelect: () => {
+      : [{ label: bi("Paste text", "粘贴文本"), icon: "ClipboardPaste", onSelect: () => {
           if (agentId === null && isDraftCreationPending(drafts, draftKey)) return;
           pasteGuard.current = draftCreationGuard(drafts, draftKey);
           setPasting(true);
         } }];
-    menu.open({ anchor, align: "start", width: 220, title: "Add attachment", entries });
+    menu.open({ anchor, align: "start", width: 220, title: bi("Add attachment", "添加附件"), entries });
   };
 
   // Web: pasting images into the input attaches them.
@@ -296,7 +298,7 @@ function ChatComposer({ colors, bot, host, agentId, running, layout, keyboardOpe
   useEffect(() => {
     const own = domNode(outerRef.current);
     return listenForFileDrop(own?.parentElement ?? own, {
-      label: "Drop files here",
+      label: bi("Drop files here", "拖拽文件到此处上传"),
       background: colors.surface0,
       foreground: colors.foreground,
       isEnabled: () => !loadingRef.current && !!host.api && (agentId !== null || !isDraftCreationPending(drafts, draftKey)),
@@ -508,15 +510,17 @@ function ChatComposer({ colors, bot, host, agentId, running, layout, keyboardOpe
 
   const bottomInset = keyboardOpen ? 0 : homeIndicatorInset();
   const usage = contextUsage(agent?.lastUsage);
-  const placeholder = agentId ? (layout.compact ? "Message, /commands" : `Message ${bot.name}, or use /commands and /skills`) : `Message ${bot.name}`;
-  const webInputStyle = web ? ({ lineHeight: content() * 1.4, outlineStyle: "none", outlineWidth: 0 } as object) : null;
+  const placeholder = agentId
+    ? (layout.compact ? t("composer.placeholderCompact") : t("composer.placeholderCommands", { name: bot.name }))
+    : t("composer.placeholder", { name: bot.name });
+  const webInputStyle = web ? ({ lineHeight: content() * 1.4, outlineStyle: "none", outlineWidth: 0, overflowY: "auto", scrollbarGutter: "stable" } as object) : null;
 
   return (
     <View ref={outerRef} collapsable={false} style={{ width: "100%", minHeight: 75, alignItems: "center", paddingHorizontal: 16, paddingBottom: 16 + bottomInset, flexShrink: 1 }}>
       <View style={{ width: "100%", maxWidth: CONTENT_MAX_WIDTH, gap: 12, flexShrink: 1 }}>
         {queue.length > 0 ? (
           <View style={{ gap: 8 }}>
-            {drain === "stopped" ? <Text style={{ color: colors.foregroundMuted, fontSize: ui(12) }}>Queue paused. Send a queued message now or send a new reply to resume.</Text> : null}
+            {drain === "stopped" ? <Text style={{ color: colors.foregroundMuted, fontSize: ui(12) }}>{t("composer.queuePaused")}</Text> : null}
             {queue.map((item) => (
               <QueuedRow key={item.id} colors={colors} item={item} onEdit={() => editQueued(item)} onSendNow={() => void sendQueuedNow(item)} />
             ))}
@@ -579,6 +583,7 @@ function ChatComposer({ colors, bot, host, agentId, running, layout, keyboardOpe
               scrollEnabled={inputHeight.scrollEnabled}
               editable={!!host.api}
               onKeyPress={onKeyPress}
+              {...(web ? ({ dataSet: { pbComposerInput: "true" } } as object) : {})}
               style={[
                 { flexShrink: 1, width: "100%", color: colors.foreground, fontSize: content(), fontWeight: "normal", padding: 0, textAlignVertical: "top" },
                 webInputStyle,
@@ -610,7 +615,7 @@ function ChatComposer({ colors, bot, host, agentId, running, layout, keyboardOpe
                     {loading ? <ActivityIndicator size="small" color={colors.accentForeground} /> : <Icon name="ArrowUp" size={buttonIconSize} color={colors.accentForeground} />}
                   </RoundButton>
                 ) : primary === "active" && canInterrupt ? (
-                  <RoundButton label={stopping ? "Canceling agent" : "Stop agent"} background={RED_600} disabled={stopping} onPress={() => void stop()}>
+                  <RoundButton label={stopping ? bi("Canceling agent", "正在停止") : bi("Stop agent", "停止运行")} background={RED_600} disabled={stopping} onPress={() => void stop()}>
                     {stopping ? <ActivityIndicator size="small" color="#ffffff" /> : <FilledSquare size={buttonIconSize} />}
                   </RoundButton>
                 ) : null}
@@ -625,7 +630,7 @@ function ChatComposer({ colors, bot, host, agentId, running, layout, keyboardOpe
           onClose={() => setPasting(false)}
           onAttach={(pasted, title) => {
             if (agentId === null && (!pasteGuard.current?.() || isDraftCreationPending(drafts, draftKey))) {
-              toast.error("The chat changed while adding text. Add the attachment to the open thread.");
+              toast.error(bi("The chat changed while adding text. Add the attachment to the open thread.", "添加文本期间会话已切换，请在当前会话重新附加。"));
               return;
             }
             updateAttachments((current) => [...current, { kind: "text", id: newAttachmentId(), name: title, size: pasted.length, text: pasted }]);
@@ -639,12 +644,14 @@ function ChatComposer({ colors, bot, host, agentId, running, layout, keyboardOpe
 
 /** Paseo's "Add attachment" trigger: 28 round, Plus muted, foreground and surface2 on hover. */
 function AttachButton({ colors, anchorRef, iconSize, disabled, onPress }: { colors: Colors; anchorRef: RefObject<View | null>; iconSize: number; disabled: boolean; onPress(): void }) {
+  const { bi } = useI18n();
   const { hovered, hoverProps } = useHover();
+  const label = bi("Add attachment", "添加附件");
   return (
     <Pressable
       accessibilityRole="button"
-      accessibilityLabel="Add attachment"
-      {...tooltip("Add attachment")}
+      accessibilityLabel={label}
+      {...tooltip(label)}
       disabled={disabled}
       onPress={onPress}
       {...hoverProps}
@@ -681,6 +688,7 @@ function FilledSquare({ size }: { size: number }) {
 
 /** Paseo's queued message row: text over two lines, a pencil to edit and an accent arrow to send now. */
 function QueuedRow({ colors, item, onEdit, onSendNow }: { colors: Colors; item: QueuedMessage; onEdit(): void; onSendNow(): void }) {
+  const { t, bi } = useI18n();
   const label = item.text || item.attachments.map((attachment) => attachment.name).join(", ");
   return (
     <View
@@ -703,8 +711,8 @@ function QueuedRow({ colors, item, onEdit, onSendNow }: { colors: Colors; item: 
       <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
         <Pressable
           accessibilityRole="button"
-          accessibilityLabel="Edit queued message"
-          {...tooltip("Edit")}
+          accessibilityLabel={bi("Edit queued message", "编辑队列消息")}
+          {...tooltip(t("common.edit"))}
           onPress={onEdit}
           style={{ width: 32, height: 32, borderRadius: 16, alignItems: "center", justifyContent: "center", backgroundColor: colors.surface2 }}
         >
@@ -712,8 +720,8 @@ function QueuedRow({ colors, item, onEdit, onSendNow }: { colors: Colors; item: 
         </Pressable>
         <Pressable
           accessibilityRole="button"
-          accessibilityLabel="Send queued message now"
-          {...tooltip("Send now")}
+          accessibilityLabel={bi("Send queued message now", "立即发送队列消息")}
+          {...tooltip(t("composer.sendNow"))}
           onPress={onSendNow}
           style={{ width: 32, height: 32, borderRadius: 16, alignItems: "center", justifyContent: "center", backgroundColor: colors.accent }}
         >
@@ -726,19 +734,20 @@ function QueuedRow({ colors, item, onEdit, onSendNow }: { colors: Colors; item: 
 
 /** Phones have no file picker or clipboard access for plugins, so "Paste text" attaches pasted text there. */
 function PasteTextSheet({ colors, onClose, onAttach }: { colors: Colors; onClose(): void; onAttach(text: string, title: string): void }) {
+  const { t, bi } = useI18n();
   const [text, setText] = useState("");
   const tokens = nativeTokens(colors);
   return (
-    <Modal title="Paste text" open onOpenChange={(open) => !open && onClose()}>
+    <Modal title={t("composer.pasteTextTitle")} open onOpenChange={(open) => !open && onClose()}>
       <Modal.Content>
         <SettingsCard>
-          <SettingsRow label="Text" hint="Pasted notes, an email, a log… sent alongside your message. Images and files can be attached from Paseo on desktop or the web.">
+          <SettingsRow label={t("composer.pasteTextLabel")} hint={t("composer.pasteTextHint")}>
             <TextInput
-              accessibilityLabel="Text to attach"
+              accessibilityLabel={t("composer.textToAttach")}
               value={text}
               onChangeText={setText}
               multiline
-              placeholder="Paste here"
+              placeholder={t("composer.pasteHere")}
               placeholderTextColor={placeholderColor(colors)}
               style={{
                 width: "100%",
@@ -754,7 +763,7 @@ function PasteTextSheet({ colors, onClose, onAttach }: { colors: Colors; onClose
               }}
             />
           </SettingsRow>
-          <SettingsAction label="Attach it to the message" actionLabel="Attach" disabled={!text.trim()} onPress={() => onAttach(text, `Pasted text (${text.trim().split(/\s+/).length} words)`)} />
+          <SettingsAction label={bi("Attach it to the message", "附加到当前消息")} actionLabel={t("composer.attachAction")} disabled={!text.trim()} onPress={() => onAttach(text, bi("Pasted text ({words} words)", "粘贴的文本（{words} 词）", { words: text.trim().split(/\s+/).length }))} />
         </SettingsCard>
       </Modal.Content>
     </Modal>

@@ -105,8 +105,17 @@ declare class FileReader {
 const web = Platform.OS === "web";
 
 interface WebListNode {
+  scrollTop?: number;
   scrollHeight: number;
+  clientHeight?: number;
   firstElementChild: unknown;
+  getBoundingClientRect?(): { top: number };
+  querySelectorAll?(selector: string): ArrayLike<{
+    getAttribute?(name: string): string | null;
+    scrollIntoView?(options: { block: string; behavior: string }): void;
+    getBoundingClientRect?(): { top: number };
+    offsetTop?: number;
+  }>;
   scroll(options: { top: number; behavior: "smooth" | "instant" }): void;
 }
 type WebList = { getScrollableNode(): unknown } | null;
@@ -117,6 +126,52 @@ export function scrollWebListToEnd(list: WebList, animated = false): void {
   const node = list.getScrollableNode() as WebListNode | null;
   // React Native Web replaces node.scrollTo with its {y, animated} API.
   node?.scroll({ top: node.scrollHeight, behavior: animated ? "smooth" : "instant" });
+}
+
+/** Scrolls a web ScrollView/list to a specific vertical offset without RNW's scrollTo quirk. */
+export function scrollWebListToOffset(list: WebList, offset: number, animated = false): void {
+  if (!web || !list) return;
+  const node = list.getScrollableNode() as WebListNode | null;
+  node?.scroll({ top: Math.max(0, offset), behavior: animated ? "smooth" : "instant" });
+}
+
+/** Reads the browser's live scroll metrics for a web list container. */
+export function readWebListScroll(list: WebList): { top: number; height: number; viewport: number } | null {
+  if (!web || !list) return null;
+  const node = list.getScrollableNode() as WebListNode | null;
+  if (!node) return null;
+  return {
+    top: typeof node.scrollTop === "number" ? node.scrollTop : 0,
+    height: node.scrollHeight,
+    viewport: typeof node.clientHeight === "number" ? node.clientHeight : 0,
+  };
+}
+
+/** 测量渲染行 `data-row-key` 相对 Web 滚动容器内容顶部的垂直偏移（px）。 */
+export function measureWebRowTop(list: WebList, rowKey: string): number | null {
+  if (!web || !list || !rowKey) return null;
+  const node = list.getScrollableNode() as WebListNode | null;
+  if (!node?.querySelectorAll) return null;
+  const rows = Array.from(node.querySelectorAll("[data-row-key]"));
+  const target = rows.find((row) => row.getAttribute?.("data-row-key") === rowKey);
+  if (!target) return null;
+  if (typeof target.getBoundingClientRect === "function" && typeof node.getBoundingClientRect === "function") {
+    const scrollTop = typeof node.scrollTop === "number" ? node.scrollTop : 0;
+    return target.getBoundingClientRect().top - node.getBoundingClientRect().top + scrollTop;
+  }
+  return typeof target.offsetTop === "number" ? target.offsetTop : null;
+}
+
+/** Scrolls the rendered row matching `data-row-key` into the centre of the web list. */
+export function scrollWebRowIntoView(list: WebList, rowKey: string, animated = false): boolean {
+  if (!web || !list || !rowKey) return false;
+  const node = list.getScrollableNode() as WebListNode | null;
+  if (!node?.querySelectorAll) return false;
+  const rows = Array.from(node.querySelectorAll("[data-row-key]"));
+  const target = rows.find((row) => row.getAttribute?.("data-row-key") === rowKey);
+  if (!target?.scrollIntoView) return false;
+  target.scrollIntoView({ block: "center", behavior: animated ? "smooth" : "instant" });
+  return true;
 }
 
 export function watchWebListSize(list: WebList, changed: () => void): () => void {
@@ -661,6 +716,16 @@ export function ensureStyle(id: string, css: string): void {
   node.id = id;
   node.textContent = css;
   document.head.appendChild(node);
+}
+
+const COMPOSER_SCROLLBAR_STYLE_ID = "paseo-bots-composer-scrollbar";
+
+/** 固定 Web 输入框的滚动条槽位，避免临界高度切换滚动条导致 clientWidth 跳变抽搐。 */
+export function ensureComposerScrollbarStyle(): void {
+  ensureStyle(
+    COMPOSER_SCROLLBAR_STYLE_ID,
+    'textarea[data-pb-composer-input="true"] { scrollbar-gutter: stable; overflow-y: auto; }',
+  );
 }
 
 /** Whether the pointer can hover, as on desktop web; false on phones, true when the browser can't say. */

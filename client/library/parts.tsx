@@ -9,6 +9,7 @@ import { confirmDialog, nativeTokens, useHover } from "../native";
 import { CardNote, RowText, Switch } from "../panel/controls";
 import { ui } from "../typography";
 import { tooltip } from "../ui/Tooltip";
+import { useI18n } from "../i18n";
 
 type Colors = PluginTheme["colors"];
 
@@ -25,14 +26,16 @@ export function PageTitle({ colors, title }: { colors: Colors; title: string }) 
 }
 
 /** Paseo's BackHeader on compact: 56 high, ArrowLeft 20 in a 12-padded target, the title in ScreenTitle style. */
-export function BackBar({ colors, title, backLabel = "Back to Skills & Tools", onBack }: { colors: Colors; title: string; backLabel?: string; onBack(): void }) {
+export function BackBar({ colors, title, backLabel, onBack }: { colors: Colors; title: string; backLabel?: string; onBack(): void }) {
+  const { bi } = useI18n();
+  const effectiveBack = backLabel ?? bi("Back to Skills & Tools", "返回技能与工具");
   const { hovered, hoverProps } = useHover();
   return (
     <View style={{ height: 56, flexDirection: "row", alignItems: "center", gap: 4, paddingHorizontal: 8, borderBottomWidth: 1, borderBottomColor: colors.border, backgroundColor: colors.surface0 }}>
       <Pressable
         accessibilityRole="button"
-        accessibilityLabel={backLabel}
-        {...tooltip(backLabel, "bottom")}
+        accessibilityLabel={effectiveBack}
+        {...tooltip(effectiveBack, "bottom")}
         hitSlop={8}
         onPress={onBack}
         {...hoverProps}
@@ -49,15 +52,17 @@ export function BackBar({ colors, title, backLabel = "Back to Skills & Tools", o
 
 /** Every bot with a switch for this library item. */
 export function BotsCard({ colors, bots, uses, noun, onToggle }: { colors: Colors; bots: Bot[]; uses(bot: Bot): boolean; noun: string; onToggle(bot: Bot, on: boolean): void }) {
+  const { bi } = useI18n();
+  const nounZh = noun === "skill" ? "技能" : noun === "server" ? "服务" : noun === "app" ? "应用" : noun;
   return (
-    <SettingsSection title="Bots" info={`Switched-on bots get this ${noun} in every new chat.`}>
+    <SettingsSection title={bi("Bots", "适用 Bot")} info={bi("Switched-on bots get this {noun} in every new chat.", "开启后，对应 Bot 在每次新会话中都会自动加载该{noun}。", { noun: bi(noun, nounZh) })}>
       <SettingsCard>
-        {bots.length === 0 ? <CardNote colors={colors} text="No bots yet" /> : null}
+        {bots.length === 0 ? <CardNote colors={colors} text={bi("No bots yet", "暂无 Bot")} /> : null}
         {bots.map((bot) => (
           <View key={bot.id} style={{ flexDirection: "row", alignItems: "center", gap: 12, paddingVertical: 12, paddingHorizontal: 16, minHeight: 56 }}>
             <Avatar avatar={bot.avatar} size={24} />
-            <RowText colors={colors} label={bot.name || "Untitled bot"} hint={bot.archived ? "Archived" : bot.title || null} />
-            <Switch colors={colors} label={`Use in ${bot.name}`} value={uses(bot)} onValueChange={(next) => onToggle(bot, next)} />
+            <RowText colors={colors} label={bot.name || bi("Untitled bot", "未命名 Bot")} hint={bot.archived ? bi("Archived", "已归档") : bot.title || null} />
+            <Switch colors={colors} label={bi("Use in {name}", "在 {name} 中启用", { name: bot.name })} value={uses(bot)} onValueChange={(next) => onToggle(bot, next)} />
           </View>
         ))}
       </SettingsCard>
@@ -67,8 +72,9 @@ export function BotsCard({ colors, bots, uses, noun, onToggle }: { colors: Color
 
 /** A "Danger zone" section with one confirmed destructive action (host-page.tsx). */
 export function DangerZone({ label, hint, actionLabel, confirmTitle, confirmMessage, onConfirm }: { label: string; hint: string; actionLabel: string; confirmTitle: string; confirmMessage: string; onConfirm(): void }) {
+  const { bi } = useI18n();
   return (
-    <SettingsSection title="Danger zone">
+    <SettingsSection title={bi("Danger zone", "危险操作")}>
       <SettingsCard>
         <SettingsAction
           label={label}

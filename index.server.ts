@@ -7,7 +7,7 @@ import { deleteLogDay, listLogDays, listMemory, readLogDay, readMemory } from ".
 import { systemPrompt } from "./server/prompt";
 import { RoutineScheduler } from "./server/scheduler";
 import { exportBot, exportTeam, importBot, importTeam } from "./server/share";
-import { deleteSkill, importSkills, migrateBotSkills, readSkill, writeSkill } from "./server/library";
+import { ackPendingSkillImports, deleteSkill, getImportSkillsJob, importSkills, listPendingSkillImports, migrateBotSkills, readSkill, startImportSkillsJob, writeSkill } from "./server/library";
 import { probeMcpServer } from "./server/mcp-probe";
 import { mcpSources } from "./server/mcp-sources";
 import { McpOAuth } from "./server/mcp-oauth";
@@ -66,6 +66,10 @@ import {
   routineWebhookRpc,
   skillDeleteRpc,
   skillImportRpc,
+  skillImportStartRpc,
+  skillImportPendingRpc,
+  skillImportAckRpc,
+  skillImportStatusRpc,
   skillReadRpc,
   skillWriteRpc,
   systemPromptRpc,
@@ -133,6 +137,10 @@ export default function contribute(server: PluginServerContext) {
   server.handle(memoryLogRpc, async ({ botId, day }) => ({ ...(await listLogDays(botId)), text: day ? (await readLogDay(botId, day)).text : null }));
   server.handle(memoryLogDeleteRpc, ({ botId, day }) => deleteLogDay(botId, day));
   server.handle(skillImportRpc, importSkills);
+  server.handle(skillImportStartRpc, startImportSkillsJob);
+  server.handle(skillImportStatusRpc, getImportSkillsJob);
+  server.handle(skillImportPendingRpc, listPendingSkillImports);
+  server.handle(skillImportAckRpc, ackPendingSkillImports);
   server.handle(skillReadRpc, readSkill);
   server.handle(skillWriteRpc, writeSkill);
   server.handle(skillDeleteRpc, deleteSkill);

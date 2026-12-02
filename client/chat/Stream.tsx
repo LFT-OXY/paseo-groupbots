@@ -1,7 +1,7 @@
 import type { PluginTheme } from "@getpaseo/plugin";
 import type { PaseoApi } from "../paseo";
-import { FlatList, Icon, useToast } from "@getpaseo/plugin/client/ui";
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { FlatList, Icon, ScrollView, useToast } from "@getpaseo/plugin/client/ui";
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   ActivityIndicator,
   Animated,
@@ -14,6 +14,7 @@ import {
   type ListRenderItemInfo,
   type NativeScrollEvent,
   type NativeSyntheticEvent,
+  type ScrollView as NativeScrollView,
 } from "react-native";
 import type { ComposerAttachment } from "../../shared/attachments";
 import type { BotVoice } from "../../shared/bot";
@@ -29,7 +30,8 @@ import { buildRows, chatKeyboardDismissMode, findRows, groupToolRows, layoutStre
 import { CompletedTurnFooter, RowContent, RowFrame, WorkingIndicator, type RowContext } from "./stream/rows";
 import { SecondaryButton } from "./stream/ui";
 import { tooltip } from "../ui/Tooltip";
-import { scrollWebListToEnd, watchWebListSize } from "../web";
+import { measureWebRowTop, scrollWebListToEnd, scrollWebListToOffset, scrollWebRowIntoView, watchWebListSize } from "../web";
+import { useI18n } from "../i18n";
 
 type Colors = PluginTheme["colors"];
 
@@ -67,6 +69,8 @@ export interface ChatStreamProps {
   bookmarkedRows?: ReadonlySet<string>;
   revealBookmark?: MessageBookmark | null;
   onRevealComplete?(): void;
+  /** Whether the hosting surface is currently visible (used on web to avoid hidden scroll mutations). */
+  visible?: boolean;
 }
 
 /** Whether a turn is running, as the stream shows it. */
@@ -74,11 +78,17 @@ function isTurnRunning(chat: ChatState): boolean {
   return chat.agent?.status === "running" || chat.agent?.status === "initializing";
 }
 
-export function ChatStream({ colors, chat, api, agentId, compact, platform, typeVersion, onOpenChat, onOpenBotChat, botId, voice, findOpen = false, onCloseFind, onUseDraft, onQuote, onBookmark, bookmarkedRows, revealBookmark, onRevealComplete }: ChatStreamProps) {
+export function ChatStream({ colors, chat, api, agentId, compact, platform, typeVersion, onOpenChat, onOpenBotChat, botId, voice, findOpen = false, onCloseFind, onUseDraft, onQuote, onBookmark, bookmarkedRows, revealBookmark, onRevealComplete, visible = true }: ChatStreamProps) {
   const toast = useToast();
+  const { t } = useI18n();
   const running = isTurnRunning(chat);
   const inverted = platform !== "web";
   const list = useRef<NativeFlatList<StreamLayoutItem>>(null);
+  const webList = useRef<NativeScrollView>(null);
+  const visibleRef = useRef(visible);
+  visibleRef.current = visible;
+  const wasVisible = useRef(visible);
+  const savedScrollTop = useRef(0);
   const scrollRetry = useRef<{ timer: ReturnType<typeof setTimeout> | null; attempts: number }>({ timer: null, attempts: 0 });
   useEffect(() => () => { if (scrollRetry.current.timer) clearTimeout(scrollRetry.current.timer); }, []);
   const previousLayout = useRef<StreamLayout | null>(null);
@@ -100,8 +110,8 @@ export function ChatStream({ colors, chat, api, agentId, compact, platform, type
   // Keep following those measurements until the reader deliberately scrolls.
   const initialFollow = useRef(!inverted);
   const metrics = useRef({ offset: 0, content: 0, viewport: 0 });
-  /** Set while an older page loads on web, so content added above doesn't move the reader. */
-  const olderAnchor = useRef(false);
+  /** 记录 Web 端加载更早历史时的顶部锚点行，仅在确认发生前插时按该行实际位移补偿 scrollTop。 */
+  const olderAnchor = useRef<{ rowKey: string; beforeTop: number | null; prevHeight: number; tailKey: string | null; prepended: boolean } | null>(null);
   const lastKey = useRef<string | null>(null);
 
   const updateNearBottom = (value: boolean) => {
@@ -111,10 +121,11 @@ export function ChatStream({ colors, chat, api, agentId, compact, platform, type
 
   const scrollToBottom = useCallback(
     (animated: boolean) => {
+      if (!inverted && !visibleRef.current) return;
       initialFollow.current = !inverted;
       updateNearBottom(true);
       if (inverted) list.current?.scrollToOffset({ offset: 0, animated });
-      else scrollWebListToEnd(list.current, animated);
+      else scrollWebListToEnd(webList.current, animated);
     },
     [inverted],
   );
@@ -123,13 +134,21 @@ export function ChatStream({ colors, chat, api, agentId, compact, platform, type
     const { offset, content, viewport } = metrics.current;
     const fromStart = inverted ? content - viewport - offset : offset;
     if (fromStart > HISTORY_START_THRESHOLD || !chat.hasOlder || chat.loadingOlder || content <= 0) return;
-    if (!inverted) olderAnchor.current = true;
+    if (!inverted) {
+      const topKey = layout.items[0]?.row.key;
+      const tailKey = layout.items[layout.items.length - 1]?.row.key ?? null;
+      olderAnchor.current = topKey
+        ? { rowKey: topKey, beforeTop: measureWebRowTop(webList.current, topKey), prevHeight: content, tailKey, prepended: false }
+        : null;
+    }
     chat.loadOlder();
   };
 
   const onScroll = (event: NativeSyntheticEvent<NativeScrollEvent>) => {
+    if (!inverted && !visibleRef.current) return;
     const { contentOffset, contentSize, layoutMeasurement } = event.nativeEvent;
     metrics.current = { offset: contentOffset.y, content: contentSize.height, viewport: layoutMeasurement.height };
+    if (!inverted) savedScrollTop.current = contentOffset.y;
     const distance = inverted ? contentOffset.y : contentSize.height - (contentOffset.y + layoutMeasurement.height);
     if (!initialFollow.current || distance <= WEB_NEAR_BOTTOM) {
       updateNearBottom(distance <= (inverted ? NATIVE_NEAR_BOTTOM : WEB_NEAR_BOTTOM));
@@ -138,51 +157,101 @@ export function ChatStream({ colors, chat, api, agentId, compact, platform, type
   };
 
   const onContentSizeChange = (_width: number, height: number) => {
+    if (!inverted && !visibleRef.current) return;
     const previous = metrics.current.content;
     metrics.current.content = height;
     // A short page that doesn't fill the viewport never scrolls, so check the history start here too.
     if (inverted || height <= metrics.current.viewport + HISTORY_START_THRESHOLD) maybeLoadOlder();
     if (inverted) return;
-    if (olderAnchor.current && !nearBottomRef.current) {
-      // Older history (and its spinner) went in above: keep the reader where they were.
-      const delta = height - previous;
-      if (delta !== 0 && previous > 0) {
-        const offset = Math.max(0, metrics.current.offset + delta);
-        list.current?.scrollToOffset({ offset, animated: false });
-        metrics.current.offset = offset;
+    const anchor = olderAnchor.current;
+    if (anchor && !nearBottomRef.current) {
+      if (anchor.prepended) {
+        // 优先使用锚点行实际位移，避免将尾部流式增长算入前插补偿量；无 DOM 位移时仅限明确无尾部新增场景回退整表差值。
+        const afterTop = measureWebRowTop(webList.current, anchor.rowKey);
+        const currentTailKey = layout.items[layout.items.length - 1]?.row.key ?? null;
+        let delta = 0;
+        if (anchor.beforeTop !== null && afterTop !== null) {
+          delta = afterTop - anchor.beforeTop;
+        } else if (currentTailKey === anchor.tailKey && anchor.prevHeight > 0) {
+          delta = height - anchor.prevHeight;
+        }
+        olderAnchor.current = null;
+        if (delta > 0) {
+          const offset = Math.max(0, metrics.current.offset + delta);
+          scrollWebListToOffset(webList.current, offset, false);
+          metrics.current.offset = offset;
+          savedScrollTop.current = offset;
+        }
+        return;
       }
+      // 尚未发生前插时（例如仅尾部流式增长），同步基线高度但不移动当前阅读位置。
+      anchor.prevHeight = height;
       return;
     }
-    if (nearBottomRef.current && height !== previous) scrollWebListToEnd(list.current);
+    if ((initialFollow.current || nearBottomRef.current) && height !== previous) scrollWebListToEnd(webList.current);
   };
 
   const onLayout = (event: LayoutChangeEvent) => {
+    if (!inverted && !visibleRef.current) return;
     metrics.current.viewport = event.nativeEvent.layout.height;
-    if (!inverted && nearBottomRef.current) scrollWebListToEnd(list.current);
+    if (!inverted && (initialFollow.current || nearBottomRef.current)) scrollWebListToEnd(webList.current);
   };
 
   useEffect(() => {
-    if (inverted || chat.loading) return;
-    return watchWebListSize(list.current, () => {
-      if (initialFollow.current || nearBottomRef.current) scrollWebListToEnd(list.current);
+    if (inverted || chat.loading || !visible) return;
+    return watchWebListSize(webList.current, () => {
+      if (!visibleRef.current) return;
+      if (initialFollow.current || nearBottomRef.current) scrollWebListToEnd(webList.current);
     });
-  }, [inverted, chat.loading]);
+  }, [inverted, chat.loading, visible]);
 
+  // Web 端从隐藏态切回可见态时，按隐藏前的状态恢复贴底或原阅读位置。
   useEffect(() => {
-    if (!chat.loadingOlder) {
-      // A page that added nothing above (all duplicates) leaves no anchor to apply.
-      const timer = setTimeout(() => (olderAnchor.current = false), 500);
-      return () => clearTimeout(timer);
+    const previous = wasVisible.current;
+    wasVisible.current = visible;
+    if (inverted || !visible || previous || chat.loading) return;
+    if (nearBottomRef.current || initialFollow.current) {
+      scrollWebListToEnd(webList.current, false);
+    } else {
+      scrollWebListToOffset(webList.current, savedScrollTop.current, false);
     }
-  }, [chat.loadingOlder]);
+  }, [visible, inverted, chat.loading]);
+
+  // 监测锚点行位置变化：在确认顶部前插后立即按锚点行 DOM 偏移精确补偿，不受尾部同时增长影响。
+  useLayoutEffect(() => {
+    const anchor = olderAnchor.current;
+    if (inverted || !anchor) return;
+    const anchorIndex = layout.items.findIndex((item) => item.row.key === anchor.rowKey);
+    if (anchorIndex > 0) {
+      if (!nearBottomRef.current && visibleRef.current && anchor.beforeTop !== null) {
+        const afterTop = measureWebRowTop(webList.current, anchor.rowKey);
+        if (afterTop !== null) {
+          const delta = afterTop - anchor.beforeTop;
+          olderAnchor.current = null;
+          if (delta > 0) {
+            const offset = Math.max(0, metrics.current.offset + delta);
+            scrollWebListToOffset(webList.current, offset, false);
+            metrics.current.offset = offset;
+            savedScrollTop.current = offset;
+          }
+          return;
+        }
+      }
+      anchor.prepended = true;
+    } else if (!chat.loadingOlder) {
+      olderAnchor.current = null;
+    }
+  }, [inverted, layout.items, chat.loadingOlder]);
 
   // Sending a message jumps back to the bottom, like Paseo's bottom anchor on submit.
   useEffect(() => {
     const last = layout.items[layout.items.length - 1]?.row;
     const key = last?.key ?? null;
-    if (key && key !== lastKey.current && last?.kind === "user" && lastKey.current !== null) scrollToBottom(false);
+    if (key && key !== lastKey.current && last?.kind === "user" && lastKey.current !== null) {
+      if (inverted || visibleRef.current) scrollToBottom(false);
+    }
     lastKey.current = key;
-  }, [layout.items, scrollToBottom]);
+  }, [layout.items, scrollToBottom, inverted]);
 
   // ---------------------------------------------------------------- find
 
@@ -200,12 +269,15 @@ export function ChatStream({ colors, chat, api, agentId, compact, platform, type
     if (!item) return;
     initialFollow.current = false;
     updateNearBottom(false);
-    olderAnchor.current = false;
+    olderAnchor.current = null;
     if (scrollRetry.current.timer) clearTimeout(scrollRetry.current.timer);
     scrollRetry.current = { timer: null, attempts: 0 };
     setFound(item.row.key);
-    // A first jump near the row; on the web the row then centres itself once it renders.
-    list.current?.scrollToIndex({ index: inverted ? layout.items.length - 1 - itemIndex : itemIndex, animated: inverted, viewPosition: 0.3 });
+    if (inverted) {
+      list.current?.scrollToIndex({ index: layout.items.length - 1 - itemIndex, animated: true, viewPosition: 0.3 });
+    } else if (visibleRef.current) {
+      scrollWebRowIntoView(webList.current, item.row.key, false);
+    }
   };
 
   // A new search starts at the newest match.
@@ -261,14 +333,14 @@ export function ChatStream({ colors, chat, api, agentId, compact, platform, type
       if (bookmarkMatchesRow(revealBookmark, layout.items[index]!.row)) {
         setBookmarkHighlight(revealBookmark.rowKey);
         reveal(index);
-      } else toast.error("This chat's history has changed and the original saved message is no longer available.");
+      } else toast.error(t("chat.bookmarkChanged"));
       onRevealComplete?.();
       return;
     }
     if (chat.error) { bookmarkPage.current = null; return; }
     if (bookmarkPages >= bookmarkBudget) return;
     if (!chat.hasOlder) {
-      toast.error("This saved message is no longer in the chat history. You can remove its bookmark from Saved messages.");
+      toast.error(t("chat.bookmarkMissing"));
       onRevealComplete?.();
       return;
     }
@@ -341,7 +413,7 @@ export function ChatStream({ colors, chat, api, agentId, compact, platform, type
 
   return (
     <View
-      style={{ flex: 1, backgroundColor: colors.surface0 }}
+      style={{ flex: 1, minHeight: 0, overflow: "hidden", backgroundColor: colors.surface0 }}
       {...(platform === "web" ? {
         onWheel: () => { initialFollow.current = false; },
         onTouchStart: () => { initialFollow.current = false; },
@@ -352,9 +424,9 @@ export function ChatStream({ colors, chat, api, agentId, compact, platform, type
       } : {})}
     >
       {revealBookmark ? <View style={{ padding: 10, gap: 8, flexDirection: "row", flexWrap: "wrap", alignItems: "center", borderBottomWidth: 1, borderBottomColor: colors.border }}>
-        <Text style={{ flex: 1, minWidth: 160, color: colors.foregroundMuted, fontSize: ui(13) }}>{chat.error ? "Could not load the saved message. Retry the chat sync below." : bookmarkPages >= bookmarkBudget ? `Searched ${bookmarkPages} older pages. The saved message may be further back.` : "Finding saved message…"}</Text>
-        {bookmarkPages >= bookmarkBudget ? <SecondaryButton colors={colors} label="Keep looking" onPress={() => setBookmarkBudget((value) => value + 25)} /> : null}
-        <SecondaryButton colors={colors} label="Cancel" onPress={() => onRevealComplete?.()} />
+        <Text style={{ flex: 1, minWidth: 160, color: colors.foregroundMuted, fontSize: ui(13) }}>{chat.error ? t("chat.bookmarkError") : bookmarkPages >= bookmarkBudget ? t("chat.bookmarkSearched", { pages: bookmarkPages }) : t("chat.findingBookmark")}</Text>
+        {bookmarkPages >= bookmarkBudget ? <SecondaryButton colors={colors} label={t("chat.keepLooking")} onPress={() => setBookmarkBudget((value) => value + 25)} /> : null}
+        <SecondaryButton colors={colors} label={t("common.cancel")} onPress={() => onRevealComplete?.()} />
       </View> : null}
       {findOpen ? (
         <FindBar
@@ -369,37 +441,60 @@ export function ChatStream({ colors, chat, api, agentId, compact, platform, type
           onClose={() => onCloseFind?.()}
         />
       ) : null}
-      <FlatList
-        ref={list}
-        data={data}
-        extraData={typeVersion}
-        inverted={inverted}
-        keyExtractor={(item) => item.row.key}
-        renderItem={renderItem}
-        ListHeaderComponent={inverted ? auxiliary : olderSpinner}
-        ListFooterComponent={inverted ? olderSpinner : auxiliary}
-        style={{ flex: 1 }}
-        contentContainerStyle={{ flexGrow: 1, paddingHorizontal: compact ? 12 : 16, ...(inverted ? { paddingVertical: 0 } : { paddingTop: 16, paddingBottom: 16 }) }}
-        onScroll={onScroll}
-        scrollEventThrottle={16}
-        onContentSizeChange={onContentSizeChange}
-        onLayout={onLayout}
-        maintainVisibleContentPosition={platform === "ios" ? { minIndexForVisible: 0, autoscrollToTopThreshold: 0 } : undefined}
-        initialNumToRender={12}
-        windowSize={10}
-        removeClippedSubviews={false}
-        onScrollToIndexFailed={({ index, averageItemLength }) => {
-          // Rows outside the rendered window: jump near it, then land on it once it renders.
-          list.current?.scrollToOffset({ offset: averageItemLength * index, animated: false });
-          if (scrollRetry.current.timer) clearTimeout(scrollRetry.current.timer);
-          if (scrollRetry.current.attempts >= 3) return;
-          scrollRetry.current.attempts += 1;
-          scrollRetry.current.timer = setTimeout(() => list.current?.scrollToIndex({ index, animated: true, viewPosition: 0.3 }), 100);
-        }}
-        keyboardShouldPersistTaps="handled"
-        keyboardDismissMode={chatKeyboardDismissMode(platform)}
-        showsVerticalScrollIndicator
-      />
+      {inverted ? (
+        <FlatList
+          ref={list}
+          data={data}
+          extraData={typeVersion}
+          inverted={inverted}
+          keyExtractor={(item) => item.row.key}
+          renderItem={renderItem}
+          ListHeaderComponent={auxiliary}
+          ListFooterComponent={olderSpinner}
+          style={{ flex: 1 }}
+          contentContainerStyle={{ flexGrow: 1, paddingHorizontal: compact ? 12 : 16, paddingVertical: 0 }}
+          onScroll={onScroll}
+          scrollEventThrottle={16}
+          onContentSizeChange={onContentSizeChange}
+          onLayout={onLayout}
+          maintainVisibleContentPosition={platform === "ios" ? { minIndexForVisible: 0, autoscrollToTopThreshold: 0 } : undefined}
+          initialNumToRender={12}
+          windowSize={10}
+          removeClippedSubviews={false}
+          onScrollToIndexFailed={({ index, averageItemLength }) => {
+            // Rows outside the rendered window: jump near it, then land on it once it renders.
+            list.current?.scrollToOffset({ offset: averageItemLength * index, animated: false });
+            if (scrollRetry.current.timer) clearTimeout(scrollRetry.current.timer);
+            if (scrollRetry.current.attempts >= 3) return;
+            scrollRetry.current.attempts += 1;
+            scrollRetry.current.timer = setTimeout(() => list.current?.scrollToIndex({ index, animated: true, viewPosition: 0.3 }), 100);
+          }}
+          keyboardShouldPersistTaps="handled"
+          keyboardDismissMode={chatKeyboardDismissMode(platform)}
+          showsVerticalScrollIndicator
+        />
+      ) : (
+        <ScrollView
+          ref={webList}
+          style={{ flex: 1, minHeight: 0 }}
+          contentContainerStyle={{ flexGrow: 1, paddingHorizontal: compact ? 12 : 16, paddingTop: 16, paddingBottom: 16 }}
+          onScroll={onScroll}
+          scrollEventThrottle={16}
+          onContentSizeChange={onContentSizeChange}
+          onLayout={onLayout}
+          keyboardShouldPersistTaps="handled"
+          keyboardDismissMode={chatKeyboardDismissMode(platform)}
+          showsVerticalScrollIndicator
+        >
+          {olderSpinner}
+          {data.map((item) => (
+            <View key={item.row.key} collapsable={false} {...({ dataSet: { rowKey: item.row.key } } as object)}>
+              <StreamItem item={item} context={context} typeVersion={typeVersion} />
+            </View>
+          ))}
+          {auxiliary}
+        </ScrollView>
+      )}
       <ScrollToBottomButton colors={colors} visible={!nearBottom && data.length > 0} onPress={() => scrollToBottom(true)} />
       {chat.error && !chat.loading ? <SyncErrorCallout colors={colors} retrying={chat.retrying} onRetry={chat.retry} /> : null}
       {chat.agent?.archivedAt ? <ArchivedCallout colors={colors} compact={compact} /> : null}
@@ -427,6 +522,7 @@ const StreamItem = memo(function StreamItem({ item, context, typeVersion }: { it
 
 /** view.tsx scroll-to-bottom: 48 round surface2 button with ChevronDown 24, fading in and out. */
 function ScrollToBottomButton({ colors, visible, onPress }: { colors: Colors; visible: boolean; onPress(): void }) {
+  const { t } = useI18n();
   const opacity = useRef(new Animated.Value(visible ? 1 : 0)).current;
   const [mounted, setMounted] = useState(visible);
   useEffect(() => {
@@ -447,8 +543,8 @@ function ScrollToBottomButton({ colors, visible, onPress }: { colors: Colors; vi
       <Animated.View style={{ opacity }}>
         <Pressable
           accessibilityRole="button"
-          accessibilityLabel="Scroll to bottom"
-          {...tooltip("Scroll to bottom")}
+          accessibilityLabel={t("chat.scrollToBottom")}
+          {...tooltip(t("chat.scrollToBottom"))}
           onPress={onPress}
           style={{
             width: 48,
@@ -473,6 +569,7 @@ function ScrollToBottomButton({ colors, visible, onPress }: { colors: Colors; vi
 
 /** agent-panel.tsx TimelineSyncErrorCallout. */
 function SyncErrorCallout({ colors, retrying, onRetry }: { colors: Colors; retrying: boolean; onRetry(): void }) {
+  const { t } = useI18n();
   return (
     <View style={{ width: "100%", alignItems: "center", paddingHorizontal: 16, paddingTop: 8 }}>
       <View style={{ width: "100%", maxWidth: CONTENT_MAX_WIDTH }}>
@@ -490,8 +587,8 @@ function SyncErrorCallout({ colors, retrying, onRetry }: { colors: Colors; retry
             paddingHorizontal: 16,
           }}
         >
-          <Text style={{ color: colors.foregroundMuted, fontSize: ui(14) }}>Couldn't refresh agent history.</Text>
-          <SecondaryButton colors={colors} label={retrying ? "Retrying…" : "Retry"} disabled={retrying} onPress={onRetry} />
+          <Text style={{ color: colors.foregroundMuted, fontSize: ui(14) }}>{t("chat.syncError")}</Text>
+          <SecondaryButton colors={colors} label={retrying ? t("common.retrying") : t("common.retry")} disabled={retrying} onPress={onRetry} />
         </View>
       </View>
     </View>
@@ -503,6 +600,7 @@ function SyncErrorCallout({ colors, retrying, onRetry }: { colors: Colors; retry
  * plugin API can't unarchive an agent, so the callout only says so.
  */
 function ArchivedCallout({ colors, compact }: { colors: Colors; compact: boolean }) {
+  const { t } = useI18n();
   return (
     <View style={{ width: "100%", alignItems: "center", paddingHorizontal: 16, paddingTop: 16 }}>
       <View style={{ width: "100%", maxWidth: CONTENT_MAX_WIDTH }}>
@@ -520,7 +618,7 @@ function ArchivedCallout({ colors, compact }: { colors: Colors; compact: boolean
             paddingHorizontal: compact ? 16 : 24,
           }}
         >
-          <Text style={{ color: colors.foregroundMuted, fontSize: ui(14) }}>This agent is archived</Text>
+          <Text style={{ color: colors.foregroundMuted, fontSize: ui(14) }}>{t("chat.archived")}</Text>
         </View>
       </View>
     </View>

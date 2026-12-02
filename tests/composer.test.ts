@@ -1,5 +1,8 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import type { ComposerAttachment } from "../shared/attachments";
+import { stabilizeInputHeight } from "../client/chat/composer/height";
+
+vi.mock("react-native", () => ({ Platform: { OS: "web" } }));
 import {
   activeTurnBehaviorFor,
   applyCommand,
@@ -102,6 +105,18 @@ describe("input height", () => {
     expect(resolveMaxInputHeight(1001)).toBe(500);
     expect(resolveMaxInputHeight(0)).toBe(160);
     expect(resolveMaxInputHeight(Number.NaN)).toBe(160);
+  });
+
+  it("ignores sub-2px jitter and applies hysteresis at maxHeight to prevent oscillation", () => {
+    expect(stabilizeInputHeight(64, 65.5, 44, 200)).toBe(64);
+    expect(stabilizeInputHeight(64, 66, 44, 200)).toBe(66);
+    // 到达 maxHeight 后，临界抖动不退出 maxHeight
+    expect(stabilizeInputHeight(200, 199, 44, 200)).toBe(200);
+    expect(stabilizeInputHeight(200, 198, 44, 200)).toBe(200);
+    // 明确低于 maxHeight - 2 时才退出 maxHeight
+    expect(stabilizeInputHeight(200, 197.5, 44, 200)).toBe(197.5);
+    // 清空文本时可准确回到 minHeight
+    expect(stabilizeInputHeight(45, 40, 44, 200)).toBe(44);
   });
 });
 

@@ -13,6 +13,7 @@ import { errorText, MONO_FONT, MONO_PROPS, nativeTokens, useHover } from "./nati
 import { Button, FormTextArea, SectionLink, SheetActions } from "./panel/controls";
 import type { MenuEntry } from "./ui/Menu";
 import { code, codeLine, ui } from "./typography";
+import { t, useI18n } from "./i18n";
 
 type Colors = PluginTheme["colors"];
 
@@ -47,22 +48,55 @@ export function NewBotDialog({
   const [draftDefaults, setDraftDefaults] = useState(defaults);
   const defaultsRef = useRef(defaults);
   const toast = useToast();
+  const { t: tr, bi } = useI18n();
+  const templateCopy = (template: BotTemplate): { title: string; description: string } => {
+    switch (template.id) {
+      case "assistant":
+        return {
+          title: bi(template.title, "通用助手"),
+          description: bi(template.description, "回答问题、起草文案，处理交办的各类日常任务。"),
+        };
+      case "inbox":
+        return {
+          title: bi(template.title, "邮件分拣"),
+          description: bi(template.description, "阅读收件箱、标出待处理事项，并起草待审批回复。"),
+        };
+      case "research":
+        return {
+          title: bi(template.title, "调研员"),
+          description: bi(template.description, "检索网页与本地资料，输出附带来源的调研简报。"),
+        };
+      case "community":
+        return {
+          title: bi(template.title, "社区巡检"),
+          description: bi(template.description, "定时巡检 Discord、Slack 或论坛动态并汇总重点。"),
+        };
+      case "ops":
+        return {
+          title: bi(template.title, "运营协调"),
+          description: bi(template.description, "跟进日程、待办与催办事项，防止重要任务遗漏。"),
+        };
+      default:
+        return { title: template.title, description: template.description };
+    }
+  };
   return (
-    <Modal title="New bot" open onOpenChange={(open) => !open && onClose()}>
+    <Modal title={tr("dialog.newBot.title")} open onOpenChange={(open) => !open && onClose()}>
       <Modal.Content>
-        <SettingsSection title="Start from">
+        <SettingsSection title={tr("dialog.newBot.startFrom")}>
           <SettingsCard>
-            <StartRow colors={colors} label="Blank bot" hint="Set everything up yourself in the settings panel." onPress={() => onCreate(undefined, defaultsRef.current)} />
-            {BOT_TEMPLATES.map((template) => (
-              <StartRow key={template.id} colors={colors} label={template.title} hint={template.description} avatar={{ seed: template.avatarSeed }} onPress={() => onCreate({ template }, defaultsRef.current)} />
-            ))}
+            <StartRow colors={colors} label={tr("dialog.newBot.blank")} hint={tr("dialog.newBot.blankHint")} onPress={() => onCreate(undefined, defaultsRef.current)} />
+            {BOT_TEMPLATES.map((template) => {
+              const copy = templateCopy(template);
+              return <StartRow key={template.id} colors={colors} label={copy.title} hint={copy.description} avatar={{ seed: template.avatarSeed }} onPress={() => onCreate({ template }, defaultsRef.current)} />;
+            })}
           </SettingsCard>
         </SettingsSection>
         {presets.length ? (
-          <SettingsSection title="Your presets" info="Bots you saved as presets from their menu. Deleting a preset leaves bots made from it unchanged." trailing={<SectionLink colors={colors} label={managingPresets ? "Done" : "Manage"} icon={managingPresets ? "Check" : "Pencil"} onPress={() => setManagingPresets(!managingPresets)} />}>
+          <SettingsSection title={tr("dialog.newBot.presets")} info={tr("dialog.newBot.presetsInfo")} trailing={<SectionLink colors={colors} label={managingPresets ? tr("common.done") : tr("common.manage")} icon={managingPresets ? "Check" : "Pencil"} onPress={() => setManagingPresets(!managingPresets)} />}>
             <SettingsCard>
               {presets.map((preset) => (
-                managingPresets ? <SettingsAction key={preset.id} label={preset.name} hint={preset.title || preset.description} actionLabel={pendingPreset === preset.id ? "Deleting…" : "Delete"} disabled={pendingPreset !== null} onPress={() => {
+                managingPresets ? <SettingsAction key={preset.id} label={preset.name} hint={preset.title || preset.description} actionLabel={pendingPreset === preset.id ? tr("common.deleting") : tr("common.delete")} disabled={pendingPreset !== null} onPress={() => {
                   if (pendingPreset) return;
                   setPendingPreset(preset.id);
                   void onDeletePreset(preset).catch((error: unknown) => toast.error(errorText(error))).finally(() => setPendingPreset(null));
@@ -71,16 +105,16 @@ export function NewBotDialog({
             </SettingsCard>
           </SettingsSection>
         ) : null}
-        {editingDefaults ? <NewBotDefaults localHost={localHost} defaults={draftDefaults} trailing={<SectionLink colors={colors} label="Done" icon="Check" onPress={() => setEditingDefaults(false)} />} onChange={(patch) => {
+        {editingDefaults ? <NewBotDefaults localHost={localHost} defaults={draftDefaults} trailing={<SectionLink colors={colors} label={tr("common.done")} icon="Check" onPress={() => setEditingDefaults(false)} />} onChange={(patch) => {
           defaultsRef.current = { ...defaultsRef.current, ...patch };
           setDraftDefaults(defaultsRef.current);
           onDefaultsChange(patch);
-        }} /> : <SettingsCard><SettingsAction label="Defaults for new bots" hint="Provider, model and permissions for new bots" actionLabel="Configure" onPress={() => setEditingDefaults(true)} /></SettingsCard>}
-        <SettingsSection title="Import" info="Paste a bot or team file from paseo-bots. Routines arrive paused, skills need a review and secrets must be filled in again.">
+        }} /> : <SettingsCard><SettingsAction label={tr("dialog.newBot.defaults")} hint={tr("dialog.newBot.defaultsHint")} actionLabel={tr("dialog.newBot.configure")} onPress={() => setEditingDefaults(true)} /></SettingsCard>}
+        <SettingsSection title={tr("dialog.newBot.import")} info={tr("dialog.newBot.importInfo")}>
           <FormTextArea
             colors={colors}
             monospace
-            accessibilityLabel="Bot or team file"
+            accessibilityLabel={tr("dialog.newBot.importLabel")}
             value={json}
             onChangeText={setJson}
             autoCapitalize="none"
@@ -92,7 +126,7 @@ export function NewBotDialog({
             <Button
               colors={colors}
               variant="default"
-              label={importing ? "Importing..." : "Import"}
+              label={importing ? tr("common.importing") : tr("common.import")}
               loading={importing}
               disabled={!json.trim()}
               onPress={() => {
@@ -166,7 +200,9 @@ interface RenameDialogProps {
  * Paseo's AdaptiveRenameModal (components/rename-modal.tsx): the current name selected
  * in one input, the error inline, Cancel and Rename side by side. It stays open on errors.
  */
-export function RenameDialog({ colors, title, initialValue, placeholder, submitLabel = "Rename", onClose, onSubmit }: RenameDialogProps) {
+export function RenameDialog({ colors, title, initialValue, placeholder, submitLabel, onClose, onSubmit }: RenameDialogProps) {
+  const { t: tr } = useI18n();
+  const effectiveSubmitLabel = submitLabel ?? tr("common.rename");
   const [draft, setDraft] = useState(initialValue);
   const [error, setError] = useState<string | null>(null);
   const [pending, setPending] = useState(false);
@@ -176,7 +212,7 @@ export function RenameDialog({ colors, title, initialValue, placeholder, submitL
   const submit = async () => {
     if (pending || draft === initialValue) return;
     if (invalid) {
-      setError("Name is required");
+      setError(tr("common.nameRequired"));
       return;
     }
     try {
@@ -186,7 +222,7 @@ export function RenameDialog({ colors, title, initialValue, placeholder, submitL
       onClose();
     } catch (err) {
       setPending(false);
-      setError(err instanceof Error && err.message ? err.message : "Unable to save");
+      setError(err instanceof Error && err.message ? err.message : tr("common.unableToSave"));
     }
   };
   const cancel = () => {
@@ -226,8 +262,8 @@ export function RenameDialog({ colors, title, initialValue, placeholder, submitL
           />
           {error ? <Text accessibilityRole="alert" style={{ color: colors.statusDanger, fontSize: ui(14) }}>{error}</Text> : null}
           <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
-            <DialogButton colors={colors} label="Cancel" disabled={pending} onPress={cancel} />
-            <DialogButton colors={colors} label={pending ? "Saving..." : submitLabel} primary disabled={submitDisabled} onPress={() => void submit()} />
+            <DialogButton colors={colors} label={tr("common.cancel")} disabled={pending} onPress={cancel} />
+            <DialogButton colors={colors} label={pending ? tr("common.saving") : effectiveSubmitLabel} primary disabled={submitDisabled} onPress={() => void submit()} />
           </View>
         </View>
       </Modal.Content>
@@ -286,22 +322,22 @@ export interface BotMenuActions {
 /** The bot menu, after Paseo's project menu (sidebar-workspace-list.tsx ProjectMenuItems). */
 export function botMenuEntries(actions: BotMenuActions): MenuEntry[] {
   const { bot } = actions;
-  const entries: MenuEntry[] = [{ label: "Open bot settings", icon: "Settings", onSelect: actions.onOpenSettings }];
-  if (actions.onOpenInPaseo) entries.push({ label: "Open in Paseo", icon: "ExternalLink", onSelect: actions.onOpenInPaseo });
-  entries.push({ label: bot.pinned ? "Unpin" : "Pin to top", icon: bot.pinned ? "PinOff" : "Pin", onSelect: actions.onTogglePin });
+  const entries: MenuEntry[] = [{ label: t("menu.openBotSettings"), icon: "Settings", onSelect: actions.onOpenSettings }];
+  if (actions.onOpenInPaseo) entries.push({ label: t("common.openInPaseo"), icon: "ExternalLink", onSelect: actions.onOpenInPaseo });
+  entries.push({ label: bot.pinned ? t("common.unpin") : t("common.pin"), icon: bot.pinned ? "PinOff" : "Pin", onSelect: actions.onTogglePin });
   if (actions.onMoveUp || actions.onMoveDown) {
-    entries.push({ label: "Move up", icon: "ArrowUp", disabled: !actions.onMoveUp, onSelect: () => actions.onMoveUp?.() });
-    entries.push({ label: "Move down", icon: "ArrowDown", disabled: !actions.onMoveDown, onSelect: () => actions.onMoveDown?.() });
+    entries.push({ label: t("common.moveUp"), icon: "ArrowUp", disabled: !actions.onMoveUp, onSelect: () => actions.onMoveUp?.() });
+    entries.push({ label: t("common.moveDown"), icon: "ArrowDown", disabled: !actions.onMoveDown, onSelect: () => actions.onMoveDown?.() });
   }
   entries.push(
-    { label: "Rename bot", icon: "Pencil", onSelect: actions.onRename },
-    { label: "Duplicate", icon: "CopyPlus", pendingLabel: "Duplicating...", onSelect: actions.onDuplicate },
-    { label: "Save as preset", icon: "BookmarkPlus", onSelect: actions.onSaveAsPreset },
-    { label: "Export", icon: "Share", onSelect: actions.onExport },
-    { label: "Copy bot ID", icon: "Copy", onSelect: actions.onCopyId },
+    { label: t("menu.renameBot"), icon: "Pencil", onSelect: actions.onRename },
+    { label: t("menu.duplicate"), icon: "CopyPlus", pendingLabel: t("menu.duplicating"), onSelect: actions.onDuplicate },
+    { label: t("menu.saveAsPreset"), icon: "BookmarkPlus", onSelect: actions.onSaveAsPreset },
+    { label: t("common.export"), icon: "Share", onSelect: actions.onExport },
+    { label: t("menu.copyBotId"), icon: "Copy", onSelect: actions.onCopyId },
     { kind: "separator" },
-    { label: bot.archived ? "Unarchive bot" : "Archive bot", icon: bot.archived ? "ArchiveRestore" : "Archive", onSelect: actions.onToggleArchive },
-    { label: "Delete bot", icon: "Trash2", destructive: true, pendingLabel: "Deleting...", onSelect: actions.onDelete },
+    { label: bot.archived ? t("menu.unarchiveBot") : t("menu.archiveBot"), icon: bot.archived ? "ArchiveRestore" : "Archive", onSelect: actions.onToggleArchive },
+    { label: t("menu.deleteBot"), icon: "Trash2", destructive: true, pendingLabel: t("common.deleting"), onSelect: actions.onDelete },
   );
   return entries;
 }
@@ -315,29 +351,32 @@ export interface ChatMenuActions {
   /** Present in manual order; undefined at an edge. `null` hides the pair (pinned chats, activity order). */
   move: { up?: () => void; down?: () => void } | null;
   onOpenInPaseo?: () => void;
+  onOpenInBots?: () => void;
   onArchive(): Promise<void>;
 }
 
 /** The chat menu, after Paseo's workspace menu (sidebar/sidebar-workspace-menu.tsx). */
 export function chatMenuEntries(actions: ChatMenuActions): MenuEntry[] {
   const entries: MenuEntry[] = [
-    { label: "Copy path", icon: "Copy", onSelect: actions.onCopyPath },
-    { label: "Copy chat ID", icon: "Copy", onSelect: actions.onCopyId },
-    { label: "Copy transcript", icon: "FileText", pendingLabel: "Copying...", onSelect: actions.onCopyTranscript },
-    { label: actions.pinned ? "Unpin" : "Pin to top", icon: actions.pinned ? "PinOff" : "Pin", onSelect: actions.onTogglePin },
+    { label: t("menu.copyPath"), icon: "Copy", onSelect: actions.onCopyPath },
+    { label: t("menu.copyChatId"), icon: "Copy", onSelect: actions.onCopyId },
+    { label: t("menu.copyTranscript"), icon: "FileText", pendingLabel: t("menu.copying"), onSelect: actions.onCopyTranscript },
+    { label: actions.pinned ? t("common.unpin") : t("common.pin"), icon: actions.pinned ? "PinOff" : "Pin", onSelect: actions.onTogglePin },
   ];
   if (actions.move) {
-    entries.push({ label: "Move up", icon: "ArrowUp", disabled: !actions.move.up, onSelect: () => actions.move?.up?.() });
-    entries.push({ label: "Move down", icon: "ArrowDown", disabled: !actions.move.down, onSelect: () => actions.move?.down?.() });
+    entries.push({ label: t("common.moveUp"), icon: "ArrowUp", disabled: !actions.move.up, onSelect: () => actions.move?.up?.() });
+    entries.push({ label: t("common.moveDown"), icon: "ArrowDown", disabled: !actions.move.down, onSelect: () => actions.move?.down?.() });
   }
-  if (actions.onOpenInPaseo) entries.push({ label: "Open in Paseo", icon: "ExternalLink", onSelect: actions.onOpenInPaseo });
-  entries.push({ label: "Archive", icon: "Archive", pendingLabel: "Archiving...", onSelect: actions.onArchive });
+  if (actions.onOpenInPaseo) entries.push({ label: t("common.openInPaseo"), icon: "ExternalLink", onSelect: actions.onOpenInPaseo });
+  if (actions.onOpenInBots) entries.push({ label: t("common.openInBots"), icon: "MessageSquare", onSelect: actions.onOpenInBots });
+  entries.push({ label: t("common.archive"), icon: "Archive", pendingLabel: t("common.archiving"), onSelect: actions.onArchive });
   return entries;
 }
 
 // ------------------------------------------------------------------ export
 
 export function ExportDialog({ colors, bot, onClose }: { colors: Colors; bot: Bot; onClose(): void }) {
+  const { t: tr } = useI18n();
   const exportBot = useRpc(exportBotRpc);
   const toast = useToast();
   const [includeMemory, setIncludeMemory] = useState(false);
@@ -354,21 +393,21 @@ export function ExportDialog({ colors, bot, onClose }: { colors: Colors; bot: Bo
     // The bot is a snapshot for this dialog; rebuild only when the memory choice changes.
   }, [includeMemory]);
   return (
-    <Modal title={`Export ${bot.name}`} open onOpenChange={(open) => !open && onClose()}>
+    <Modal title={tr("dialog.export.title", { name: bot.name })} open onOpenChange={(open) => !open && onClose()}>
       <Modal.Content>
         <SettingsCard>
           <SettingsSwitch
-            label="Include memory"
-            hint="MEMORY.md and topic files. Leave off when sharing with someone else."
+            label={tr("dialog.export.includeMemory")}
+            hint={tr("dialog.export.includeMemoryHint")}
             value={includeMemory}
             onValueChange={setIncludeMemory}
           />
           <SettingsAction
-            label="Copy the bot file"
-            hint={json ? `${(json.length / 1000).toFixed(1)} KB · host, folder, tool grants, secrets and chats aren't included.` : "Building..."}
-            actionLabel="Copy"
+            label={tr("dialog.export.copyFile")}
+            hint={json ? tr("dialog.export.copyHint", { kb: (json.length / 1000).toFixed(1) }) : tr("dialog.export.building")}
+            actionLabel={tr("common.copy")}
             disabled={!json}
-            onPress={() => void copyText(json!).then(() => toast.show("Bot file copied", { variant: "success" }))}
+            onPress={() => void copyText(json!).then(() => toast.show(tr("dialog.export.copied"), { variant: "success" }))}
           />
         </SettingsCard>
         <Text {...MONO_PROPS} selectable numberOfLines={16} style={{ fontFamily: MONO_FONT, fontSize: code(), lineHeight: codeLine(), color: colors.foregroundMuted }}>

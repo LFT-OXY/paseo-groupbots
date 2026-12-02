@@ -12,6 +12,7 @@ import { StatusBadge } from "../../panel/controls";
 import { ui } from "../../typography";
 import { useBotSettings } from "../../useBotSettings";
 import { CardButton } from "./ui";
+import { useI18n } from "../../i18n";
 
 type Colors = PluginTheme["colors"];
 
@@ -25,6 +26,7 @@ const LINK_TTL_MS = 10 * 60_000;
  * lets the bot use the app.
  */
 export function ConnectCard({ colors, signIn, since, agentId, botId }: { colors: Colors; signIn: AppSignIn; since: number; agentId: string | null; botId: string | null }) {
+  const { bi } = useI18n();
   const paseo = usePaseo();
   const toast = useToast();
   const { settings, commit } = useBotSettings();
@@ -67,35 +69,40 @@ export function ConnectCard({ colors, signIn, since, agentId, botId }: { colors:
   };
 
   const done = connected || phase === "connected" || phase === "continued";
-  const badge = done ? { label: "Connected", variant: "success" as const } : phase === "waiting" ? { label: "Waiting", variant: "muted" as const } : expired ? { label: "Expired", variant: "muted" as const } : null;
-  const who = bot?.name ?? "The bot";
-  const account = signIn.alias ? ` as "${signIn.alias}"` : "";
+  const badge = done ? { label: bi("Connected", "已连接"), variant: "success" as const } : phase === "waiting" ? { label: bi("Waiting", "等待中"), variant: "muted" as const } : expired ? { label: bi("Expired", "已过期"), variant: "muted" as const } : null;
+  const who = bot?.name ?? bi("The bot", "该 Bot");
+  const account = signIn.alias ? bi(" as \"{alias}\"", "（账号「{alias}」）", { alias: signIn.alias }) : "";
   const note = done
     ? null
     : expired
-      ? `The sign-in link has expired. Ask ${who} for a new one.`
+      ? bi("The sign-in link has expired. Ask {who} for a new one.", "登录链接已过期，请让 {who} 重新生成。", { who })
       : phase === "waiting"
-        ? "Finish signing in in your browser. This card updates when it's done."
-        : `${who} asked to connect ${app.name}${account}. You sign in on Composio's page.${bot && !bot.apps.includes(signIn.slug) ? ` Connecting also lets ${bot.name} use it.` : ""}`;
+        ? bi("Finish signing in in your browser. This card updates when it's done.", "请在浏览器中完成登录，完成后本卡片将自动更新。")
+        : bi("{who} asked to connect {app}{account}. You sign in on Composio's page.{extra}", "{who} 请求连接 {app}{account}，请在 Composio 页面完成授权。{extra}", {
+            who,
+            app: app.name,
+            account,
+            extra: bot && !bot.apps.includes(signIn.slug) ? bi(" Connecting also lets {name} use it.", " 连接后将自动授权 {name} 使用该应用。", { name: bot.name }) : "",
+          });
 
   return (
     <View style={{ marginVertical: 12, padding: 12, borderRadius: 8, borderWidth: 1, backgroundColor: colors.surface1, borderColor: colors.border, gap: 8 }}>
       <View style={{ flexDirection: "row", alignItems: "center", gap: 8, minHeight: 24 }}>
         <AppLogo colors={colors} app={app} size={16} />
         <Text numberOfLines={1} style={{ flex: 1, color: colors.foreground, fontSize: ui(14), lineHeight: 22 }}>
-          {done ? `${app.name} connected` : `Connect ${app.name}`}
+          {done ? bi("{app} connected", "已连接 {app}", { app: app.name }) : bi("Connect {app}", "连接 {app}", { app: app.name })}
         </Text>
         {badge ? <StatusBadge colors={colors} label={badge.label} variant={badge.variant} /> : null}
       </View>
       {note ? <Text style={{ color: colors.foregroundMuted, fontSize: ui(14), lineHeight: 20 }}>{note}</Text> : null}
       {!done && !expired ? (
         <View style={{ flexDirection: "row" }}>
-          <CardButton colors={colors} label={phase === "waiting" ? "Open the page again" : "Sign in"} icon="ArrowUpRight" primary={phase === "idle"} onPress={() => void open()} />
+          <CardButton colors={colors} label={phase === "waiting" ? bi("Open the page again", "重新打开页面") : bi("Sign in", "去登录")} icon="ArrowUpRight" primary={phase === "idle"} onPress={() => void open()} />
         </View>
       ) : null}
       {phase === "connected" && agentId ? (
         <View style={{ flexDirection: "row" }}>
-          <CardButton colors={colors} label="Continue" icon="Check" primary onPress={() => void carryOn()} />
+          <CardButton colors={colors} label={bi("Continue", "继续")} icon="Check" primary onPress={() => void carryOn()} />
         </View>
       ) : null}
     </View>

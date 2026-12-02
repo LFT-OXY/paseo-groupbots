@@ -12,6 +12,7 @@ import { errorText } from "../../native";
 import { TextAreaField } from "../../panel/controls";
 import { useDeviceStorage } from "../composer/storage";
 import { appendDraftText } from "../composer/logic";
+import { useI18n } from "../../i18n";
 
 type Colors = PluginTheme["colors"];
 const queryKey = (card: Pick<Interaction, "id" | "agentId">) => ["paseo-bots", "interaction", card.agentId, card.id];
@@ -49,6 +50,7 @@ export function InteractionCard(props: { colors: Colors; compact: boolean; initi
 }
 
 function CardContent({ colors, initial, onUseDraft }: { colors: Colors; compact: boolean; initial: Interaction; onUseDraft?(text: string): void }) {
+  const { bi } = useI18n();
   const nativeComposers = useComposers({ agentId: initial.agentId });
   const get = useRpc(interactionGetRpc);
   const respond = useRpc(interactionRespondRpc);
@@ -99,8 +101,8 @@ function CardContent({ colors, initial, onUseDraft }: { colors: Colors; compact:
     edit({ ...draft, selected: spec.multiple ? draft.selected.includes(id) ? draft.selected.filter((entry) => entry !== id) : [...draft.selected, id] : [id] });
   };
   const copyDraft = async () => {
-    try { await copyText(displayed.text); toast.show("Draft copied", { variant: "success" }); }
-    catch (failure) { toast.error(`Couldn't copy the draft: ${errorText(failure)}`); }
+    try { await copyText(displayed.text); toast.show(bi("Draft copied", "草稿已复制"), { variant: "success" }); }
+    catch (failure) { toast.error(bi("Couldn't copy the draft: {error}", "无法复制草稿：{error}", { error: errorText(failure) })); }
   };
   const addToReply = async () => {
     try {
@@ -111,23 +113,23 @@ function CardContent({ colors, initial, onUseDraft }: { colors: Colors; compact:
         composer.setPrompt(appendDraftText(composer.prompt, displayed.text));
         await composer.focus();
       }
-      toast.show("Draft added to your reply", { variant: "success" });
-    } catch (failure) { toast.error(`Couldn't open the reply: ${errorText(failure)}`); }
+      toast.show(bi("Draft added to your reply", "已将草稿填入回复框"), { variant: "success" });
+    } catch (failure) { toast.error(bi("Couldn't open the reply: {error}", "无法填入回复框：{error}", { error: errorText(failure) })); }
   };
 
-  const status = settled ? card.status === "dismissed" ? "Dismissed" : "Answered" : card.status === "submitting" ? "Sending answer" : "Your input";
+  const status = settled ? card.status === "dismissed" ? bi("Dismissed", "已忽略") : bi("Answered", "已回复") : card.status === "submitting" ? bi("Sending answer", "正在提交") : bi("Your input", "待你确认");
   const fields = spec.kind === "form" || spec.kind === "draft" ? spec.fields : [];
-  const shownError = settled ? null : card.error ?? error ?? (query.isError ? `Couldn't check this card: ${errorText(query.error)}` : null);
+  const shownError = settled ? null : card.error ?? error ?? (query.isError ? bi("Couldn't check this card: {error}", "无法检查卡片状态：{error}", { error: errorText(query.error) }) : null);
 
   return (
     <SettingsSection title={spec.title} info={spec.description || undefined}>
       <SettingsCard>
-        <SettingsRow label="Status" hint={status} />
+        <SettingsRow label={bi("Status", "状态")} hint={status} />
         {spec.kind === "confirm" && spec.preview ? <View style={{ padding: 16 }}><Markdown>{spec.preview}</Markdown></View> : null}
         {spec.kind === "choice" ? spec.multiple ? <>
-          <SettingsRow label="Choices" hint="Select all that apply." />
+          <SettingsRow label={bi("Choices", "选项")} hint={bi("Select all that apply.", "可多选。")} />
           {spec.options.map((option) => <SettingsSwitch key={option.id} label={option.label} hint={option.description} value={displayed.selected.includes(option.id)} disabled={!editable} onValueChange={() => select(option.id)} />)}
-        </> : <SettingsSelect label="Choice" hint={spec.options.find((option) => displayed.selected.includes(option.id))?.description} value={displayed.selected[0] ?? ""} options={[{ label: "Choose an option", value: "" }, ...spec.options.map((option) => ({ label: option.label, value: option.id }))]} disabled={!editable} onValueChange={(id) => edit({ ...draft, selected: id ? [id] : [] })} /> : null}
+        </> : <SettingsSelect label={bi("Choice", "选择")} hint={spec.options.find((option) => displayed.selected.includes(option.id))?.description} value={displayed.selected[0] ?? ""} options={[{ label: bi("Choose an option", "请选择一项"), value: "" }, ...spec.options.map((option) => ({ label: option.label, value: option.id }))]} disabled={!editable} onValueChange={(id) => edit({ ...draft, selected: id ? [id] : [] })} /> : null}
         {fields.map((field) => <CardField key={field.id} colors={colors} field={field} value={displayed.values[field.id] ?? ""} editable={editable} onChange={(value) => updateValue(field.id, value)} />)}
         {spec.kind === "draft" ? <>
           <TextAreaField colors={colors} label="Draft" accessibilityLabel={`${spec.title} draft`} editable={editable} value={displayed.text} maxLength={50_000} onChangeText={(text) => edit({ ...draft, text })} />

@@ -13,6 +13,7 @@ import { code, ui } from "../typography";
 import { ServerSheet, type McpDraft } from "./McpSheets";
 import { McpOAuth } from "./McpOAuth";
 import { BotsCard, DangerZone, PageTitle } from "./parts";
+import { useI18n } from "../i18n";
 
 type Colors = PluginTheme["colors"];
 
@@ -35,6 +36,7 @@ function keysHint(server: LibraryMcpServer): string | null {
 }
 
 export function McpPage({ colors, server, bots, otherNames, showTitle, onPatch, onToggleBot, onDelete }: McpPageProps) {
+  const { bi } = useI18n();
   const probe = useRpc(mcpProbeRpc);
   const [editing, setEditing] = useState(false);
   const [testing, setTesting] = useState(false);
@@ -72,29 +74,33 @@ export function McpPage({ colors, server, bots, otherNames, showTitle, onPatch, 
   const tested = mcpServerTested(server);
 
   const tools = server.tools ?? [];
-  const toolsMeta = testing ? "Connecting..." : server.checkedAt ? `${server.tools ? `${tools.length} tools · ` : ""}checked ${relativeTime(server.checkedAt)}` : "";
+  const toolsMeta = testing
+    ? bi("Connecting...", "连接中...")
+    : server.checkedAt
+      ? `${server.tools ? bi("{count} tools · ", "{count} 个工具 · ", { count: tools.length }) : ""}${bi("checked {time}", "检测于 {time}", { time: relativeTime(server.checkedAt) })}`
+      : "";
 
   return (
     <>
       {showTitle ? <PageTitle colors={colors} title={server.name} /> : null}
       {!server.enabled && !tested ? (
         <View style={{ marginBottom: 24, gap: 12 }}>
-          <Alert colors={colors} variant="warning" title="Test before bots use it" description="New servers arrive switched off. The test starts it on this host and lists its tools; it turns on once it connects." />
+          <Alert colors={colors} variant="warning" title={bi("Test before bots use it", "启用前请先测试连接")} description={bi("New servers arrive switched off. The test starts it on this host and lists its tools; it turns on once it connects.", "新添加的服务默认关闭。测试将在本机启动并列出可用工具，连接成功后自动启用。")} />
           <View style={{ alignItems: "flex-start" }}>
-            <Button colors={colors} variant="outline" icon="PlugZap" label={testing ? "Testing..." : "Test and turn on"} disabled={testing} onPress={() => void test(true)} />
+            <Button colors={colors} variant="outline" icon="PlugZap" label={testing ? bi("Testing...", "测试中...") : bi("Test and turn on", "测试并启用")} disabled={testing} onPress={() => void test(true)} />
           </View>
         </View>
       ) : null}
-      <SettingsSection title="Server">
+      <SettingsSection title={bi("Server", "服务配置")}>
         <SettingsCard>
           <SettingsSwitch
-            label="Enabled"
-            hint={tested ? "When off, no bot gets this server" : "Test it to turn it on"}
+            label={bi("Enabled", "已启用")}
+            hint={tested ? bi("When off, no bot gets this server", "关闭后所有 Bot 都不会加载此服务") : bi("Test it to turn it on", "请先测试连接再启用")}
             value={server.enabled}
             disabled={testing}
             onValueChange={(enabled) => (enabled && !tested ? void test(true) : onPatch({ enabled }))}
           />
-          <SettingsAction label="Connection" hint={[mcpTarget(server.config), keysHint(server)].filter(Boolean).join("\n")} actionLabel="Edit" onPress={() => setEditing(true)} />
+          <SettingsAction label={bi("Connection", "连接配置")} hint={[mcpTarget(server.config), keysHint(server)].filter(Boolean).join("\n")} actionLabel={bi("Edit", "编辑")} onPress={() => setEditing(true)} />
         </SettingsCard>
       </SettingsSection>
 
@@ -111,20 +117,20 @@ export function McpPage({ colors, server, bots, otherNames, showTitle, onPatch, 
       /> : null}
 
       <SettingsSection
-        title="Tools"
-        info={'Connects the way an agent would and lists what the server offers. Use these names for "Always allowed" in a bot\'s Access settings.'}
+        title={bi("Tools", "可用工具")}
+        info={bi('Connects the way an agent would and lists what the server offers. Use these names for "Always allowed" in a bot\'s Access settings.', "以代理实际方式连接并列出该服务提供的工具。可将工具名添加到 Bot 权限的「始终允许」列表中。")}
         trailing={
           <View style={{ flexDirection: "row", alignItems: "center", gap: 12 }}>
             {toolsMeta ? <SectionMeta colors={colors} text={toolsMeta} /> : null}
-            {testing ? null : <SectionLink colors={colors} icon="RefreshCw" label={server.checkedAt ? "Test again" : "Test connection"} onPress={() => void test()} />}
+            {testing ? null : <SectionLink colors={colors} icon="RefreshCw" label={server.checkedAt ? bi("Test again", "重新测试") : bi("Test connection", "测试连接")} onPress={() => void test()} />}
           </View>
         }
       >
         <SettingsCard>
-          {testing ? <CardNote colors={colors} loading text="Starting the server and listing its tools..." /> : null}
-          {!testing && server.checkError ? <SettingsRow label="Couldn't connect" error={server.checkError} /> : null}
-          {!testing && !server.checkError && server.tools === null ? <CardNote colors={colors} text="Test the connection to see this server's tools" /> : null}
-          {!testing && !server.checkError && server.tools?.length === 0 ? <CardNote colors={colors} text="The server lists no tools" /> : null}
+          {testing ? <CardNote colors={colors} loading text={bi("Starting the server and listing its tools...", "正在启动服务并获取工具列表...")} /> : null}
+          {!testing && server.checkError ? <SettingsRow label={bi("Couldn't connect", "连接失败")} error={server.checkError} /> : null}
+          {!testing && !server.checkError && server.tools === null ? <CardNote colors={colors} text={bi("Test the connection to see this server's tools", "请测试连接以查看可用工具")} /> : null}
+          {!testing && !server.checkError && server.tools?.length === 0 ? <CardNote colors={colors} text={bi("The server lists no tools", "该服务未提供任何工具")} /> : null}
           {!testing && !server.checkError
             ? tools.map((tool) => (
                 <View key={tool.name} style={{ paddingVertical: 12, paddingHorizontal: 16, gap: 4 }}>
@@ -145,11 +151,11 @@ export function McpPage({ colors, server, bots, otherNames, showTitle, onPatch, 
       <BotsCard colors={colors} bots={bots} noun="server" uses={(bot) => bot.mcpServerIds.includes(server.id)} onToggle={onToggleBot} />
 
       <DangerZone
-        label="Delete server"
-        hint="Removes it from the library and from every bot"
-        actionLabel="Delete"
-        confirmTitle="Delete MCP server?"
-        confirmMessage={`Delete "${server.name}"? No bot will get it any more.`}
+        label={bi("Delete server", "删除服务")}
+        hint={bi("Removes it from the library and from every bot", "从技能工具库和所有 Bot 中移除")}
+        actionLabel={bi("Delete", "删除")}
+        confirmTitle={bi("Delete MCP server?", "删除 MCP 服务？")}
+        confirmMessage={bi("Delete \"{name}\"? No bot will get it any more.", "确定删除「{name}」？之后所有 Bot 都将无法使用该服务。", { name: server.name })}
         onConfirm={onDelete}
       />
 

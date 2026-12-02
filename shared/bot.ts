@@ -94,6 +94,10 @@ export type LibraryMcpServer = z.infer<typeof LibraryMcpServerSchema>;
 const LibrarySchema = z.object({
   skills: z.array(LibrarySkillSchema).default([]),
   mcpServers: z.array(LibraryMcpServerSchema).default([]),
+  /** 已成功登记到库中的异步导入任务 ID（用于 ack 失败重放时保持幂等，不覆盖后续审核状态）。 */
+  appliedImportJobIds: z.array(z.string()).max(200).optional(),
+  /** 已顺序消费完成的最高导入序号水位线，防止双客户端大积压重放旧快照。 */
+  appliedImportWatermark: z.number().int().nonnegative().optional(),
 });
 export type Library = z.infer<typeof LibrarySchema>;
 export const EMPTY_LIBRARY: Library = { skills: [], mcpServers: [] };
@@ -214,6 +218,10 @@ export const BotListUiSchema = z.object({
   /** Desktop column widths, like Paseo's resizable sidebar (default 320) and explorer (default 320). */
   listWidth: z.number().default(320),
   panelWidth: z.number().default(320),
+  /** Open existing/new chats in Paseo's native view instead of the embedded Bots stream. */
+  openChatsInPaseo: z.boolean().default(false),
+  /** UI language preference ("auto" follows Paseo's locale). */
+  language: z.enum(["auto", "zh-CN", "en"]).default("auto"),
 });
 export type BotListUi = z.infer<typeof BotListUiSchema>;
 

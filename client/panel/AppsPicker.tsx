@@ -9,6 +9,7 @@ import { useOpenLibrary } from "../navigation";
 import { AppAccessSheet } from "./AppAccessSheet";
 import type { PanelProps } from "./BotPanel";
 import { CardNote, PressableRow, RowText, SectionLink, Switch } from "./controls";
+import { useI18n } from "../i18n";
 
 const STATUS_HINT = { connected: null, pending: "Waiting for sign-in", failed: "Sign-in failed. Connect it again in Skills & Tools." } as const;
 
@@ -26,6 +27,7 @@ function ruleHint(rule: AppRule | undefined, accounts: readonly AppAccount[], ap
  * opens the bot's limits on the app.
  */
 export function AppsPicker({ colors, bot, localHost, onPatch }: Pick<PanelProps, "colors" | "bot" | "localHost" | "onPatch">) {
+  const { bi } = useI18n();
   const openLibrary = useOpenLibrary();
   const host = useBotHost(bot.hostId, localHost);
   const status = useAppsStatus();
@@ -40,15 +42,15 @@ export function AppsPicker({ colors, bot, localHost, onPatch }: Pick<PanelProps,
 
   return (
     <SettingsSection
-      title="Connected apps"
-      info="Apps signed in through Composio on this host. Switched-on apps are reachable through the bot's composio MCP server. Open one to limit its tools or keep the bot to one account."
-      trailing={<SectionLink colors={colors} icon="ArrowUpRight" label="Skills & Tools" onPress={() => openLibrary({ kind: "apps" })} />}
+      title={bi("Connected apps", "已连接应用")}
+      info={bi("Apps signed in through Composio on this host. Switched-on apps are reachable through the bot's composio MCP server. Open one to limit its tools or keep the bot to one account.", "通过 Composio 在本机登录的外部应用。开启后该 Bot 可调用对应应用工具，点击可限制权限或指定账号。")}
+      trailing={<SectionLink colors={colors} icon="ArrowUpRight" label={bi("Skills & Tools", "技能与工具")} onPress={() => openLibrary({ kind: "apps" })} />}
     >
       <SettingsCard>
-        {!host.isLocal ? <CardNote colors={colors} text="Only bots on this host can use connected apps" /> : null}
-        {host.isLocal && status.data && !configured ? <CardNote colors={colors} text="Not set up yet" /> : null}
-        {host.isLocal && configured && accounts.isLoading ? <CardNote colors={colors} loading text="Loading..." /> : null}
-        {host.isLocal && configured && !accounts.isLoading && apps.length === 0 ? <CardNote colors={colors} text="No apps connected yet" /> : null}
+        {!host.isLocal ? <CardNote colors={colors} text={bi("Only bots on this host can use connected apps", "仅当前宿主机上的 Bot 可使用已连接应用")} /> : null}
+        {host.isLocal && status.data && !configured ? <CardNote colors={colors} text={bi("Not set up yet", "尚未配置")} /> : null}
+        {host.isLocal && configured && accounts.isLoading ? <CardNote colors={colors} loading text={bi("Loading...", "加载中...")} /> : null}
+        {host.isLocal && configured && !accounts.isLoading && apps.length === 0 ? <CardNote colors={colors} text={bi("No apps connected yet", "暂未连接应用")} /> : null}
         {host.isLocal && configured
           ? apps.map((app) => (
               <PressableRow key={app.slug} colors={colors} accessibilityLabel={`${app.name} tools and account`} onPress={() => setEditing(app.slug)}>

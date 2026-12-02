@@ -2,6 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { lstat, mkdir, readdir, readlink, rename, rm, symlink, unlink, writeFile } from "node:fs/promises";
 import { dirname, join, posix, relative, sep } from "node:path";
 import type { LibrarySkill } from "../shared/bot";
+import { skillImportPendingRpc } from "../shared/rpc";
 import { parseSkillFrontmatter, parseSkillSource, sanitizeSkillName } from "../shared/skills";
 import { botDataPath, botsHomePath, pluginDataPath } from "./bot-home";
 import { atomicWrite, ensureRealDirectory, missingFile, readRegularText, safeFileParts } from "./files";
@@ -11,9 +12,16 @@ import { atomicWrite, ensureRealDirectory, missingFile, readRegularText, safeFil
 // <bot>/skills, so the agent reads them inside its own working folder.
 
 const MAX_SKILLS = 30;
-const MAX_FILES_PER_SKILL = 40;
-const MAX_FILE_BYTES = 512 * 1024;
-const MAX_LISTED_FILES = 100;
+export const MAX_FILES_PER_SKILL = 200;
+export const MAX_FILE_BYTES = 2 * 1024 * 1024;
+export const MAX_SKILL_TOTAL_BYTES = 20 * 1024 * 1024;
+export const MAX_LISTED_FILES = 300;
+export const DOWNLOAD_CONCURRENCY = 5;
+
+const BINARY_EXTENSION = /\.(png|jpg|jpeg|gif|webp|ico|bmp|pdf|zip|tar|gz|tgz|bz2|xz|7z|rar|wasm|ttf|otf|woff|woff2|eot|mp3|mp4|wav|mov|avi|mkv|exe|dll|so|dylib|bin|dmg|pkg|pyc|class|jar)$/i;
+
+class FileTooLargeError extends Error {}
+class InvalidTextError extends Error {}
 
 export type ImportedSkill = Pick<LibrarySkill, "id" | "description" | "source">;
 
@@ -26,12 +34,16 @@ export function librarySkillPath(id: string): string {
   return join(librarySkillsPath(), id);
 }
 
-async function fetchText(url: string, limit = MAX_FILE_BYTES): Promise<string> {
+async function fetchText(url: string, limit = MAX_FILE_BYTES, options: { signal?: AbortSignal } = {}): Promise<string> {
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 20_000);
   timeout.unref();
+  const abort = () => controller.abort();
+  options.signal?.addEventListener("abort", abort, { once: true });
+  if (options.signal?.aborted) abort();
   try {
-  const response = await fetch(url, { signal: controller.signal, headers: { "User-Agent": "paseo-bots", Accept: "application/vnd.github+json" } });
+  const signal = controller.signal;
+  const response = await fetch(url, { signal, headers: { "User-Agent": "paseo-bots", Accept: "application/vnd.github+json" } });
   if (!response.ok) throw new Error(`${url} answered ${response.status}.`);
   if (!response.body) throw new Error(`${url} returned an empty response.`);
   const reader = response.body.getReader();
@@ -41,15 +53,25 @@ async function fetchText(url: string, limit = MAX_FILE_BYTES): Promise<string> {
     for (;;) {
       const { value, done } = await reader.read();
       if (done) break;
+      if (signal.aborted) throw new Error(`Download canceled: ${url}`);
       bytes += value.length;
-      if (bytes > limit) throw new Error(`The download exceeds ${Math.round(limit / 1024)} KB: ${url}`);
+      if (bytes > limit) throw new FileTooLargeError(`The download exceeds ${limit === MAX_FILE_BYTES ? "2 MB" : `${Math.round(limit / 1024)} KB`}: ${url}`);
       chunks.push(value);
     }
-    return Buffer.concat(chunks).toString("utf8");
+    const buffer = Buffer.concat(chunks);
+    if (buffer.includes(0)) throw new InvalidTextError(`The file contains NUL bytes: ${url}`);
+    try {
+      return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(buffer);
+    } catch {
+      throw new InvalidTextError(`The file is not valid UTF-8: ${url}`);
+    }
   } finally {
     await reader.cancel().catch(() => {});
   }
-  } finally { clearTimeout(timeout); }
+  } finally {
+    clearTimeout(timeout);
+    options.signal?.removeEventListener("abort", abort);
+  }
 }
 
 async function fetchJson<T>(url: string): Promise<T> {
@@ -102,7 +124,7 @@ interface TreeEntry {
 }
 
 /** Fetches skills from "owner/repo", "owner/repo/path", a GitHub URL or a SKILL.md link into the library. */
-export async function importSkills({ source: input }: { source: string }): Promise<{ skills: ImportedSkill[] }> {
+export async function importSkills({ source: input }: { source: string }): Promise<{ skills: ImportedSkill[]; skipped?: { skillId: string; files: string[] }[] }> {
   const source = parseSkillSource(input);
   if (source.kind === "raw") {
     const text = await fetchText(source.url);
@@ -122,27 +144,178 @@ export async function importSkills({ source: input }: { source: string }): Promi
   if (skillDirs.length > MAX_SKILLS) throw new Error(`This source contains more than ${MAX_SKILLS} skills. Select a smaller subfolder.`);
   if (skillDirs.length === 0) throw new Error(`No SKILL.md found in ${owner}/${repo}${source.path ? `/${source.path}` : ""}.`);
 
-  const downloaded: { files: Map<string, string>; origin: string; name: string }[] = [];
+  const downloaded: { files: Map<string, string>; origin: string; name: string; skipped: string[] }[] = [];
   for (const dir of skillDirs) {
     const base = dir === "." ? "" : `${dir}/`;
     const blobs = tree.tree
       .filter((entry) => entry.type === "blob" && entry.path.startsWith(base))
       // Nested skills are imported on their own.
       .filter((entry) => !skillDirs.some((other) => other !== dir && other.startsWith(base) && entry.path.startsWith(`${other}/`)));
-    if (blobs.length > MAX_FILES_PER_SKILL) throw new Error(`The skill ${dir} contains more than ${MAX_FILES_PER_SKILL} files. Use a direct SKILL.md link.`);
-    const files = new Map<string, string>();
-    for (const blob of blobs) {
-      if ((blob.size ?? 0) > MAX_FILE_BYTES) throw new Error(`A skill file exceeds 512 KB: ${blob.path}`);
+    if (blobs.length > MAX_FILES_PER_SKILL) throw new Error(`Skill ${dir} contains ${blobs.length} files, exceeding the limit of ${MAX_FILES_PER_SKILL} files.`);
+    const skipped = new Set<string>();
+    const candidates = blobs.filter((blob) => {
       const path = blob.path.slice(base.length);
       safeFileParts(path);
-      files.set(path, await fetchText(`https://raw.githubusercontent.com/${owner}/${repo}/${encodeURIComponent(ref)}/${blob.path.split("/").map(encodeURIComponent).join("/")}`));
-    }
+      if (path === "SKILL.md") {
+        if ((blob.size ?? 0) > MAX_FILE_BYTES) throw new FileTooLargeError(`SKILL.md exceeds the 2 MB limit: ${blob.path}`);
+        return true;
+      }
+      if (BINARY_EXTENSION.test(path) || (blob.size ?? 0) > MAX_FILE_BYTES) {
+        skipped.add(path);
+        return false;
+      }
+      return true;
+    });
+    const checkTotal = (bytes: number) => {
+      if (bytes > MAX_SKILL_TOTAL_BYTES) throw new Error(`Skill ${dir} totals ${bytes} bytes, exceeding the 20 MB limit (${MAX_SKILL_TOTAL_BYTES} bytes).`);
+    };
+    // 元数据无法确认文本有效性；总配额仅计入通过验证、最终保留的内容。
+    const files = new Map<string, string>();
+    const controller = new AbortController();
+    let next = 0;
+    let totalBytes = 0;
+    let failure: unknown;
+    const worker = async () => {
+      while (!controller.signal.aborted && next < candidates.length) {
+        const blob = candidates[next++]!;
+        const path = blob.path.slice(base.length);
+        try {
+          const text = await fetchText(`https://raw.githubusercontent.com/${owner}/${repo}/${encodeURIComponent(ref)}/${blob.path.split("/").map(encodeURIComponent).join("/")}`, MAX_FILE_BYTES, {
+            signal: controller.signal,
+          });
+          if (controller.signal.aborted) return;
+          totalBytes += Buffer.byteLength(text, "utf8");
+          checkTotal(totalBytes);
+          files.set(path, text);
+        } catch (error) {
+          if ((error instanceof FileTooLargeError || error instanceof InvalidTextError) && path !== "SKILL.md" && !controller.signal.aborted) {
+            skipped.add(path);
+            continue;
+          }
+          if (!controller.signal.aborted) { failure = error; controller.abort(); }
+          throw error;
+        }
+      }
+    };
+    // 等待取消后的工作协程退出，保留首个错误，避免后台请求继续运行。
+    await Promise.allSettled(Array.from({ length: Math.min(DOWNLOAD_CONCURRENCY, candidates.length) }, worker));
+    if (controller.signal.aborted) throw failure;
     const origin = `github.com/${owner}/${repo}${dir === "." ? "" : `/${dir}`}`;
-    downloaded.push({ files, origin, name: dir === "." ? repo : posix.basename(dir) });
+    downloaded.push({ files, origin, name: dir === "." ? repo : posix.basename(dir), skipped: blobs.map((blob) => blob.path.slice(base.length)).filter((path) => skipped.has(path)) });
   }
   const skills: ImportedSkill[] = [];
-  for (const { files, origin, name } of downloaded) skills.push(await saveSkill(files, origin, name));
-  return { skills };
+  const skipped: { skillId: string; files: string[] }[] = [];
+  for (const { files, origin, name, skipped: omitted } of downloaded) {
+    const skill = await saveSkill(files, origin, name);
+    skills.push(skill);
+    if (omitted.length) skipped.push({ skillId: skill.id, files: omitted });
+  }
+  return { skills, ...(skipped.length ? { skipped } : {}) };
+}
+
+type ImportResult = Awaited<ReturnType<typeof importSkills>>;
+type ImportJob = { status: "running" } | ({ status: "done"; seq?: number } & ImportResult) | { status: "error"; error: string };
+const importJobs = new Map<string, ImportJob>();
+type PendingSkillImport = ImportResult & { jobId: string; seq?: number };
+interface PendingImportsStore {
+  pending: PendingSkillImport[];
+  lastSeq: number;
+}
+let pendingQueue: Promise<unknown> = Promise.resolve();
+
+function pendingImportsPath(): string {
+  return join(pluginDataPath(), "library", "pending-imports.json");
+}
+
+function serializePending<T>(action: () => Promise<T>): Promise<T> {
+  const next = pendingQueue.then(action);
+  pendingQueue = next.catch(() => {});
+  return next;
+}
+
+async function readPendingStore(): Promise<PendingImportsStore> {
+  const text = await readRegularText(pendingImportsPath(), MAX_SKILL_TOTAL_BYTES);
+  if (text === null) return { pending: [], lastSeq: 0 };
+  let parsed: { pending: PendingSkillImport[] };
+  let storedLastSeq = 0;
+  try {
+    const raw = JSON.parse(text) as Record<string, unknown>;
+    parsed = skillImportPendingRpc.output.parse(raw);
+    storedLastSeq = typeof raw.lastSeq === "number" && Number.isInteger(raw.lastSeq) && raw.lastSeq >= 0 ? raw.lastSeq : 0;
+  } catch {
+    // 不将损坏记录当作空列表，避免下一次导入或确认覆盖恢复线索。
+    throw new Error("Pending skill import records are invalid; the original file has been preserved.");
+  }
+  let lastSeq = parsed.pending.reduce((max, entry) => Math.max(max, entry.seq ?? 0), storedLastSeq);
+  let migrated = false;
+  const latestIndexBySkillId = new Map<string, number>();
+  parsed.pending.forEach((entry, index) => {
+    for (const skill of entry.skills) latestIndexBySkillId.set(skill.id, index);
+  });
+  const pending = parsed.pending.map((entry, index) => {
+    if (typeof entry.seq === "number") return entry;
+    lastSeq += 1;
+    migrated = true;
+    // 较早的无 seq 旧记录若与后续记录包含同名技能，剔除旧快照，防止按 seq 排序后旧来源覆盖新导入版本。
+    const skills = entry.skills.filter((skill) => latestIndexBySkillId.get(skill.id) === index);
+    return { ...entry, skills, seq: lastSeq };
+  }).sort((a, b) => (a.seq ?? 0) - (b.seq ?? 0));
+  if (migrated) {
+    // 旧格式记录首次读取时分配稳定序号、按 seq 升序规范化并原子落盘，确保水位线不越过未处理记录。
+    await savePendingStore({ pending, lastSeq });
+  }
+  return { pending, lastSeq };
+}
+
+async function savePendingStore(store: PendingImportsStore): Promise<void> {
+  const text = JSON.stringify({ pending: store.pending, lastSeq: store.lastSeq });
+  if (Buffer.byteLength(text, "utf8") > MAX_SKILL_TOTAL_BYTES) throw new Error("Pending skill import records exceed the 20 MB limit.");
+  await atomicWrite(pendingImportsPath(), text);
+}
+
+export function listPendingSkillImports(): Promise<{ pending: PendingSkillImport[]; hasRunning?: boolean }> {
+  return serializePending(async () => {
+    const { pending } = await readPendingStore();
+    const hasRunning = [...importJobs.values()].some((job) => job.status === "running");
+    return hasRunning ? { pending, hasRunning: true } : { pending };
+  });
+}
+
+export function ackPendingSkillImports({ jobIds }: { jobIds: string[] }): Promise<{ ok: true }> {
+  return serializePending(async () => {
+    const store = await readPendingStore();
+    const ids = new Set(jobIds);
+    const remaining = store.pending.filter((entry) => !ids.has(entry.jobId));
+    if (remaining.length !== store.pending.length) await savePendingStore({ pending: remaining, lastSeq: store.lastSeq });
+    return { ok: true };
+  });
+}
+
+export function startImportSkillsJob(input: { source: string }): { jobId: string } {
+  const jobId = randomUUID();
+  importJobs.set(jobId, { status: "running" });
+  void importSkills(input).then(async (result) => {
+    const seq = await serializePending(async () => {
+      const store = await readPendingStore();
+      const nextSeq = store.lastSeq + 1;
+      await savePendingStore({
+        pending: [...store.pending.filter((entry) => entry.jobId !== jobId), { jobId, seq: nextSeq, ...result }],
+        lastSeq: nextSeq,
+      });
+      return nextSeq;
+    });
+    importJobs.set(jobId, { status: "done", seq, ...result });
+  }).catch((error: unknown) => {
+    importJobs.set(jobId, { status: "error", error: error instanceof Error ? error.message : String(error) });
+  }).finally(() => {
+    const timer = setTimeout(() => importJobs.delete(jobId), 10 * 60 * 1000);
+    timer.unref();
+  });
+  return { jobId };
+}
+
+export function getImportSkillsJob({ jobId }: { jobId: string }): ImportJob {
+  return importJobs.get(jobId) ?? { status: "error", error: "Import job not found or expired." };
 }
 
 async function listFiles(root: string): Promise<string[]> {
@@ -179,7 +352,7 @@ export async function readSkill({ id }: { id: string }) {
 /** Writes SKILL.md, creating the skill folder if needed. Returns its frontmatter description and hash. */
 export async function writeSkill({ id, text }: { id: string; text: string }) {
   const dir = librarySkillPath(id);
-  if (Buffer.byteLength(text, "utf8") > MAX_FILE_BYTES) throw new Error("A skill file must be at most 512 KB.");
+  if (Buffer.byteLength(text, "utf8") > MAX_FILE_BYTES) throw new Error("A skill file must be at most 2 MB.");
   await changeSkill(id, async () => {
     await ensureRealDirectory(dir);
     await atomicWrite(join(dir, "SKILL.md"), text);

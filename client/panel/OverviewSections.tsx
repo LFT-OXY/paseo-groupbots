@@ -14,6 +14,7 @@ import { code, codeLine, ui } from "../typography";
 import { useAppsCatalog, useAppsStatus } from "../library/apps";
 import type { PanelProps } from "./BotPanel";
 import { CardNote, DrillRow, SectionMeta } from "./controls";
+import { useI18n } from "../i18n";
 
 function useDebounced<T>(value: T, ms: number): T {
   const [debounced, setDebounced] = useState(value);
@@ -39,6 +40,7 @@ function teamLine(bot: Bot, groups: PanelProps["groups"]): string {
 }
 
 export function OverviewSection({ colors, bot, library, groups, localHost, onSetup }: PanelProps) {
+  const { bi } = useI18n();
   const host = useBotHost(bot.hostId, localHost);
   const compose = useRpc(systemPromptRpc);
   const promptBot = useDebounced(bot, 600);
@@ -62,35 +64,35 @@ export function OverviewSection({ colors, bot, library, groups, localHost, onSet
 
   return (
     <>
-      <SettingsSection title="Setup">
+      <SettingsSection title={bi("Setup", "初始化")}>
         <SettingsCard>
-          <SettingsAction label="Set up with the bot" hint="Starts a chat where the bot interviews you and proposes its own instructions and memory" actionLabel="Start" onPress={onSetup} />
+          <SettingsAction label={bi("Set up with the bot", "与 Bot 对话初始化")} hint={bi("Starts a chat where the bot interviews you and proposes its own instructions and memory", "发起一段引导对话，由 Bot 询问你的偏好并生成常驻指令与初始记忆")} actionLabel={bi("Start", "开始")} onPress={onSetup} />
         </SettingsCard>
       </SettingsSection>
-      <SettingsSection title="About this bot">
+      <SettingsSection title={bi("About this bot", "关于此 Bot")}>
         <SettingsCard>
-          <DrillRow colors={colors} label="Summary" hint="What it does, reaches and won't do" onPress={() => setSheet("summary")} />
-          <DrillRow colors={colors} label="System prompt" hint={prompt.data ? size(prompt.data.systemPrompt) : prompt.isError ? "Unable to compose the prompt" : "Loading..."} onPress={() => setSheet("prompt")} />
+          <DrillRow colors={colors} label={bi("Summary", "能力摘要")} hint={bi("What it does, reaches and won't do", "职责、可用工具与限制边界")} onPress={() => setSheet("summary")} />
+          <DrillRow colors={colors} label={bi("System prompt", "系统提示词")} hint={prompt.data ? size(prompt.data.systemPrompt) : prompt.isError ? bi("Unable to compose the prompt", "无法生成系统提示词") : bi("Loading...", "加载中...")} onPress={() => setSheet("prompt")} />
         </SettingsCard>
       </SettingsSection>
       {sheet === "summary" ? (
-        <Modal title="Summary" open onOpenChange={(next) => !next && setSheet(null)}>
+        <Modal title={bi("Summary", "能力摘要")} open onOpenChange={(next) => !next && setSheet(null)}>
           <Modal.Content>
             <SettingsCard>
-              <SettingsRow label="Does" hint={bot.title || bot.description || "No title yet. Add one under Identity."} />
-              <SettingsRow label="Team" hint={teamLine(bot, groups)} />
-              <SettingsRow label="Can reach" hint={tools.length ? tools.join(", ") : "Only its provider's built-in tools and Paseo's tools"} />
-              <SettingsRow label="Runs" hint={bot.routines.length ? bot.routines.map((routine) => `${routine.name}: ${describeSchedule(routine.schedule)}${routine.enabled ? "" : " (paused)"}`).join("\n") : "Only when you message it"} />
-              <SettingsRow label="Won't" hint={botLimits(bot, { local: host.isLocal, appsConfigured: !!appsStatus.data?.configured }).join("\n")} />
+              <SettingsRow label={bi("Does", "职责")} hint={bot.title || bot.description || bi("No title yet. Add one under Identity.", "尚未填写头衔，可在「身份与外观」中添加。")} />
+              <SettingsRow label={bi("Team", "所属团队")} hint={teamLine(bot, groups)} />
+              <SettingsRow label={bi("Can reach", "可用能力")} hint={tools.length ? tools.join(", ") : bi("Only its provider's built-in tools and Paseo's tools", "仅可使用模型自带工具与 Paseo 内置工具")} />
+              <SettingsRow label={bi("Runs", "运行方式")} hint={bot.routines.length ? bot.routines.map((routine) => `${routine.name}: ${describeSchedule(routine.schedule)}${routine.enabled ? "" : bi(" (paused)", "（已暂停）")}`).join("\n") : bi("Only when you message it", "仅在你发消息时响应")} />
+              <SettingsRow label={bi("Won't", "限制")} hint={botLimits(bot, { local: host.isLocal, appsConfigured: !!appsStatus.data?.configured }).join("\n")} />
             </SettingsCard>
           </Modal.Content>
         </Modal>
       ) : null}
       {sheet === "prompt" ? (
-        <Modal title="System prompt" open onOpenChange={(next) => !next && setSheet(null)}>
+        <Modal title={bi("System prompt", "系统提示词")} open onOpenChange={(next) => !next && setSheet(null)}>
           <Modal.Content>
-            <Text style={{ fontSize: ui(14), color: colors.foregroundMuted }}>Sent with every new chat{prompt.data ? `: ${size(prompt.data.systemPrompt)}` : "."}</Text>
-            {sections.length === 0 ? <CardNote colors={colors} text={prompt.isError ? "Unable to compose the prompt" : "Loading..."} loading={!prompt.isError} /> : null}
+            <Text style={{ fontSize: ui(14), color: colors.foregroundMuted }}>{bi("Sent with every new chat", "每次新会话都会附带以下内容")}{prompt.data ? `: ${size(prompt.data.systemPrompt)}` : "."}</Text>
+            {sections.length === 0 ? <CardNote colors={colors} text={prompt.isError ? bi("Unable to compose the prompt", "无法生成系统提示词") : bi("Loading...", "加载中...")} loading={!prompt.isError} /> : null}
             {sections.map((section) => (
               <View key={section.title} style={{ gap: 8 }}>
                 <View style={{ flexDirection: "row", alignItems: "baseline", justifyContent: "space-between", gap: 8 }}>
@@ -139,13 +141,14 @@ function summarize(before: Bot, after: Bot): string {
 }
 
 export function HistorySection({ colors, bot, history, onRestore }: PanelProps) {
+  const { bi } = useI18n();
   const mine = history.filter((entry) => entry.botId === bot.id).reverse();
   return (
-    <SettingsSection title="Earlier versions" info="Each burst of edits is kept so you can undo it. Restoring keeps the current version here too.">
+    <SettingsSection title={bi("Earlier versions", "历史版本")} info={bi("Each burst of edits is kept so you can undo it. Restoring keeps the current version here too.", "每次编辑都会自动保留快照，随时可恢复；恢复时也会保留当前版本。")}>
       <SettingsCard>
-        {mine.length === 0 ? <CardNote colors={colors} text="No earlier versions yet" /> : null}
+        {mine.length === 0 ? <CardNote colors={colors} text={bi("No earlier versions yet", "暂无历史版本")} /> : null}
         {mine.map((entry) => (
-          <SettingsAction key={entry.at} label={`Version from ${relativeTime(entry.at)}`} hint={summarize(entry.snapshot, bot)} actionLabel="Restore" onPress={() => onRestore(entry.snapshot)} />
+          <SettingsAction key={entry.at} label={bi("Version from {time}", "{time} 的版本", { time: relativeTime(entry.at) })} hint={summarize(entry.snapshot, bot)} actionLabel={bi("Restore", "恢复")} onPress={() => onRestore(entry.snapshot)} />
         ))}
       </SettingsCard>
     </SettingsSection>
@@ -155,6 +158,7 @@ export function HistorySection({ colors, bot, history, onRestore }: PanelProps) 
 // ---------------------------------------------------------------- usage
 
 export function UsageSection({ bot, localHost }: PanelProps) {
+  const { bi } = useI18n();
   const host = useBotHost(bot.hostId, localHost);
   const chats = useBotChats(host, bot.id);
   const list = chats.data ?? [];
@@ -166,11 +170,11 @@ export function UsageSection({ bot, localHost }: PanelProps) {
   const working = list.filter((chat) => chat.status === "running").length;
   const loading = chats.isLoading;
   return (
-    <SettingsSection title="All chats" info="From each chat's latest turn as reported by the provider. Archived chats aren't counted.">
+    <SettingsSection title={bi("All chats", "全部会话")} info={bi("From each chat's latest turn as reported by the provider. Archived chats aren't counted.", "统计各会话最新一轮由模型服务商上报的数据，不包含已归档会话。")}>
       <SettingsCard>
-        <SettingsRow label="Chats" hint={loading ? "Loading..." : `${list.length} open${working ? `, ${working} working now` : ""}`} />
-        <SettingsRow label="Tokens" hint={loading ? "Loading..." : `${input.toLocaleString()} in · ${output.toLocaleString()} out`} />
-        <SettingsRow label="Cost" hint={loading ? "Loading..." : cost > 0 ? `$${cost.toFixed(2)}` : "Not reported by this provider"} />
+        <SettingsRow label={bi("Chats", "会话数")} hint={loading ? bi("Loading...", "加载中...") : working ? bi("{total} open, {working} working now", "{total} 个进行中，{working} 个正在响应", { total: list.length, working }) : bi("{total} open", "{total} 个会话", { total: list.length })} />
+        <SettingsRow label={bi("Tokens", "Token 用量")} hint={loading ? bi("Loading...", "加载中...") : bi("{input} in · {output} out", "输入 {input} · 输出 {output}", { input: input.toLocaleString(), output: output.toLocaleString() })} />
+        <SettingsRow label={bi("Cost", "费用")} hint={loading ? bi("Loading...", "加载中...") : cost > 0 ? `$${cost.toFixed(2)}` : bi("Not reported by this provider", "当前服务商未上报费用")} />
       </SettingsCard>
     </SettingsSection>
   );

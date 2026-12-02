@@ -12,6 +12,7 @@ import { AppLogo } from "./parts";
 import { ui } from "../typography";
 import { measureAnchor } from "../ui/Menu";
 import { tooltip } from "../ui/Tooltip";
+import { useI18n } from "../i18n";
 
 type Colors = PluginTheme["colors"];
 
@@ -38,6 +39,7 @@ interface LibraryListProps {
  * a group per kind with its items and an add button.
  */
 export function LibraryList({ colors, library, query, onQuery, selected, onSelect, onAddSkill, onAddServer, touch, onBack, bottomInset }: LibraryListProps) {
+  const { bi } = useI18n();
   const skills = library.skills
     .filter((skill) => matchesQuery(query, skill.id, skill.description, skill.source))
     .sort((a, b) => a.id.localeCompare(b.id));
@@ -56,45 +58,45 @@ export function LibraryList({ colors, library, query, onQuery, selected, onSelec
     <ScrollView keyboardShouldPersistTaps="handled" showsVerticalScrollIndicator={false} contentContainerStyle={{ paddingBottom: 16 + bottomInset }}>
       {/* Paseo's sidebar header group: its rows over a full-width divider (left-sidebar.tsx sidebarHeaderGroup). */}
       <View style={{ paddingHorizontal: 8, paddingTop: 8, paddingBottom: 8, gap: 2, borderBottomWidth: 1, borderBottomColor: colors.border }}>
-        {onBack ? <NavRow colors={colors} icon="ArrowLeft" label="Back to bots" selected={false} touch={touch} onPress={onBack} /> : null}
-        <SearchField colors={colors} value={query} onChangeText={onQuery} placeholder="Search skills and tools" />
+        {onBack ? <NavRow colors={colors} icon="ArrowLeft" label={bi("Back to bots", "返回 Bots")} selected={false} touch={touch} onPress={onBack} /> : null}
+        <SearchField colors={colors} value={query} onChangeText={onQuery} placeholder={bi("Search skills and tools", "搜索技能与工具")} />
       </View>
 
-      <Group colors={colors} label="Skills" addLabel="Add skill" onAdd={onAddSkill}>
+      <Group colors={colors} label={bi("Skills", "技能")} addLabel={bi("Add skill", "添加技能")} onAdd={onAddSkill}>
         {skills.map((skill) => (
           <NavRow
             key={skill.id}
             colors={colors}
             icon="Puzzle"
             label={skill.id}
-            note={skill.reviewedSha === null ? "Review" : skill.enabled ? undefined : "Off"}
+            note={skill.reviewedSha === null ? bi("Review", "待复核") : skill.enabled ? undefined : bi("Off", "已停用")}
             selected={is("skill", skill.id)}
             touch={touch}
             onPress={() => onSelect({ kind: "skill", id: skill.id })}
           />
         ))}
-        {skills.length === 0 ? <GroupNote colors={colors} text={searching ? "No matching skills" : "No skills yet"} /> : null}
+        {skills.length === 0 ? <GroupNote colors={colors} text={searching ? bi("No matching skills", "无匹配技能") : bi("No skills yet", "暂无技能")} /> : null}
       </Group>
       <Divider colors={colors} />
 
-      <Group colors={colors} label="MCP servers" addLabel="Add MCP server" onAdd={onAddServer}>
+      <Group colors={colors} label={bi("MCP servers", "MCP 服务")} addLabel={bi("Add MCP server", "添加 MCP 服务")} onAdd={onAddServer}>
         {servers.map((server) => (
           <NavRow
             key={server.id}
             colors={colors}
             icon="Plug"
             label={server.name}
-            note={server.enabled ? undefined : "Off"}
+            note={server.enabled ? undefined : bi("Off", "已停用")}
             selected={is("mcp", server.id)}
             touch={touch}
             onPress={() => onSelect({ kind: "mcp", id: server.id })}
           />
         ))}
-        {servers.length === 0 ? <GroupNote colors={colors} text={searching ? "No matching servers" : "No MCP servers yet"} /> : null}
+        {servers.length === 0 ? <GroupNote colors={colors} text={searching ? bi("No matching servers", "无匹配服务") : bi("No MCP servers yet", "暂无 MCP 服务")} /> : null}
       </Group>
       <Divider colors={colors} />
 
-      <Group colors={colors} label="Connected apps" addLabel={configured ? "Connect an app" : "Set up connected apps"} onAdd={() => onSelect({ kind: "apps" })}>
+      <Group colors={colors} label={bi("Connected apps", "已连接应用")} addLabel={configured ? bi("Connect an app", "连接应用") : bi("Set up connected apps", "配置已连接应用")} onAdd={() => onSelect({ kind: "apps" })}>
         {apps.map((app) => (
           <NavRow
             key={app.slug}
@@ -102,13 +104,13 @@ export function LibraryList({ colors, library, query, onQuery, selected, onSelec
             icon="AppWindow"
             leading={<AppLogo colors={colors} app={app} size={16} />}
             label={app.name}
-            note={app.status === "connected" ? undefined : app.status === "pending" ? "Pending" : "Failed"}
+            note={app.status === "connected" ? undefined : app.status === "pending" ? bi("Pending", "待完成") : bi("Failed", "失败")}
             selected={is("app", app.slug)}
             touch={touch}
             onPress={() => onSelect({ kind: "app", id: app.slug })}
           />
         ))}
-        {apps.length === 0 ? <GroupNote colors={colors} text={searching ? "No matching apps" : configured ? "No apps connected yet" : "Not set up yet"} /> : null}
+        {apps.length === 0 ? <GroupNote colors={colors} text={searching ? bi("No matching apps", "无匹配应用") : configured ? bi("No apps connected yet", "暂未连接应用") : bi("Not set up yet", "尚未配置")} /> : null}
       </Group>
     </ScrollView>
   );

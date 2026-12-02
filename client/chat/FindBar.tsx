@@ -5,6 +5,7 @@ import { ActivityIndicator, Platform, Pressable, Text, TextInput, View, type Nat
 import { CONTENT_MAX_WIDTH, nativeTokens, useHover } from "../native";
 import { ui } from "../typography";
 import { tooltip } from "../ui/Tooltip";
+import { useI18n } from "../i18n";
 
 type Colors = PluginTheme["colors"];
 
@@ -36,6 +37,7 @@ export function FindBar({
   onClose(): void;
 }) {
   const tokens = nativeTokens(colors);
+  const { bi } = useI18n();
   const input = useRef<TextInput>(null);
   useEffect(() => input.current?.focus(), []);
   const onKeyPress = (event: NativeSyntheticEvent<TextInputKeyPressEventData & { shiftKey?: boolean }>) => {
@@ -68,13 +70,13 @@ export function FindBar({
         <Icon name="Search" size={14} color={colors.foregroundMuted} />
         <TextInput
           ref={input}
-          accessibilityLabel="Find in this chat"
+          accessibilityLabel={bi("Find in this chat", "在当前会话中查找")}
           value={query}
           onChangeText={onQuery}
           onKeyPress={Platform.OS === "web" ? onKeyPress : undefined}
           onSubmitEditing={Platform.OS === "web" ? undefined : onOlder}
           blurOnSubmit={false}
-          placeholder="Find in this chat"
+          placeholder={bi("Find in this chat", "在当前会话中查找")}
           placeholderTextColor={colors.foregroundMuted}
           selectionColor={colors.foreground}
           autoCapitalize="none"
@@ -83,10 +85,10 @@ export function FindBar({
           style={{ flex: 1, minWidth: 0, padding: 0, height: 24, fontSize: ui(14), color: colors.foreground, outlineWidth: 0 }}
         />
         {busy ? <ActivityIndicator size="small" color={colors.foregroundMuted} /> : null}
-        {!busy && query.trim() ? <Text style={{ fontSize: ui(12), color: colors.foregroundMuted }}>{total ? `${position} of ${total}` : "No matches"}</Text> : null}
-        <FindButton colors={colors} icon="ChevronUp" label="Older match" onPress={onOlder} />
-        <FindButton colors={colors} icon="ChevronDown" label="Newer match" onPress={onNewer} />
-        <FindButton colors={colors} icon="X" label="Close find" onPress={onClose} />
+        {!busy && query.trim() ? <Text style={{ fontSize: ui(12), color: colors.foregroundMuted }}>{total ? bi("{position} of {total}", "第 {position} / {total} 项", { position, total }) : bi("No matches", "无匹配结果")}</Text> : null}
+        <FindButton colors={colors} icon="ChevronUp" label={bi("Older match", "上一个匹配")} onPress={onOlder} />
+        <FindButton colors={colors} icon="ChevronDown" label={bi("Newer match", "下一个匹配")} onPress={onNewer} />
+        <FindButton colors={colors} icon="X" label={bi("Close find", "关闭查找")} onPress={onClose} />
       </View>
     </View>
   );
