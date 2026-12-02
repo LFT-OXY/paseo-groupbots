@@ -46,6 +46,14 @@ paseo plugin install npm:@oliexe/paseo-bots
 
 Or paste `npm:@oliexe/paseo-bots` into **Settings → Plugins → Plugin source** in Paseo. To update an npm installation, run `paseo plugin update paseo-bots`.
 
+本 fork 支持直接从 Git 安装：
+
+```bash
+paseo plugin install git:LFT-OXY/paseo-groupbots --ref main
+```
+
+安装和更新时，Paseo 会执行清单中的 `npm ci --omit=dev`，按锁文件安装 MCP SDK 等生产依赖。修改清单后需先提交并推送到 Git 仓库，远程安装才会使用新配置。
+
 To run the current repository version, install a local checkout on the Paseo host:
 
 ```bash

@@ -2,6 +2,7 @@
   "id": "paseo-bots",
   "name": "Bots",
   "description": "Personal bots with their own instructions, agent, memory, routines, skills, tools and connected apps.",
+  "build": [["npm", "ci", "--omit=dev"]],
   "media": [
     "https://raw.githubusercontent.com/oliexe/paseo-bots/main/docs/splash.png",
     "https://raw.githubusercontent.com/oliexe/paseo-bots/main/docs/bot.png",
