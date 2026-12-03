@@ -155,6 +155,7 @@ function ChatComposer({ colors, bot, host, agentId, running, layout, keyboardOpe
     agentId: string;
   } | null>(null);
   const [mentionDismissed, setMentionDismissed] = useState(false);
+  const [mentionKeyNavNonce, setMentionKeyNavNonce] = useState(0);
   const [activeMentionBotId, setActiveMentionBotId] = useState<string | null>(null);
   const targetChatButtonRef = useRef<View>(null);
   const [stopping, setStopping] = useState(false);
@@ -710,10 +711,16 @@ function ChatComposer({ colors, bot, host, agentId, running, layout, keyboardOpe
     if (mentionsVisible && selectableMentions.length > 0) {
       const currentIdx = Math.max(0, selectableMentions.findIndex((item) => item.bot.id === activeMentionBotId));
       if (key.key === "ArrowDown") {
-        return consume(() => setActiveMentionBotId(selectableMentions[(currentIdx + 1) % selectableMentions.length]!.bot.id));
+        return consume(() => {
+          setMentionKeyNavNonce((n) => n + 1);
+          setActiveMentionBotId(selectableMentions[(currentIdx + 1) % selectableMentions.length]!.bot.id);
+        });
       }
       if (key.key === "ArrowUp") {
-        return consume(() => setActiveMentionBotId(selectableMentions[(currentIdx - 1 + selectableMentions.length) % selectableMentions.length]!.bot.id));
+        return consume(() => {
+          setMentionKeyNavNonce((n) => n + 1);
+          setActiveMentionBotId(selectableMentions[(currentIdx - 1 + selectableMentions.length) % selectableMentions.length]!.bot.id);
+        });
       }
       if ((key.key === "Enter" && !key.shiftKey) || key.key === "Tab") {
         return consume(() => selectMention(selectableMentions[currentIdx]!));
@@ -825,6 +832,7 @@ function ChatComposer({ colors, bot, host, agentId, running, layout, keyboardOpe
               colors={colors}
               sections={mentionSections}
               activeBotId={activeMentionBotId}
+              keyboardNavNonce={mentionKeyNavNonce}
               onHover={setActiveMentionBotId}
               onSelect={selectMention}
             />

@@ -10,6 +10,8 @@ export function mergeSidebarUi(persisted: BotListUi, sidebarNext: BotListUi): Bo
     density: persisted.density,
     enableGenUi: persisted.enableGenUi,
     chatTitles: persisted.chatTitles,
+    workspaceMode: persisted.workspaceMode,
+    groupLoopCap: persisted.groupLoopCap,
   };
 }
 

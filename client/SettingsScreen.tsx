@@ -3,11 +3,37 @@ import { Icon, ScrollView, SettingsCard, SettingsRow, SettingsSection, SettingsS
 import { useEffect, useRef, useState } from "react";
 import { ActivityIndicator, Pressable, Text, View } from "react-native";
 import { DEFAULT_BOT_LIST_UI, type BotListUi, type ChatDensity } from "../shared/bot";
+import { DEFAULT_GROUP_LOOP_CAP, MAX_GROUP_LOOP_CAP } from "../shared/group-room";
 import type { LanguagePreference } from "../shared/i18n";
 import { setLanguagePreference, syncLanguagePreference, useHostI18nScope, useI18n } from "./i18n";
+import { nativeTokens, withAlpha } from "./native";
 import { ui, useTypeScale } from "./typography";
 import { commitLanguageChange } from "./ui-state";
 import { useBotSettings } from "./useBotSettings";
+
+type WorkspaceMode = BotListUi["workspaceMode"];
+
+const WORKSPACE_MODE_OPTIONS: readonly {
+  value: WorkspaceMode;
+  labelKey: "settings.workspaceMode.classic" | "settings.workspaceMode.stream";
+  descKey: "settings.workspaceMode.classicDesc" | "settings.workspaceMode.streamDesc";
+  icon: string;
+}[] = [
+  {
+    value: "classic",
+    labelKey: "settings.workspaceMode.classic",
+    descKey: "settings.workspaceMode.classicDesc",
+    icon: "LayoutGrid",
+  },
+  {
+    value: "stream",
+    labelKey: "settings.workspaceMode.stream",
+    descKey: "settings.workspaceMode.streamDesc",
+    icon: "MessagesSquare",
+  },
+];
+
+const LOOP_CAP_PRESETS = [2, 3, 5, 10] as const;
 
 const LANGUAGE_OPTIONS: readonly { value: LanguagePreference; labelKey: "settings.language.auto" | "settings.language.zhCN" | "settings.language.en" }[] = [
   { value: "auto", labelKey: "settings.language.auto" },
@@ -33,6 +59,9 @@ export function BotsSettingsScreen({ theme, host }: PluginSurfaceProps) {
   const [pendingLanguage, setPendingLanguage] = useState<LanguagePreference | null>(null);
 
   const savedUi: BotListUi = settings.status === "ready" ? (settings.values.ui ?? DEFAULT_BOT_LIST_UI) : DEFAULT_BOT_LIST_UI;
+  const tokens = nativeTokens(colors);
+  const currentWorkspaceMode: WorkspaceMode = savedUi.workspaceMode ?? "classic";
+  const currentLoopCap = Math.min(MAX_GROUP_LOOP_CAP, Math.max(1, savedUi.groupLoopCap ?? DEFAULT_GROUP_LOOP_CAP));
   const committedLanguageRef = useRef<LanguagePreference>(settings.status === "ready" ? savedUi.language : preference);
   const currentLanguage: LanguagePreference = pendingLanguage ?? (settings.status === "ready" ? savedUi.language : preference);
 
@@ -86,11 +115,159 @@ export function BotsSettingsScreen({ theme, host }: PluginSurfaceProps) {
     );
   }
 
+  const setLoopCap = (nextCap: number) => {
+    const clamped = Math.min(MAX_GROUP_LOOP_CAP, Math.max(1, Math.round(nextCap)));
+    if (clamped === currentLoopCap) return;
+    void updateUi({ groupLoopCap: clamped }).then((ok) => {
+      if (!ok) toast.error(bi("Couldn't save setting", "保存设置失败"));
+    });
+  };
+
   return (
     <ScrollView
       style={{ flex: 1, backgroundColor: colors.surface0 }}
       contentContainerStyle={{ padding: 20, gap: 20, maxWidth: 680, width: "100%", alignSelf: "center" }}
     >
+      <SettingsSection title={t("settings.workspaceMode.section")}>
+        <SettingsCard>
+          <SettingsRow label={t("settings.workspaceMode.label")} hint={t("settings.workspaceMode.hint")}>
+            <View style={{ gap: 8, marginTop: 8 }}>
+              {WORKSPACE_MODE_OPTIONS.map((option) => {
+                const selected = currentWorkspaceMode === option.value;
+                return (
+                  <Pressable
+                    key={option.value}
+                    accessibilityRole="radio"
+                    accessibilityState={{ selected }}
+                    onPress={() => {
+                      if (selected) return;
+                      void updateUi({ workspaceMode: option.value }).then((ok) => {
+                        if (!ok) toast.error(bi("Couldn't save setting", "保存设置失败"));
+                      });
+                    }}
+                    style={({ pressed }) => ({
+                      flexDirection: "row",
+                      alignItems: "center",
+                      gap: 12,
+                      paddingVertical: 12,
+                      paddingHorizontal: 12,
+                      borderRadius: 10,
+                      borderWidth: 1,
+                      borderColor: selected ? colors.accent : colors.border,
+                      backgroundColor: pressed
+                        ? colors.surface2
+                        : selected
+                          ? withAlpha(colors.accent, 0.08)
+                          : "transparent",
+                    })}
+                  >
+                    <View
+                      style={{
+                        width: 32,
+                        height: 32,
+                        borderRadius: 8,
+                        alignItems: "center",
+                        justifyContent: "center",
+                        backgroundColor: selected ? withAlpha(colors.accent, 0.16) : colors.surface2,
+                      }}
+                    >
+                      <Icon name={option.icon} size={16} color={selected ? colors.accent : colors.foregroundMuted} />
+                    </View>
+                    <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+                      <Text style={{ fontSize: ui(14), color: colors.foreground, fontWeight: selected ? "600" : "500" }}>
+                        {t(option.labelKey)}
+                      </Text>
+                      <Text style={{ fontSize: ui(12), color: colors.foregroundMuted }}>
+                        {t(option.descKey)}
+                      </Text>
+                    </View>
+                    {selected ? <Icon name="Check" size={16} color={colors.accent} /> : null}
+                  </Pressable>
+                );
+              })}
+            </View>
+          </SettingsRow>
+          <SettingsRow label={t("settings.groupLoopCap.label")} hint={t("settings.groupLoopCap.hint")}>
+            <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 8, marginTop: 8 }}>
+              <View
+                style={{
+                  flexDirection: "row",
+                  alignItems: "center",
+                  borderRadius: 8,
+                  borderWidth: 1,
+                  borderColor: colors.border,
+                  backgroundColor: colors.surface1,
+                  overflow: "hidden",
+                }}
+              >
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel={bi("Decrease loop cap", "减少接力上限")}
+                  disabled={currentLoopCap <= 1}
+                  onPress={() => setLoopCap(currentLoopCap - 1)}
+                  style={({ pressed }) => ({
+                    width: 32,
+                    height: 30,
+                    alignItems: "center",
+                    justifyContent: "center",
+                    opacity: currentLoopCap <= 1 ? 0.4 : 1,
+                    backgroundColor: pressed ? tokens.interactionHighlight : "transparent",
+                  })}
+                >
+                  <Icon name="Minus" size={14} color={colors.foreground} />
+                </Pressable>
+                <View style={{ minWidth: 36, alignItems: "center", justifyContent: "center", paddingHorizontal: 6 }}>
+                  <Text style={{ fontSize: ui(13), fontWeight: "600", color: colors.foreground }}>
+                    {currentLoopCap}
+                  </Text>
+                </View>
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel={bi("Increase loop cap", "增加接力上限")}
+                  disabled={currentLoopCap >= MAX_GROUP_LOOP_CAP}
+                  onPress={() => setLoopCap(currentLoopCap + 1)}
+                  style={({ pressed }) => ({
+                    width: 32,
+                    height: 30,
+                    alignItems: "center",
+                    justifyContent: "center",
+                    opacity: currentLoopCap >= MAX_GROUP_LOOP_CAP ? 0.4 : 1,
+                    backgroundColor: pressed ? tokens.interactionHighlight : "transparent",
+                  })}
+                >
+                  <Icon name="Plus" size={14} color={colors.foreground} />
+                </Pressable>
+              </View>
+              <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+                {LOOP_CAP_PRESETS.map((preset) => {
+                  const selected = currentLoopCap === preset;
+                  return (
+                    <Pressable
+                      key={preset}
+                      accessibilityRole="radio"
+                      accessibilityState={{ selected }}
+                      onPress={() => setLoopCap(preset)}
+                      style={({ pressed }) => ({
+                        paddingVertical: 5,
+                        paddingHorizontal: 10,
+                        borderRadius: 8,
+                        borderWidth: 1,
+                        borderColor: selected ? colors.accent : colors.border,
+                        backgroundColor: pressed ? colors.surface2 : selected ? withAlpha(colors.accent, 0.12) : "transparent",
+                      })}
+                    >
+                      <Text style={{ fontSize: ui(12), fontWeight: selected ? "600" : "400", color: selected ? colors.accent : colors.foregroundMuted }}>
+                        {preset}
+                      </Text>
+                    </Pressable>
+                  );
+                })}
+              </View>
+            </View>
+          </SettingsRow>
+        </SettingsCard>
+      </SettingsSection>
+
       <SettingsSection title={t("settings.language.section")}>
         <SettingsCard>
           <SettingsRow label={t("settings.language.label")} hint={t("settings.language.hint")}>

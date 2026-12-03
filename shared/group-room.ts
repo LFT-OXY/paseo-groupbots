@@ -1,0 +1,415 @@
+import { defineRpc } from "@getpaseo/plugin";
+import { z } from "zod";
+
+/** 协作群底层 Paseo Agent 标签常量。 */
+export const ROOM_ID_LABEL = "paseo-bots.room-id";
+export const ROOM_ROLE_LABEL = "paseo-bots.room-role";
+export const ROOM_THREAD_ID_LABEL = "paseo-bots.room-thread-id";
+
+export const DEFAULT_GROUP_LOOP_CAP = 3;
+export const MAX_GROUP_LOOP_CAP = 10;
+export const MAIN_CONTEXT_WINDOW = 12;
+
+export const RoomIdSchema = z.string().regex(/^room-[a-z0-9-]+$/);
+export const BotIdRefSchema = z.string().regex(/^[a-z0-9-]+$/);
+
+/** 群成员在当前协作群内的参与状态。 */
+export const RoomMemberStatusSchema = z.enum(["active", "sleeping"]);
+export type RoomMemberStatus = z.infer<typeof RoomMemberStatusSchema>;
+
+export const RoomMemberSchema = z.object({
+  botId: BotIdRefSchema,
+  status: RoomMemberStatusSchema.default("active"),
+  /** 该成员在本群主线对应的持久 Paseo Agent ID（休眠或尚未发言前为 null）。 */
+  agentId: z.string().min(1).nullable().default(null),
+  /** 上次向该成员主线 Agent 同步过的最后一条主群消息序号，用于增量注入。 */
+  lastSyncedSeq: z.number().int().nonnegative().default(0),
+  /** 该成员可见的消息起始序号（不勾选同步摘要邀请进群时，设置为入群时的最新 seq，屏蔽历史与旧摘要）。 */
+  visibleFromSeq: z.number().int().nonnegative().default(0),
+  /** 是否允许向该成员注入入群前的滚动摘要。 */
+  canReadPriorSummary: z.boolean().default(true),
+  joinedAt: z.string(),
+  /** Phase 2 预留：是否为临时特聘角色。 */
+  temporary: z.boolean().optional(),
+});
+export type RoomMember = z.infer<typeof RoomMemberSchema>;
+
+export const NeedsYouReasonSchema = z.enum(["permission", "loop_cap", "decision"]);
+export type NeedsYouReason = z.infer<typeof NeedsYouReasonSchema>;
+
+/** 1v1 升群时的来源追踪。 */
+export const PromotedFromSchema = z.object({
+  botId: BotIdRefSchema,
+  chatId: z.string().min(1),
+  title: z.string().max(200).nullable().default(null),
+  promotedAt: z.string(),
+});
+export type PromotedFrom = z.infer<typeof PromotedFromSchema>;
+
+/** Bot 间连续接力计数状态，用于 Loop Cap 熔断。 */
+export const RelayChainSchema = z.object({
+  chainId: z.string().min(1),
+  depth: z.number().int().nonnegative().default(0),
+  capped: z.boolean().default(false),
+  cappedAt: z.string().nullable().default(null),
+});
+export type RelayChain = z.infer<typeof RelayChainSchema>;
+
+/** 协作群完整元数据（存于 group-rooms/<roomId>/room.json）。 */
+export const GroupRoomSchema = z.object({
+  id: RoomIdSchema,
+  name: z.string().min(1).max(200),
+  primaryBotId: BotIdRefSchema.nullable().default(null),
+  members: z.array(RoomMemberSchema).default([]),
+  /** 结构化滚动摘要：供主群新成员与主控人轻量共享共识，避免全量重读历史。 */
+  rollingSummary: z.string().max(16_000).default(""),
+  relayChain: RelayChainSchema.nullable().default(null),
+  needsYou: z.boolean().default(false),
+  needsYouReason: NeedsYouReasonSchema.nullable().default(null),
+  promotedFrom: PromotedFromSchema.nullable().default(null),
+  pinned: z.boolean().default(false),
+  archivedAt: z.string().nullable().default(null),
+  createdAt: z.string(),
+  updatedAt: z.string(),
+  /** Phase 2 预留扩展位（如智能组局目标与临时角色元数据）。 */
+  meta: z.record(z.string(), z.unknown()).optional(),
+});
+export type GroupRoom = z.infer<typeof GroupRoomSchema>;
+
+/** 协作群轻量索引条目（用于左侧融合会话流毫秒级渲染）。 */
+export const GroupRoomSummarySchema = z.object({
+  id: RoomIdSchema,
+  name: z.string().min(1).max(200),
+  primaryBotId: BotIdRefSchema.nullable().default(null),
+  memberBotIds: z.array(BotIdRefSchema).default([]),
+  activeMemberCount: z.number().int().nonnegative().default(0),
+  activeThreadCount: z.number().int().nonnegative().default(0),
+  libraryCount: z.number().int().nonnegative().default(0),
+  needsYou: z.boolean().default(false),
+  needsYouReason: NeedsYouReasonSchema.nullable().default(null),
+  lastMessagePreview: z.string().max(300).default(""),
+  pinned: z.boolean().default(false),
+  archivedAt: z.string().nullable().default(null),
+  createdAt: z.string(),
+  updatedAt: z.string(),
+});
+export type GroupRoomSummary = z.infer<typeof GroupRoomSummarySchema>;
+
+/** 专员工作线程（Thread）状态与摘要（详细步骤按需查 Paseo Agent timeline）。 */
+export const GroupThreadStatusSchema = z.enum([
+  "running",
+  "permission",
+  "finished",
+  "error",
+  "canceled",
+]);
+export type GroupThreadStatus = z.infer<typeof GroupThreadStatusSchema>;
+
+export const GroupThreadSchema = z.object({
+  id: z.string().min(1).max(120),
+  roomId: RoomIdSchema,
+  requesterBotId: BotIdRefSchema.nullable().default(null),
+  targetBotId: BotIdRefSchema,
+  /** 该 Thread 对应的独立 Paseo Agent ID。 */
+  agentId: z.string().min(1),
+  title: z.string().min(1).max(200),
+  /** 专员实际收到的独立任务 Brief（绝不含全群闲聊历史）。 */
+  brief: z.string().max(20_000),
+  /** 显式注入的 Library 产出物或文件引用。 */
+  artifactRefs: z.array(z.string()).default([]),
+  status: GroupThreadStatusSchema.default("running"),
+  summaryReply: z.string().max(8_000).default(""),
+  error: z.string().max(1_000).nullable().default(null),
+  stepCount: z.number().int().nonnegative().default(0),
+  /** 每次线程内 steer 递增的执行代次，防止晚到旧回执覆盖新 steer。 */
+  steerGeneration: z.number().int().nonnegative().default(0),
+  sourceMessageId: z.string().nullable().default(null),
+  createdAt: z.string(),
+  updatedAt: z.string(),
+  endedAt: z.string().nullable().default(null),
+});
+export type GroupThread = z.infer<typeof GroupThreadSchema>;
+
+/** 本群 Library 产出物类型。 */
+export const GroupLibraryKindSchema = z.enum(["doc", "prototype", "code", "file"]);
+export type GroupLibraryKind = z.infer<typeof GroupLibraryKindSchema>;
+
+export const GroupLibraryItemSchema = z.object({
+  id: z.string().min(1).max(120),
+  roomId: RoomIdSchema,
+  kind: GroupLibraryKindSchema,
+  title: z.string().min(1).max(200),
+  pathOrUrl: z.string().max(1_000).default(""),
+  previewSnippet: z.string().max(4_000).default(""),
+  authorBotId: BotIdRefSchema.nullable().default(null),
+  sourceMessageId: z.string().nullable().default(null),
+  sourceThreadId: z.string().nullable().default(null),
+  createdAt: z.string(),
+});
+export type GroupLibraryItem = z.infer<typeof GroupLibraryItemSchema>;
+
+/** 协作群主时间线消息。 */
+export const GroupMessageKindSchema = z.enum([
+  "user",
+  "bot",
+  "system",
+  "thread_card",
+  "loop_cap_alert",
+]);
+export type GroupMessageKind = z.infer<typeof GroupMessageKindSchema>;
+
+export const GroupMessageSchema = z.object({
+  id: z.string().min(1).max(120),
+  roomId: RoomIdSchema,
+  seq: z.number().int().positive(),
+  kind: GroupMessageKindSchema,
+  senderBotId: BotIdRefSchema.nullable().default(null),
+  text: z.string().max(60_000).default(""),
+  mentions: z.array(BotIdRefSchema).default([]),
+  /** 当 kind === "thread_card" 时关联的 Thread ID。 */
+  threadId: z.string().nullable().default(null),
+  /** 当 kind === "bot" 且该消息正在流式/异步执行中时的标记。 */
+  pending: z.boolean().optional(),
+  /** 客户端乐观消息去重键。 */
+  clientMessageId: z.string().max(120).optional(),
+  createdAt: z.string(),
+});
+export type GroupMessage = z.infer<typeof GroupMessageSchema>;
+
+/** 单群完整快照（供 GroupChatPane 渲染）。 */
+export const GroupRoomSnapshotSchema = z.object({
+  room: GroupRoomSchema,
+  messages: z.array(GroupMessageSchema),
+  threads: z.array(GroupThreadSchema),
+  library: z.array(GroupLibraryItemSchema),
+  /** 当前正在执行中的主群发言 Bot ID 列表。 */
+  runningBotIds: z.array(BotIdRefSchema).default([]),
+  /** 本群当前待用户确认的显式决策卡（Interaction）ID 列表。 */
+  pendingInteractionIds: z.array(z.string()).default([]),
+});
+export type GroupRoomSnapshot = z.infer<typeof GroupRoomSnapshotSchema>;
+
+// ---------------------------------------------------------------- 纯函数工具
+
+/** 生成新的协作群 ID。 */
+export function newRoomId(): string {
+  return `room-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+}
+
+/** 从消息文本中按成员名兜底解析 @mention（优先合并显式传入的 mentionIds）。 */
+export function resolveGroupMentions(
+  text: string,
+  members: readonly { botId: string; name: string }[],
+  explicitMentionIds?: readonly string[],
+): string[] {
+  const memberSet = new Set(members.map((m) => m.botId));
+  const found: string[] = [];
+  const add = (id: string) => {
+    if (memberSet.has(id) && !found.includes(id)) found.push(id);
+  };
+  for (const id of explicitMentionIds ?? []) add(id);
+
+  // 按名称长度降序匹配，避免短名字误命中长名字前缀
+  const sorted = [...members]
+    .filter((m) => m.name.trim().length > 0)
+    .sort((a, b) => b.name.trim().length - a.name.trim().length);
+  for (const member of sorted) {
+    const escaped = member.name.trim().replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const regex = new RegExp(`(^|[\\s(（【\\[,])${"@"}${escaped}(?=$|[\\s,，。.:：;；!！?？)）】\\]])`, "i");
+    if (regex.test(text)) add(member.botId);
+  }
+  return found;
+}
+
+/** 计算一条主群消息的目标发言人（严格防 O(N²) 抢答规则）。 */
+export function resolveTargetResponders(
+  room: Pick<GroupRoom, "primaryBotId" | "members">,
+  mentionBotIds: readonly string[],
+): string[] {
+  const memberIds = new Set(room.members.map((m) => m.botId));
+  const validMentions = mentionBotIds.filter((id, idx) => memberIds.has(id) && mentionBotIds.indexOf(id) === idx);
+  if (validMentions.length > 0) return validMentions;
+  if (room.primaryBotId && memberIds.has(room.primaryBotId)) return [room.primaryBotId];
+  const firstActive = room.members.find((m) => m.status === "active");
+  if (firstActive) return [firstActive.botId];
+  return room.members[0] ? [room.members[0].botId] : [];
+}
+
+/** 从完整群数据构建轻量摘要条目。 */
+export function toGroupRoomSummary(
+  room: GroupRoom,
+  messages: readonly GroupMessage[],
+  threads: readonly GroupThread[],
+  library: readonly GroupLibraryItem[],
+): GroupRoomSummary {
+  const lastVisible = [...messages].reverse().find((m) => m.text.trim().length > 0);
+  const activeThreadCount = threads.filter((t) => t.status === "running" || t.status === "permission").length;
+  return {
+    id: room.id,
+    name: room.name,
+    primaryBotId: room.primaryBotId,
+    memberBotIds: room.members.map((m) => m.botId),
+    activeMemberCount: room.members.filter((m) => m.status === "active").length,
+    activeThreadCount,
+    libraryCount: library.length,
+    needsYou: room.needsYou,
+    needsYouReason: room.needsYouReason,
+    lastMessagePreview: (lastVisible?.text ?? "").replace(/\s+/g, " ").trim().slice(0, 140),
+    pinned: room.pinned,
+    archivedAt: room.archivedAt,
+    createdAt: room.createdAt,
+    updatedAt: room.updatedAt,
+  };
+}
+
+// ---------------------------------------------------------------- RPC 契约
+
+/** 拉取所有协作群轻量索引（左侧融合会话流使用）。 */
+export const groupListRpc = defineRpc({
+  name: "bots.groups.list",
+  input: z.object({ includeArchived: z.boolean().optional() }),
+  output: z.object({ rooms: z.array(GroupRoomSummarySchema) }),
+});
+
+/** 获取单个协作群完整快照。 */
+export const groupGetRpc = defineRpc({
+  name: "bots.groups.get",
+  input: z.object({ roomId: RoomIdSchema }),
+  output: z.object({ snapshot: GroupRoomSnapshotSchema.nullable() }),
+});
+
+/** 创建新协作群。 */
+export const groupCreateRpc = defineRpc({
+  name: "bots.groups.create",
+  input: z.object({
+    name: z.string().trim().min(1).max(200),
+    memberBotIds: z.array(BotIdRefSchema).min(1).max(50),
+    primaryBotId: BotIdRefSchema.nullable().optional(),
+  }),
+  output: z.object({ snapshot: GroupRoomSnapshotSchema }),
+});
+
+/** 更新协作群配置（重命名、切换主控、成员在席/休眠、置顶、归档）。 */
+export const groupUpdateRpc = defineRpc({
+  name: "bots.groups.update",
+  input: z.object({
+    roomId: RoomIdSchema,
+    name: z.string().trim().min(1).max(200).optional(),
+    primaryBotId: BotIdRefSchema.optional(),
+    memberStatus: z.object({ botId: BotIdRefSchema, status: RoomMemberStatusSchema }).optional(),
+    pinned: z.boolean().optional(),
+    archived: z.boolean().optional(),
+  }),
+  output: z.object({ snapshot: GroupRoomSnapshotSchema }),
+});
+
+/** 随时邀请新成员进群（支持多选 Bot，可选同步前文摘要）。 */
+export const groupInviteRpc = defineRpc({
+  name: "bots.groups.invite",
+  input: z.object({
+    roomId: RoomIdSchema,
+    botIds: z.array(BotIdRefSchema).min(1).max(50),
+    syncSummary: z.boolean().default(true),
+  }),
+  output: z.object({ snapshot: GroupRoomSnapshotSchema, addedBotIds: z.array(BotIdRefSchema) }),
+});
+
+/** 将成员移出本群（仅移出群聊，不删除 Bot 及其记忆/产出物）。 */
+export const groupRemoveMemberRpc = defineRpc({
+  name: "bots.groups.remove-member",
+  input: z.object({
+    roomId: RoomIdSchema,
+    botId: BotIdRefSchema,
+  }),
+  output: z.object({ snapshot: GroupRoomSnapshotSchema }),
+});
+
+/** 在协作群发送用户消息（非回合制异步路由：不 @ 仅主控响应，@ 仅被 @ 者响应，休眠自动唤醒）。 */
+export const groupSendRpc = defineRpc({
+  name: "bots.groups.send",
+  input: z.object({
+    roomId: RoomIdSchema,
+    text: z.string().trim().min(1).max(60_000),
+    mentions: z.array(BotIdRefSchema).max(20).optional(),
+    clientMessageId: z.string().max(120).optional(),
+  }),
+  output: z.object({
+    snapshot: GroupRoomSnapshotSchema,
+    dispatchedBotIds: z.array(BotIdRefSchema),
+    awakenedBotIds: z.array(BotIdRefSchema),
+  }),
+});
+
+/** 在展开的专员 Thread 内直接异步插话纠偏。 */
+export const groupThreadSteerRpc = defineRpc({
+  name: "bots.groups.thread-steer",
+  input: z.object({
+    roomId: RoomIdSchema,
+    threadId: z.string().min(1).max(120),
+    text: z.string().trim().min(1).max(20_000),
+  }),
+  output: z.object({ ok: z.literal(true), thread: GroupThreadSchema }),
+});
+
+/** 中止正在运行的专员 Thread。 */
+export const groupThreadStopRpc = defineRpc({
+  name: "bots.groups.thread-stop",
+  input: z.object({
+    roomId: RoomIdSchema,
+    threadId: z.string().min(1).max(120),
+  }),
+  output: z.object({ ok: z.literal(true), thread: GroupThreadSchema }),
+});
+
+/** Loop Cap 熔断后，由用户拍板重置本轮计数并解除 Needs you。 */
+export const groupLoopContinueRpc = defineRpc({
+  name: "bots.groups.loop-continue",
+  input: z.object({
+    roomId: RoomIdSchema,
+    prompt: z.string().trim().max(20_000).optional(),
+  }),
+  output: z.object({ snapshot: GroupRoomSnapshotSchema }),
+});
+
+/** 1v1 私聊一键「+ 拉人升群」：保留原历史并向新成员注入摘要上下文。 */
+export const groupPromoteRpc = defineRpc({
+  name: "bots.groups.promote",
+  input: z.object({
+    sourceBotId: BotIdRefSchema,
+    sourceChatId: z.string().min(1).nullable(),
+    name: z.string().trim().min(1).max(200),
+    inviteBotIds: z.array(BotIdRefSchema).min(1).max(50),
+    syncSummary: z.boolean().default(true),
+  }),
+  output: z.object({ snapshot: GroupRoomSnapshotSchema }),
+});
+
+/** 协作群「Continue with a Bot」：提取群末段决策摘要供 1v1 私聊输入框预填。 */
+export const groupHandoffSummaryRpc = defineRpc({
+  name: "bots.groups.handoff-summary",
+  input: z.object({
+    roomId: RoomIdSchema,
+    targetBotId: BotIdRefSchema,
+  }),
+  output: z.object({
+    roomName: z.string(),
+    draftText: z.string(),
+  }),
+});
+
+/** 读取本群 Library 产出物的真实文件内容预览（与来源消息摘录区分）。 */
+export const groupLibraryPreviewRpc = defineRpc({
+  name: "bots.groups.library-preview",
+  input: z.object({
+    roomId: RoomIdSchema,
+    itemId: z.string().min(1).max(120),
+  }),
+  output: z.object({
+    kind: z.enum(["file", "url", "excerpt"]),
+    title: z.string(),
+    pathOrUrl: z.string(),
+    content: z.string(),
+    truncated: z.boolean().default(false),
+    error: z.string().nullable().default(null),
+  }),
+});

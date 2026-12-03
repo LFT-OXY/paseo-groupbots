@@ -35,6 +35,8 @@ export interface ChatStart {
   /** The bot's team and every bot, when it's on one. */
   team?: { group: BotGroup; bots: Bot[]; groups?: BotGroup[] };
   localHostId?: string;
+  /** 独立 Thread 不读取或注入其他会话的工作摘录。 */
+  includeRecentWork?: boolean;
 }
 
 /**
@@ -59,7 +61,7 @@ export async function promptContext(bot: Bot, local: boolean, library: Library, 
   return {
     memory: await injectedMemory(bot.id),
     memoryPath: join(memoryFolder(bot.id), MAIN_MEMORY),
-    recentWork: recentWork(await recentLogEntries(bot.id, 3), new Date()),
+    recentWork: start.includeRecentWork === false ? [] : recentWork(await recentLogEntries(bot.id, 3), new Date()),
     playbooks,
     team,
     skills: skills.map((skill) => ({ name: skill.id, description: skill.description, path: paths.get(skill.id)! })),
@@ -81,9 +83,9 @@ async function paseoToolsOn(paseo: PaseoApi | null, provider: string): Promise<b
 }
 
 /** The system prompt for a new chat; `settings` supplies the bot's team. */
-export async function systemPrompt({ bot, local, message }: { bot: Bot; local: boolean; message?: string }, library: Library, paseo: PaseoApi | null, settings?: BotSettingsValues | null) {
+export async function systemPrompt({ bot, local, message, includeRecentWork }: { bot: Bot; local: boolean; message?: string; includeRecentWork?: boolean }, library: Library, paseo: PaseoApi | null, settings?: BotSettingsValues | null) {
   const group = teamOf(bot.id, settings?.groups ?? []);
-  const start: ChatStart = { localHostId: localHostId(paseo), ...(message !== undefined ? { message } : {}), ...(group && settings ? { team: { group, bots: settings.bots, groups: settings.groups } } : {}) };
+  const start: ChatStart = { includeRecentWork, localHostId: localHostId(paseo), ...(message !== undefined ? { message } : {}), ...(group && settings ? { team: { group, bots: settings.bots, groups: settings.groups } } : {}) };
   // Another host's config isn't readable from here; Paseo gives agents its tools by default.
   const context = await promptContext(bot, local, library, local ? await paseoToolsOn(paseo, bot.provider) : true, start);
   return { systemPrompt: composeSystemPrompt(bot, context), sections: promptSections(bot, context) };

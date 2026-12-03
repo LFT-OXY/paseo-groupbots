@@ -1,3 +1,4 @@
+import { ROOM_ID_LABEL } from "../shared/group-room";
 import { BOT_LABEL } from "../shared/bot";
 import { ASKED_BY_LABEL, ASKED_IN_LABEL } from "../shared/handoff";
 import type { PaseoAgent, PaseoApi } from "./paseo";
@@ -58,7 +59,7 @@ export async function listBotChats(api: PaseoApi, botId: string, signal?: AbortS
     if (result.pageInfo?.hasMore && (!cursor || cursors.has(cursor))) throw new Error("Paseo could not load the next page of chats. Retry the chat list.");
     if (cursor) cursors.add(cursor);
   } while (cursor);
-  return orderChats([...agents.values()].filter((agent) => !agent.archivedAt)
+  return orderChats([...agents.values()].filter((agent) => !agent.archivedAt && !agent.labels?.[ROOM_ID_LABEL])
     .map((agent) => ({ ...agent, activityAt: observeChatActivity(host, agent) })), "activity");
 }
 
@@ -79,7 +80,7 @@ export async function listArchivedBotChats(api: PaseoApi, botId: string, signal?
       ...(signal ? { signal } : {}),
     });
     for (const { agent } of result.entries) {
-      if (!agent.archivedAt) continue;
+      if (!agent.archivedAt || agent.labels?.[ROOM_ID_LABEL]) continue;
       const previous = agents.get(agent.id);
       if (!previous || (Date.parse(agent.updatedAt) || 0) >= (Date.parse(previous.updatedAt) || 0)) agents.set(agent.id, agent);
     }

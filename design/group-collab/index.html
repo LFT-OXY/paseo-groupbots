@@ -1,0 +1,224 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Paseo GroupBots · 协作群 + 全局人才库 3 套视觉方案对比</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet" />
+  <script>
+    tailwind.config = {
+      theme: {
+        extend: {
+          fontFamily: {
+            sans: ['Inter', '-apple-system', 'BlinkMacSystemFont', 'PingFang SC', 'Microsoft YaHei', 'sans-serif'],
+            mono: ['JetBrains Mono', 'ui-monospace', 'SFMono-Regular', 'monospace'],
+          }
+        }
+      }
+    }
+  </script>
+  <style>
+    * { box-sizing: border-box; }
+    body { margin: 0; background: #f4f6f9; color: #0f172a; font-feature-settings: "tnum" 1; }
+    .ease-ui { transition: background-color 150ms cubic-bezier(0.22,1,0.36,1), border-color 150ms cubic-bezier(0.22,1,0.36,1), color 150ms cubic-bezier(0.22,1,0.36,1), box-shadow 150ms cubic-bezier(0.22,1,0.36,1); }
+  </style>
+</head>
+<body class="h-screen w-screen flex flex-col overflow-hidden text-[14px] antialiased">
+
+  <!-- 顶部对比切换栏 -->
+  <header class="shrink-0 bg-white border-b border-slate-200/80 px-6 py-3 flex items-center justify-between gap-4 flex-wrap">
+    <div class="flex items-center gap-3">
+      <span class="w-7 h-7 rounded-[8px] bg-[#0f172a] text-white flex items-center justify-center font-mono text-[12px] font-medium">P</span>
+      <div>
+        <h1 class="text-[15px] font-medium text-[#0f172a] leading-tight">Paseo GroupBots · 融合协作空间视觉选型</h1>
+        <p class="text-[12px] text-[#64748b]">全局 Bot 人才库 + 协作群 / 1v1 双向流转 + Thread 折叠 + Library 抽屉</p>
+      </div>
+    </div>
+
+    <!-- 视图切换：总览卡片 / 实时全屏预览 A / B / C -->
+    <div class="flex items-center gap-1.5 bg-[#f1f5f9] p-1 rounded-[10px] text-[12px]">
+      <button id="tab-overview" onclick="setView('overview')" class="h-8 px-3 rounded-[8px] font-medium bg-white text-[#0f172a] shadow-sm ease-ui">总览对比</button>
+      <button id="tab-a" onclick="setView('a')" class="h-8 px-3 rounded-[8px] font-medium text-[#475569] hover:text-[#0f172a] ease-ui">A · 暗夜精密</button>
+      <button id="tab-b" onclick="setView('b')" class="h-8 px-3 rounded-[8px] font-medium text-[#475569] hover:text-[#0f172a] ease-ui">B · 清透悬浮</button>
+      <button id="tab-c" onclick="setView('c')" class="h-8 px-3 rounded-[8px] font-medium text-[#475569] hover:text-[#0f172a] ease-ui">C · 多角色工作室</button>
+    </div>
+
+    <div class="flex items-center gap-2">
+      <a id="openNewTabLink" href="./option-a.html" target="_blank" class="hidden h-8 px-3 rounded-[8px] border border-slate-200 bg-white hover:bg-slate-50 text-[12px] text-[#334155] items-center gap-1.5 ease-ui">
+        <span>新标签独立打开</span>
+        <span class="font-mono text-[11px]">↗</span>
+      </a>
+    </div>
+  </header>
+
+  <!-- 视图 1：总览对比矩阵 -->
+  <main id="overviewSection" class="flex-1 overflow-y-auto px-6 py-8">
+    <div class="max-w-6xl mx-auto space-y-8">
+      <!-- 3 套方案对比卡片 -->
+      <div class="grid grid-cols-1 lg:grid-cols-3 gap-5">
+
+        <!-- Option A -->
+        <article class="rounded-[16px] bg-white border border-slate-200/80 shadow-sm overflow-hidden flex flex-col">
+          <div class="h-36 bg-[#0e0f12] p-4 flex flex-col justify-between border-b border-slate-200/70">
+            <div class="flex items-center justify-between">
+              <span class="font-mono text-[11px] px-2 py-0.5 rounded bg-[#1c1f27] text-[#eef0f5] border border-white/10">Option A</span>
+              <span class="font-mono text-[11px] text-[#60a5fa]">Linear / Raycast 质感</span>
+            </div>
+            <div class="space-y-1.5">
+              <div class="h-2.5 w-2/3 rounded bg-[#222632]"></div>
+              <div class="flex gap-2">
+                <div class="h-6 w-20 rounded bg-[#1b2232] border border-blue-500/30"></div>
+                <div class="h-6 w-24 rounded bg-[#181a20] border border-white/10"></div>
+              </div>
+            </div>
+          </div>
+          <div class="p-5 flex-1 flex flex-col justify-between gap-4">
+            <div>
+              <h2 class="text-[16px] font-medium text-[#0f172a]">暗夜精密协作风</h2>
+              <p class="text-[13px] text-[#475569] mt-1.5 leading-relaxed">深邃石墨黑底 + 1px 极细高光边界 + 克制冷色电光蓝，突出命令行式的精准秩序与高信噪比阅读体验。</p>
+              <ul class="mt-3 space-y-1.5 text-[12px] text-[#64748b]">
+                <li>• 顶栏紧凑主控/休眠条 + Threads 快捷浮层</li>
+                <li>• 适合长时间高频研发与产品协作</li>
+                <li>• 等宽 Token 与上下文隔断标牌，极客感强</li>
+              </ul>
+            </div>
+            <div class="flex items-center gap-2 pt-2">
+              <button onclick="setView('a')" class="flex-1 h-9 rounded-[9px] bg-[#0f172a] hover:bg-[#1e293b] text-white text-[12px] font-medium ease-ui">页内交互预览</button>
+              <a href="./option-a.html" target="_blank" class="h-9 px-3 rounded-[9px] border border-slate-200 hover:bg-slate-50 text-[12px] text-[#334155] flex items-center ease-ui">独立打开 ↗</a>
+            </div>
+          </div>
+        </article>
+
+        <!-- Option B -->
+        <article class="rounded-[16px] bg-white border border-blue-200/90 shadow-sm overflow-hidden flex flex-col">
+          <div class="h-36 bg-[#f2f5f9] p-4 flex flex-col justify-between border-b border-slate-200/70">
+            <div class="flex items-center justify-between">
+              <span class="font-mono text-[11px] px-2 py-0.5 rounded bg-white text-[#2563eb] border border-blue-200/80">Option B</span>
+              <span class="font-mono text-[11px] text-[#475569]">Apple / Arc 悬浮岛</span>
+            </div>
+            <div class="grid grid-cols-3 gap-2">
+              <div class="h-12 rounded-[10px] bg-white shadow-sm border border-slate-200/60"></div>
+              <div class="col-span-2 h-12 rounded-[10px] bg-white shadow-sm border border-blue-200/70"></div>
+            </div>
+          </div>
+          <div class="p-5 flex-1 flex flex-col justify-between gap-4">
+            <div>
+              <h2 class="text-[16px] font-medium text-[#0f172a]">清透悬浮空间风</h2>
+              <p class="text-[13px] text-[#475569] mt-1.5 leading-relaxed">纯净冷白画布 + 柔和悬浮圆角岛，彻底去掉传统贴边后台侧栏的压迫感，留白充裕、轻盈现代。</p>
+              <ul class="mt-3 space-y-1.5 text-[12px] text-[#64748b]">
+                <li>• 悬浮导航岛 + 悬浮主画布 + 悬浮 Library 抽屉</li>
+                <li>• 胶囊式主控/在席状态条，点击操作直观顺手</li>
+                <li>• 适合全天候轻盈办公，最贴近现代消费级协作工具</li>
+              </ul>
+            </div>
+            <div class="flex items-center gap-2 pt-2">
+              <button onclick="setView('b')" class="flex-1 h-9 rounded-[9px] bg-[#2563eb] hover:bg-[#1d4ed8] text-white text-[12px] font-medium ease-ui">页内交互预览</button>
+              <a href="./option-b.html" target="_blank" class="h-9 px-3 rounded-[9px] border border-slate-200 hover:bg-slate-50 text-[12px] text-[#334155] flex items-center ease-ui">独立打开 ↗</a>
+            </div>
+          </div>
+        </article>
+
+        <!-- Option C -->
+        <article class="rounded-[16px] bg-white border border-slate-200/80 shadow-sm overflow-hidden flex flex-col">
+          <div class="h-36 bg-[#ebeff4] p-4 flex flex-col justify-between border-b border-slate-200/70">
+            <div class="flex items-center justify-between">
+              <span class="font-mono text-[11px] px-2 py-0.5 rounded bg-white text-[#4f46e5] border border-indigo-200/80">Option C</span>
+              <span class="font-mono text-[11px] text-[#475569]">模块化多角色工作室</span>
+            </div>
+            <div class="flex items-center gap-2">
+              <span class="h-6 px-2 rounded bg-indigo-50 border border-indigo-200 text-indigo-700 text-[11px] flex items-center">产品总管</span>
+              <span class="h-6 px-2 rounded bg-sky-50 border border-sky-200 text-sky-700 text-[11px] flex items-center">调研员</span>
+              <span class="h-6 px-2 rounded bg-rose-50 border border-rose-200 text-rose-700 text-[11px] flex items-center">设计师</span>
+            </div>
+          </div>
+          <div class="p-5 flex-1 flex flex-col justify-between gap-4">
+            <div>
+              <h2 class="text-[16px] font-medium text-[#0f172a]">鲜活多角色工作室风</h2>
+              <p class="text-[13px] text-[#475569] mt-1.5 leading-relaxed">横向轻导航 + 冷雾模块化分舱 + 鲜明角色色标与彩色线程竖轨，多 Bot 并行协作时的掌控感最强。</p>
+              <ul class="mt-3 space-y-1.5 text-[12px] text-[#64748b]">
+                <li>• 左侧常驻「本群 Threads 目录」独立舱，永不迷路</li>
+                <li>• 角色色标贯穿头像、顶栏、Thread 竖轨与 Library</li>
+                <li>• 适合同时调度 3~5 位专员并行跑任务的复杂项目</li>
+              </ul>
+            </div>
+            <div class="flex items-center gap-2 pt-2">
+              <button onclick="setView('c')" class="flex-1 h-9 rounded-[9px] bg-[#4f46e5] hover:bg-[#4338ca] text-white text-[12px] font-medium ease-ui">页内交互预览</button>
+              <a href="./option-c.html" target="_blank" class="h-9 px-3 rounded-[9px] border border-slate-200 hover:bg-slate-50 text-[12px] text-[#334155] flex items-center ease-ui">独立打开 ↗</a>
+            </div>
+          </div>
+        </article>
+      </div>
+
+      <!-- 6 大核心可体验交互清单 -->
+      <section class="rounded-[16px] bg-white border border-slate-200/80 p-6">
+        <div class="flex items-center justify-between border-b border-slate-100 pb-3 mb-4">
+          <h3 class="text-[14px] font-medium text-[#0f172a]">三套小样均已实现的 6 大核心可点击交互</h3>
+          <span class="font-mono text-[11px] text-[#64748b]">纯前端零依赖 · 浏览器直接运行</span>
+        </div>
+        <div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4 text-[13px]">
+          <div class="p-3.5 rounded-[10px] bg-[#f8fafc] border border-slate-200/60">
+            <div class="font-medium text-[#0f172a]">1. 融合导航 + 人才库 + Needs you</div>
+            <p class="text-[12px] text-[#64748b] mt-1">群聊与 1v1 混排；点「Needs you」过滤待拍板会话；切「人才库」可测试隐藏不停机、克隆无旧记忆岗位。</p>
+          </div>
+          <div class="p-3.5 rounded-[10px] bg-[#f8fafc] border border-slate-200/60">
+            <div class="font-medium text-[#0f172a]">2. 群顶主控人 + 在席/休眠切换</div>
+            <p class="text-[12px] text-[#64748b] mt-1">点击群顶任意 Bot，可切换「设为主控人」、「在席 / 休眠（@ 即唤醒）」或直接转 1v1 私聊。</p>
+          </div>
+          <div class="p-3.5 rounded-[10px] bg-[#f8fafc] border border-slate-200/60">
+            <div class="font-medium text-[#0f172a]">3. Thread 折叠 + 独立纠偏 + 目录</div>
+            <p class="text-[12px] text-[#64748b] mt-1">点击工作线程卡片展开/收起过程，可在 Thread 内直接插话纠偏；通过 Threads 目录随时找回。</p>
+          </div>
+          <div class="p-3.5 rounded-[10px] bg-[#f8fafc] border border-slate-200/60">
+            <div class="font-medium text-[#0f172a]">4. 智能输入框（@ 唤醒 + 异步插话）</div>
+            <p class="text-[12px] text-[#64748b] mt-1">键入 @ 或点按钮弹出成员菜单，选择休眠成员即时唤醒；专员后台运行时随时可发消息。</p>
+          </div>
+          <div class="p-3.5 rounded-[10px] bg-[#f8fafc] border border-slate-200/60">
+            <div class="font-medium text-[#0f172a]">5. 群聊 ⇄ 1v1 双向无缝流转</div>
+            <p class="text-[12px] text-[#64748b] mt-1">群内点「带摘要转 1v1」注入末段摘要进入私聊；1v1 右上角点「+ 拉人升群」体验一句话智能组局。</p>
+          </div>
+          <div class="p-3.5 rounded-[10px] bg-[#f8fafc] border border-slate-200/60">
+            <div class="font-medium text-[#0f172a]">6. Library 产出物抽屉</div>
+            <p class="text-[12px] text-[#64748b] mt-1">一键展开/收起右侧产出物抽屉，按 PRD / 调研 / 原型筛选并点击预览摘要，与聊天流彻底解耦。</p>
+          </div>
+        </div>
+      </section>
+    </div>
+  </main>
+
+  <!-- 视图 2：实时全屏 iframe 预览区 -->
+  <div id="previewFrameWrap" class="hidden flex-1 min-h-0 bg-white">
+    <iframe id="previewFrame" src="" class="w-full h-full border-0"></iframe>
+  </div>
+
+<script>
+const map = { a: './option-a.html', b: './option-b.html', c: './option-c.html' };
+function setView(v) {
+  ['overview', 'a', 'b', 'c'].forEach(k => {
+    const btn = document.getElementById('tab-' + k);
+    btn.className = k === v
+      ? 'h-8 px-3 rounded-[8px] font-medium bg-white text-[#0f172a] shadow-sm ease-ui'
+      : 'h-8 px-3 rounded-[8px] font-medium text-[#475569] hover:text-[#0f172a] ease-ui';
+  });
+  const overview = document.getElementById('overviewSection');
+  const wrap = document.getElementById('previewFrameWrap');
+  const link = document.getElementById('openNewTabLink');
+  if (v === 'overview') {
+    overview.classList.remove('hidden');
+    wrap.classList.add('hidden');
+    link.classList.add('hidden');
+    link.classList.remove('flex');
+  } else {
+    overview.classList.add('hidden');
+    wrap.classList.remove('hidden');
+    document.getElementById('previewFrame').src = map[v];
+    link.href = map[v];
+    link.classList.remove('hidden');
+    link.classList.add('flex');
+  }
+}
+</script>
+</body>
+</html>

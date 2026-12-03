@@ -1,32 +1,55 @@
 import type { PluginTheme } from "@getpaseo/plugin";
 import { Icon, ScrollView } from "@getpaseo/plugin/client/ui";
-import { Pressable, Text, View } from "react-native";
+import { useEffect, useRef } from "react";
+import { Platform, Pressable, Text, View } from "react-native";
 import { Avatar } from "../../Avatar";
 import { useI18n } from "../../i18n";
 import { nativeTokens } from "../../native";
 import { ui } from "../../typography";
-import type { MentionCandidate, MentionSection } from "./mention";
+import { createPointerHoverGuard, type MentionCandidate, type MentionSection } from "./mention";
 
 type Colors = PluginTheme["colors"];
 
 /**
  * 输入框 `@成员` 提及转发选择浮层，与 CommandMenu 保持一致的卡片视觉与定位。
+ * 内置键盘/鼠标 hover 互斥守卫：方向键移动时锁定鼠标 hover，仅在鼠标真实位移后解锁。
  */
 export function MentionMenu({
   colors,
   sections,
   activeBotId,
+  keyboardNavNonce = 0,
   onHover,
   onSelect,
 }: {
   colors: Colors;
   sections: readonly MentionSection[];
   activeBotId: string | null;
+  /** 每次键盘 ArrowUp/ArrowDown 时递增，用于锁定静止鼠标 hover 防止打架。 */
+  keyboardNavNonce?: number;
   onHover(botId: string): void;
   onSelect(candidate: MentionCandidate): void;
 }) {
   const { t } = useI18n();
   const tokens = nativeTokens(colors);
+  const hoverGuardRef = useRef(createPointerHoverGuard());
+
+  useEffect(() => {
+    if (keyboardNavNonce > 0) hoverGuardRef.current.lockKeyboard();
+  }, [keyboardNavNonce]);
+
+  const webPointerMove = (botId: string) =>
+    Platform.OS === "web"
+      ? ({
+          onPointerMove: (event: { nativeEvent?: { clientX?: number; clientY?: number }; clientX?: number; clientY?: number }) => {
+            const x = event.nativeEvent?.clientX ?? event.clientX;
+            const y = event.nativeEvent?.clientY ?? event.clientY;
+            if (typeof x === "number" && typeof y === "number" && hoverGuardRef.current.onPointerMove(x, y)) {
+              onHover(botId);
+            }
+          },
+        } as object)
+      : {};
 
   return (
     <View
@@ -76,8 +99,9 @@ export function MentionMenu({
                     accessibilityLabel={item.bot.name}
                     accessibilityState={{ disabled: item.isRemote }}
                     disabled={item.isRemote}
+                    {...(!item.isRemote ? webPointerMove(item.bot.id) : {})}
                     onHoverIn={() => {
-                      if (!item.isRemote) onHover(item.bot.id);
+                      if (!item.isRemote && hoverGuardRef.current.canHover()) onHover(item.bot.id);
                     }}
                     onPress={() => {
                       if (!item.isRemote) onSelect(item);
@@ -89,8 +113,10 @@ export function MentionMenu({
                       minHeight: 38,
                       paddingHorizontal: 12,
                       paddingVertical: 6,
+                      borderRadius: 6,
+                      marginHorizontal: 4,
                       opacity: item.isRemote ? 0.45 : 1,
-                      backgroundColor: selected ? colors.surface2 : "transparent",
+                      backgroundColor: selected ? tokens.surfaceSidebarSelected : "transparent",
                     }}
                   >
                     <Avatar avatar={item.bot.avatar} size={22} dark={tokens.dark} />

@@ -21,7 +21,7 @@ export interface ToolCaller {
 }
 
 export interface BotTool<Schema extends ZodType = ZodType> {
-  name: BotToolName;
+  name: BotToolName | "group_delegate";
   description: string;
   input: Schema;
   /** Whether this bot gets the tool at all (for example, only with other bots to ask). */

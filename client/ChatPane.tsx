@@ -39,7 +39,7 @@ import type { StreamEntry } from "./chat/stream/model";
 import type { PaseoAgent, PaseoAgentSendOptions } from "./paseo";
 import { forgetSent, newMessageId, rememberSent } from "./sent-attachments";
 import { useDelegations, type BotHost } from "./data";
-import { errorText, nativeTokens } from "./native";
+import { errorText, nativeTokens, withAlpha } from "./native";
 import { ui } from "./typography";
 import { measureAnchor } from "./ui/Menu";
 import { listenForFind } from "./web";
@@ -91,6 +91,8 @@ export interface ChatPaneProps {
   onRestoreArchived?(): Promise<void>;
   /** 已归档会话携带上下文继续新聊（fork 兜底）。 */
   onContinueArchived?(): Promise<void>;
+  /** 1v1 私聊一键「+ 拉人升群」（传入时在顶栏右侧显示入口按钮）。 */
+  onPromoteToGroup?(): void;
 }
 
 export interface SourceBreadcrumbInfo {
@@ -142,7 +144,7 @@ export interface OutgoingMessage {
   modelOverride?: ChatModelOverride | null;
 }
 
-export function ChatPane({ colors, bot, host, chat, chatId, panelOpen, layout, keyboardOpen, typeVersion, visible = true, hostHeader = false, draftId = null, density = "normal", enableGenUi = false, chatTitles, onRenameChat, onOpenInPaseo, onBack, onBotMenu, onTogglePanel, onStart, onOpenChat, onOpenChatInBots, onForkedChat, onOpenBotChat, onRestoreArchived, onContinueArchived }: ChatPaneProps) {
+export function ChatPane({ colors, bot, host, chat, chatId, panelOpen, layout, keyboardOpen, typeVersion, visible = true, hostHeader = false, draftId = null, density = "normal", enableGenUi = false, chatTitles, onRenameChat, onOpenInPaseo, onBack, onBotMenu, onTogglePanel, onStart, onOpenChat, onOpenChatInBots, onForkedChat, onOpenBotChat, onRestoreArchived, onContinueArchived, onPromoteToGroup }: ChatPaneProps) {
   const { t } = useI18n();
   const settings = useSettings(botSettings);
   const allBots = settings.status === "ready" ? settings.values.bots : [];
@@ -278,6 +280,7 @@ export function ChatPane({ colors, bot, host, chat, chatId, panelOpen, layout, k
         onTogglePanel={onTogglePanel}
         onFind={canFind ? () => setFindOpen((open) => !open) : undefined}
         onBookmarks={() => setBookmarksOpen(true)}
+        onPromoteToGroup={onPromoteToGroup}
       />
       {sourceBreadcrumb ? (
         <SourceBreadcrumbBar
@@ -386,13 +389,14 @@ interface HeaderProps {
   /** Opens or closes find in chat; absent while there's nothing to find. */
   onFind?: () => void;
   onBookmarks(): void;
+  onPromoteToGroup?(): void;
 }
 
 // Paseo's workspace header (components/headers/screen-header.tsx, workspace-screen.tsx):
 // 36 high on desktop with the title (weight 300) and project name inline; 56 on phones
 // with the title (weight 400) over a 12pt subtitle row. Icon buttons are 26 (desktop) or
 // 32 (phones) with 16pt glyphs; the back arrow is Paseo's BackHeader (ArrowLeft 20, 44pt box).
-function Header({ colors, title, subtitle, hostBadge, compact, panelOpen, onRenameChat, onBack, onMenu, onTogglePanel, onFind, onBookmarks, hostHeader }: HeaderProps) {
+function Header({ colors, title, subtitle, hostBadge, compact, panelOpen, onRenameChat, onBack, onMenu, onTogglePanel, onFind, onBookmarks, onPromoteToGroup, hostHeader }: HeaderProps) {
   const { t } = useI18n();
   const tokens = nativeTokens(colors);
   const menuButton = useRef<View>(null);
@@ -472,6 +476,33 @@ function Header({ colors, title, subtitle, hostBadge, compact, panelOpen, onRena
         <View ref={menuButton} collapsable={false}>
           <HeaderButton colors={colors} compact icon="Ellipsis" label={t("chat.botActions")} onPress={openMenu} />
         </View>
+      ) : null}
+      {onPromoteToGroup ? (
+        compact ? (
+          <HeaderButton colors={colors} compact icon="UserPlus" label={t("group.promote.button")} onPress={onPromoteToGroup} />
+        ) : (
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={t("group.promote.button")}
+            onPress={onPromoteToGroup}
+            style={({ pressed }) => ({
+              flexDirection: "row",
+              alignItems: "center",
+              gap: 4,
+              height: 24,
+              paddingHorizontal: 8,
+              borderRadius: 6,
+              borderWidth: 1,
+              borderColor: withAlpha(colors.accent, 0.35),
+              backgroundColor: pressed ? withAlpha(colors.accent, 0.2) : withAlpha(colors.accent, 0.1),
+            })}
+          >
+            <Icon name="UserPlus" size={12} color={colors.accent} />
+            <Text style={{ fontSize: ui(11), fontWeight: "600", color: colors.accent }}>
+              {t("group.promote.button")}
+            </Text>
+          </Pressable>
+        )
       ) : null}
       {onFind ? <HeaderButton colors={colors} compact={compact} icon="Search" label={t("chat.findInChat")} onPress={onFind} /> : null}
       <HeaderButton colors={colors} compact={compact} icon="Bookmark" label={t("chat.savedMessages")} onPress={onBookmarks} />

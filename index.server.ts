@@ -24,6 +24,24 @@ import { dismissTransferProposal, transferChat } from "./server/transfer";
 import { Relay } from "./server/relay";
 import { acceptProposal, dismissProposal, getProposal, prepareProposal, registerProposalNotifications } from "./server/proposals";
 import { BOT_TOOLS } from "./server/tools";
+import { attachGroupOrchestrator } from "./server/tools/group";
+import { GroupStore } from "./server/group-store";
+import { GroupOrchestrator, registerGroupOrchestrator } from "./server/group-orchestrator";
+import {
+  groupListRpc,
+  groupGetRpc,
+  groupCreateRpc,
+  groupUpdateRpc,
+  groupInviteRpc,
+  groupRemoveMemberRpc,
+  groupSendRpc,
+  groupThreadSteerRpc,
+  groupThreadStopRpc,
+  groupLoopContinueRpc,
+  groupPromoteRpc,
+  groupHandoffSummaryRpc,
+  groupLibraryPreviewRpc,
+} from "./shared/group-room";
 import { saveUpload } from "./server/uploads";
 import { botSettings, EMPTY_LIBRARY } from "./shared/bot";
 import { shellCommand } from "./shared/commands";
@@ -106,6 +124,10 @@ export default function contribute(server: PluginServerContext) {
   const localDaemonBridge = createLocalDaemonBridge();
   // Bots' tools and connected apps go through this relay; it reads the saved settings on every call.
   const relay = new Relay(host, BOT_TOOLS);
+  const groupStore = new GroupStore();
+  const groups = new GroupOrchestrator(host, relay, groupStore);
+  const detachGroups = attachGroupOrchestrator(host, groups);
+  const stopGroups = registerGroupOrchestrator(server, host, groups);
   const oauth = new McpOAuth(host, () => relay.start());
   const oauthProxy = new McpOAuthProxy(host, relay, oauth);
   registerMcpOAuthLifecycle(server, host, oauthProxy);
@@ -115,6 +137,60 @@ export default function contribute(server: PluginServerContext) {
   const commands = new CommandAllowlist();
   // Every handler and hook receives the plugin's Paseo API; features that start chats need it.
   const attach = ({ paseo }: PluginHandlerContext) => host.attach(paseo);
+
+  // 群聊 RPC 与其他会话功能一致，先绑定本次请求的 Paseo API。
+  server.handle(groupListRpc, (input, context) => {
+    attach(context);
+    return groups.list(input);
+  });
+  server.handle(groupGetRpc, (input, context) => {
+    attach(context);
+    return groups.get(input);
+  });
+  server.handle(groupCreateRpc, (input, context) => {
+    attach(context);
+    return groups.create(input);
+  });
+  server.handle(groupUpdateRpc, (input, context) => {
+    attach(context);
+    return groups.update(input);
+  });
+  server.handle(groupInviteRpc, (input, context) => {
+    attach(context);
+    return groups.invite(input);
+  });
+  server.handle(groupRemoveMemberRpc, (input, context) => {
+    attach(context);
+    return groups.removeMember(input);
+  });
+  server.handle(groupSendRpc, (input, context) => {
+    attach(context);
+    return groups.send(input);
+  });
+  server.handle(groupThreadSteerRpc, (input, context) => {
+    attach(context);
+    return groups.threadSteer(input);
+  });
+  server.handle(groupThreadStopRpc, (input, context) => {
+    attach(context);
+    return groups.threadStop(input);
+  });
+  server.handle(groupLoopContinueRpc, (input, context) => {
+    attach(context);
+    return groups.loopContinue(input);
+  });
+  server.handle(groupPromoteRpc, (input, context) => {
+    attach(context);
+    return groups.promote(input);
+  });
+  server.handle(groupHandoffSummaryRpc, (input, context) => {
+    attach(context);
+    return groups.handoffSummary(input);
+  });
+  server.handle(groupLibraryPreviewRpc, (input, context) => {
+    attach(context);
+    return groups.libraryPreview(input);
+  });
 
   server.handle(helloRpc, (_input, context) => {
     attach(context);
@@ -246,6 +322,8 @@ export default function contribute(server: PluginServerContext) {
   });
 
   return async () => {
+    detachGroups();
+    await stopGroups();
     oauthProxy.stop();
     await oauth.stop();
     cancelLogin();

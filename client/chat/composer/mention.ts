@@ -140,3 +140,63 @@ export function filterTransferTargetChats<T extends { archivedAt?: string | null
 ): T[] {
   return chats.filter((chat) => !chat.archivedAt && !chat.labels?.[ASKED_BY_LABEL]);
 }
+
+/** 选中群成员后将文本中的 `@query` 替换为 `@名称 `。 */
+export function replaceMentionToken(text: string, match: MentionMatch, displayName: string): string {
+  const before = text.slice(0, match.start);
+  const after = text.slice(match.end);
+  const trailing = after.length > 0 && !/^\s/.test(after) ? ` ${after}` : after;
+  return `${before}@${displayName} ${trailing}`;
+}
+
+/** 按关键字实时筛选协作群成员，并按「主控 → 在席 → 休眠」顺序排列。 */
+export function filterGroupMentionMembers<T extends { botId: string; status: string }>(input: {
+  members: readonly T[];
+  botsById: ReadonlyMap<string, Bot>;
+  primaryBotId: string | null;
+  query: string;
+}): T[] {
+  const { members, botsById, primaryBotId, query } = input;
+  const q = query.trim().toLowerCase();
+  const rank = (member: T) => (member.botId === primaryBotId ? 0 : member.status === "active" ? 1 : 2);
+  return [...members]
+    .filter((member) => {
+      if (!q) return true;
+      const bot = botsById.get(member.botId);
+      const fields = bot ? [bot.name, bot.title, bot.description, bot.id] : [member.botId];
+      return fields.some((field) => field.toLowerCase().includes(q));
+    })
+    .sort((a, b) => rank(a) - rank(b));
+}
+
+export interface PointerHoverGuard {
+  /** 键盘上下移动时锁定鼠标 hover，避免静止光标或滚动抢夺高亮。 */
+  lockKeyboard(): void;
+  /** 鼠标真实位移时解锁 hover；返回 true 表示本次移动应响应 hover。 */
+  onPointerMove(x: number, y: number): boolean;
+  /** 仅在未处于键盘锁定态时响应 onHoverIn。 */
+  canHover(): boolean;
+}
+
+/** 创建键盘方向键与鼠标 hover 的互斥守卫，彻底杜绝两者打架。 */
+export function createPointerHoverGuard(): PointerHoverGuard {
+  let keyboardLocked = false;
+  let lastX: number | null = null;
+  let lastY: number | null = null;
+  return {
+    lockKeyboard() {
+      keyboardLocked = true;
+    },
+    onPointerMove(x: number, y: number) {
+      const moved = lastX === null || lastY === null || Math.abs(x - lastX) > 0 || Math.abs(y - lastY) > 0;
+      lastX = x;
+      lastY = y;
+      if (!moved) return false;
+      keyboardLocked = false;
+      return true;
+    },
+    canHover() {
+      return !keyboardLocked;
+    },
+  };
+}

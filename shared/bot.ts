@@ -254,6 +254,12 @@ export const BotListUiSchema = z.object({
   enableGenUi: z.boolean().default(false),
   /** 自定义会话名称映射，键格式为 `${hostKey}:${chatId}`（通过 `chatTitleKey` 生成）。 */
   chatTitles: z.record(z.string(), z.string()).default({}),
+  /** 界面模式灰度开关：classic（原版按 Bot 分组）或 stream（v5 融合会话流与协作群）。 */
+  workspaceMode: z.enum(["classic", "stream"]).default("classic"),
+  /** 协作群内 Bot 间连续自动接力的熔断上限（默认 3 轮）。 */
+  groupLoopCap: z.number().int().min(1).max(10).default(3),
+  /** 会话流模式下置顶的协作群 ID 列表。 */
+  pinnedRooms: z.array(z.string()).default([]),
 });
 export type BotListUi = z.infer<typeof BotListUiSchema>;
 

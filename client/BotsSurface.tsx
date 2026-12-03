@@ -44,12 +44,18 @@ import { newUuid } from "../shared/uuid";
 import { ui, useTypeScale } from "./typography";
 import { mergeBotEdit, type BotEdit } from "../shared/bot-edits";
 import { useSurfaceVisibility } from "./useSurfaceVisibility";
-import { useDraftStore } from "./chat/composer/drafts";
+import { useDraftStore, insertDraftText } from "./chat/composer/drafts";
 import { composerDraftKey } from "./chat/composer/logic";
 import { beginDraftCreation } from "./chat/composer/draft-creation";
 import { copyOptimisticTo, enqueueOptimistic, optimisticChatKey, recordDraftStarted, removeOptimistic, useDraftStartedChatId } from "./chat/optimistic";
 import { setI18nHostScope, syncLanguagePreference, useI18n } from "./i18n";
 import { applyPendingChatTitles, mergeSidebarUi } from "./ui-state";
+import { DEFAULT_GROUP_LOOP_CAP, type GroupRoomSummary } from "../shared/group-room";
+import { useGroupActions, useGroupRoomSnapshot, useGroupRooms } from "./group/data";
+import { StreamSidebar } from "./group/StreamSidebar";
+import { TalentDirectoryView } from "./group/TalentDirectoryView";
+import { GroupChatPane } from "./group/GroupChatPane";
+import { CreateGroupDialog, PickDirectBotDialog, PromoteToGroupDialog } from "./group/GroupDialogs";
 
 type Colors = PluginTheme["colors"];
 
@@ -88,14 +94,29 @@ function BotsSurfaceContent({ theme, layout, host, navigation, params, screen = 
   const surfaceVisibility = useSurfaceVisibility();
   const queryClient = useQueryClient();
   const localHost: LocalHost = { id: host.id, label: host.label };
-  const localProviders = useProviders(useBotHost(null, localHost));
+  const localBotHost = useBotHost(null, localHost);
+  const localProviders = useProviders(localBotHost);
   const resolveHost = useHostResolver(localHost);
+  const draftStore = useDraftStore();
   const exportBot = useRpc(exportBotRpc);
   const importBot = useRpc(importBotRpc);
   const importTeam = useRpc(importTeamRpc);
   const forkWithModel = useRpc(chatForkWithModelRpc);
   const [archiveUndo, setArchiveUndo] = useState<{ bot: Bot; host: BotHost; chatId: string; title: string } | null>(null);
   const [undoingArchive, setUndoingArchive] = useState(false);
+
+  // v5 会话流模式与协作群状态（经典模式下全部惰性静默）
+  const workspaceMode = settings.status === "ready" ? (settings.values.ui?.workspaceMode ?? "classic") : "classic";
+  const isStreamMode = workspaceMode === "stream";
+  const [activeGroupRoomId, setActiveGroupRoomId] = useState<string | null>(null);
+  const [talentOpen, setTalentOpen] = useState(false);
+  const [creatingGroup, setCreatingGroup] = useState(false);
+  const [pickingDirectBot, setPickingDirectBot] = useState(false);
+  const [promoting, setPromoting] = useState<{ bot: Bot; chatId: string | null; title: string } | null>(null);
+  const [renamingGroup, setRenamingGroup] = useState<{ roomId: string; name: string } | null>(null);
+  const groupRoomsQuery = useGroupRooms(settings.status === "ready" && !!settings.values.ui?.showArchived, isStreamMode);
+  const activeGroupQuery = useGroupRoomSnapshot(isStreamMode ? activeGroupRoomId : null);
+  const groupActions = useGroupActions();
 
   useEffect(() => {
     if (!archiveUndo) return;
@@ -335,7 +356,7 @@ function BotsSurfaceContent({ theme, layout, host, navigation, params, screen = 
   const columns = fitColumns(
     surfaceWidth || 1600,
     dragWidths.list ?? listUi.listWidth,
-    panel.open && selection ? (dragWidths.panel ?? listUi.panelWidth) : null,
+    panel.open && (selection || (isStreamMode && talentOpen)) ? (dragWidths.panel ?? listUi.panelWidth) : null,
   );
   const commitWidth = (key: "listWidth" | "panelWidth", width: number) => {
     setDragWidths({});
@@ -386,6 +407,71 @@ function BotsSurfaceContent({ theme, layout, host, navigation, params, screen = 
     }
     setSelection(next);
     setTeamMap(false);
+    setActiveGroupRoomId(null);
+    setTalentOpen(false);
+  };
+
+  const selectGroup = (roomId: string) => {
+    setActiveGroupRoomId(roomId);
+    setTalentOpen(false);
+    setTeamMap(false);
+    setSelection(null);
+    setPanel({ open: false, section: null });
+  };
+
+  const openGroupMenu = (room: GroupRoomSummary, anchor: LayoutRectangle, source: MenuSource) => {
+    const pinned = room.pinned || (listUi.pinnedRooms ?? []).includes(room.id);
+    menu.open({
+      anchor,
+      align: source === "kebab" ? "end" : "start",
+      width: 210,
+      title: room.name,
+      entries: [
+        {
+          label: pinned ? t("common.unpin") : t("common.pin"),
+          icon: pinned ? "PinOff" : "Pin",
+          onSelect: () => {
+            const nextPinned = !pinned;
+            updateUi((current) => ({
+              ...current,
+              pinnedRooms: nextPinned
+                ? [...(current.pinnedRooms ?? []).filter((id) => id !== room.id), room.id]
+                : (current.pinnedRooms ?? []).filter((id) => id !== room.id),
+            }));
+            void groupActions.updateRoom({ roomId: room.id, pinned: nextPinned }).catch((err: unknown) => toast.error(errorText(err)));
+          },
+        },
+        {
+          label: t("common.rename"),
+          icon: "Pencil",
+          onSelect: () => setRenamingGroup({ roomId: room.id, name: room.name }),
+        },
+        { kind: "separator" },
+        {
+          label: t("common.archive"),
+          icon: "Archive",
+          destructive: true,
+          onSelect: () => {
+            void groupActions
+              .updateRoom({ roomId: room.id, archived: true })
+              .then(() => {
+                if (activeGroupRoomId === room.id) setActiveGroupRoomId(null);
+              })
+              .catch((err: unknown) => toast.error(errorText(err)));
+          },
+        },
+      ],
+    });
+  };
+
+  const continueGroupIn1v1 = async (roomId: string, targetBotId: string) => {
+    const targetBot = allBots.find((b) => b.id === targetBotId);
+    if (!targetBot) return;
+    const { draftText } = await groupActions.handoffSummary({ roomId, targetBotId });
+    const botHost = resolveHost(targetBot.hostId);
+    select({ botId: targetBot.id, chatId: null }, { open: false, section: null }, { forceEmbedded: true });
+    await insertDraftText(draftStore, composerDraftKey(botHost.key, targetBot.id, null), draftText);
+    toast.show(t("group.continue1v1.toast", { name: targetBot.name }), { variant: "success" });
   };
 
   const openPanel = (bot: Bot, section: SectionId | null) => {
@@ -739,7 +825,32 @@ function BotsSurfaceContent({ theme, layout, host, navigation, params, screen = 
       openBotMenu(bot, rect ? { x: rect.x + rect.width - 44, y: rect.y, width: 36, height: 36 } : { x: 0, y: 0, width: 0, height: 0 }, "kebab"),
     );
 
-  const sidebar = (
+  const sidebar = isStreamMode ? (
+    <StreamSidebar
+      colors={colors}
+      bots={allBots}
+      rooms={groupRoomsQuery.data ?? []}
+      ui={listUi}
+      localHost={localHost}
+      activeGroupRoomId={activeGroupRoomId}
+      selection={selection}
+      talentActive={talentOpen}
+      bottomInset={bottomInset}
+      onSelectGroup={selectGroup}
+      onSelectDirect={(next) => select(next, panel, { forceEmbedded: true })}
+      onToggleArchived={() => updateUi((current) => ({ ...current, showArchived: !current.showArchived }))}
+      onNewGroup={() => setCreatingGroup(true)}
+      onNewDirect={() => setPickingDirectBot(true)}
+      onOpenTalent={() => {
+        setTalentOpen(true);
+        setActiveGroupRoomId(null);
+        setTeamMap(false);
+      }}
+      onOpenSettings={openSettings ? () => openSettings("bots-settings") : undefined}
+      onGroupMenu={openGroupMenu}
+      onChatMenu={openChatMenu}
+    />
+  ) : (
     <BotSidebar
       colors={colors}
       bots={listed}
@@ -770,7 +881,7 @@ function BotsSurfaceContent({ theme, layout, host, navigation, params, screen = 
     />
   );
 
-  const tabProps = openTab
+  const tabProps = !isStreamMode && openTab
     ? { colors, tabs, openTab, onTab: (tab: string) => updateUi((current) => ({ ...current, tab })), onTeamMenu: openTeamMenu, onNewTeam: () => setEditingTeam("new" as const) }
     : null;
 
@@ -818,8 +929,15 @@ function BotsSurfaceContent({ theme, layout, host, navigation, params, screen = 
       }}
       onOpenBotChat={(botId, chatId) => select({ botId, chatId })}
       onContinueArchived={(bot, botHost, chatId) => continueArchivedChat(bot, botHost, chatId)}
+      onPromoteToGroup={
+        isStreamMode
+          ? (bot, chatId, title) => setPromoting({ bot, chatId, title })
+          : undefined
+      }
     />
   ) : null;
+
+  const groupLoopCap = persistedUi.groupLoopCap ?? DEFAULT_GROUP_LOOP_CAP;
 
   const pane = teamMap ? (
     <TeamMap
@@ -838,6 +956,81 @@ function BotsSurfaceContent({ theme, layout, host, navigation, params, screen = 
         if (routed) return openPanel(bot, "overview");
         select({ botId: bot.id, chatId: null }, { open: true, section: "overview" });
         setPanel({ open: true, section: "overview" });
+      }}
+    />
+  ) : isStreamMode && talentOpen ? (
+    <TalentDirectoryView
+      colors={colors}
+      bots={allBots}
+      groups={groups}
+      selectedBotId={selection?.botId ?? null}
+      compact={layout.compact}
+      bottomInset={bottomInset}
+      onBack={layout.compact ? () => setTalentOpen(false) : undefined}
+      onNewBot={() => setCreating(true)}
+      onNewTeam={() => setEditingTeam("new")}
+      onEditTeam={setEditingTeam}
+      onOpenTeamMap={() => (routed ? openScreen!(teamMapScreen()) : setTeamMap(true))}
+      onSelectBot={(bot) => {
+        if (routed) return openPanel(bot, "overview");
+        setSelection({ botId: bot.id, chatId: null });
+        setPanel({ open: true, section: "overview" });
+      }}
+      onStartDirectChat={(bot) => select({ botId: bot.id, chatId: null }, { open: false, section: null }, { forceEmbedded: true })}
+    />
+  ) : isStreamMode && activeGroupRoomId ? (
+    <GroupChatPane
+      key={JSON.stringify([host.id, activeGroupRoomId])}
+      hostId={host.id}
+      roomId={activeGroupRoomId}
+      colors={colors}
+      snapshot={activeGroupQuery.data ?? null}
+      loading={activeGroupQuery.isLoading}
+      bots={allBots}
+      groups={groups}
+      loopCap={groupLoopCap}
+      localApi={localBotHost.api}
+      compact={layout.compact}
+      bottomInset={bottomInset}
+      onBack={layout.compact ? () => setActiveGroupRoomId(null) : undefined}
+      onRenameRoom={() => {
+        const room = activeGroupQuery.data?.room;
+        if (room) setRenamingGroup({ roomId: room.id, name: room.name });
+      }}
+      onSendMessage={async (roomId, text, mentions) => {
+        await groupActions.sendMessage({
+          roomId,
+          text,
+          mentions,
+          clientMessageId: newMessageId(),
+        });
+      }}
+      onSetPrimary={async (botId) => {
+        await groupActions.updateRoom({ roomId: activeGroupRoomId, primaryBotId: botId });
+      }}
+      onToggleMemberStatus={async (botId, nextStatus) => {
+        await groupActions.updateRoom({
+          roomId: activeGroupRoomId,
+          memberStatus: { botId, status: nextStatus },
+        });
+      }}
+      onInviteMembers={async (botIds, syncSummary) => {
+        await groupActions.inviteMembers({ roomId: activeGroupRoomId, botIds, syncSummary });
+      }}
+      onRemoveMember={async (botId) => {
+        await groupActions.removeMember({ roomId: activeGroupRoomId, botId });
+      }}
+      onContinue1v1={async (botId) => {
+        await continueGroupIn1v1(activeGroupRoomId, botId);
+      }}
+      onSteerThread={async (threadId, text) => {
+        await groupActions.steerThread({ roomId: activeGroupRoomId, threadId, text });
+      }}
+      onStopThread={async (threadId) => {
+        await groupActions.stopThread({ roomId: activeGroupRoomId, threadId });
+      }}
+      onContinueLoop={async () => {
+        await groupActions.continueLoop({ roomId: activeGroupRoomId });
       }}
     />
   ) : selectedBot && selection ? (
@@ -909,7 +1102,7 @@ function BotsSurfaceContent({ theme, layout, host, navigation, params, screen = 
       {routed ? (
         <View ref={paneRef} collapsable={false} style={{ flex: 1, minHeight: 0, overflow: "hidden" }}>
           {screen !== "bots" ? <MobileNavigation colors={colors} screen={screen} params={params} openScreen={openScreen!} /> : null}
-          {libraryScreen ?? settingsPanel ?? (selection || teamMap ? pane : (
+          {libraryScreen ?? settingsPanel ?? (selection || teamMap || (isStreamMode && (activeGroupRoomId || talentOpen)) ? pane : (
             <>
               {tabProps ? <TeamTabSwitcher {...tabProps} /> : null}
               {sidebar}
@@ -920,7 +1113,18 @@ function BotsSurfaceContent({ theme, layout, host, navigation, params, screen = 
         <View ref={paneRef} collapsable={false} style={{ flex: 1, minHeight: 0, overflow: "hidden" }}>
           {tabProps ? <TeamTabSwitcher {...tabProps} /> : null}
           {sidebar}
-          {selection || teamMap ? <SlideOver onClose={() => (teamMap ? setTeamMap(false) : setSelection(null))}>{pane}</SlideOver> : null}
+          {selection || teamMap || (isStreamMode && (activeGroupRoomId || talentOpen)) ? (
+            <SlideOver
+              onClose={() => {
+                if (teamMap) setTeamMap(false);
+                else if (talentOpen) setTalentOpen(false);
+                else if (activeGroupRoomId) setActiveGroupRoomId(null);
+                else setSelection(null);
+              }}
+            >
+              {pane}
+            </SlideOver>
+          ) : null}
           {settingsPanel ? (
             <SlideOver onClose={() => setPanel({ open: false, section: null })} onBack={() => (panel.section ? goBack() : false)}>
               {settingsPanel}
@@ -1042,6 +1246,62 @@ function BotsSurfaceContent({ theme, layout, host, navigation, params, screen = 
       })() : null}
 
       {exporting ? <ExportDialog colors={colors} bot={exporting} onClose={() => setExporting(null)} /> : null}
+
+      {creatingGroup ? (
+        <CreateGroupDialog
+          colors={colors}
+          bots={allBots}
+          groups={groups}
+          onClose={() => setCreatingGroup(false)}
+          onSubmit={async ({ name, memberBotIds, primaryBotId }) => {
+            const snapshot = await groupActions.createRoom({ name, memberBotIds, primaryBotId });
+            selectGroup(snapshot.room.id);
+          }}
+        />
+      ) : null}
+
+      {pickingDirectBot ? (
+        <PickDirectBotDialog
+          colors={colors}
+          bots={allBots}
+          onClose={() => setPickingDirectBot(false)}
+          onPick={(bot) => select({ botId: bot.id, chatId: null }, { open: false, section: null }, { forceEmbedded: true })}
+        />
+      ) : null}
+
+      {promoting ? (
+        <PromoteToGroupDialog
+          colors={colors}
+          sourceBot={promoting.bot}
+          initialTitle={promoting.title}
+          bots={allBots}
+          groups={groups}
+          onClose={() => setPromoting(null)}
+          onSubmit={async ({ name, inviteBotIds, syncSummary }) => {
+            const snapshot = await groupActions.promoteToGroup({
+              sourceBotId: promoting.bot.id,
+              sourceChatId: promoting.chatId,
+              name,
+              inviteBotIds,
+              syncSummary,
+            });
+            selectGroup(snapshot.room.id);
+          }}
+        />
+      ) : null}
+
+      {renamingGroup ? (
+        <RenameDialog
+          colors={colors}
+          title={t("common.rename")}
+          initialValue={renamingGroup.name}
+          placeholder={renamingGroup.name}
+          onClose={() => setRenamingGroup(null)}
+          onSubmit={async (name) => {
+            await groupActions.updateRoom({ roomId: renamingGroup.roomId, name });
+          }}
+        />
+      ) : null}
 
       {archiveUndo ? (
         <View
@@ -1176,9 +1436,10 @@ interface SelectedChatProps {
   onForkedChat?(sourceAgentId: string, newAgentId: string): void;
   onOpenBotChat?(botId: string, chatId: string): void;
   onContinueArchived?(bot: Bot, botHost: BotHost, chatId: string): Promise<void>;
+  onPromoteToGroup?(bot: Bot, chatId: string | null, title: string): void;
 }
 
-function SelectedChat({ colors, bot, library, selection, selectionIdentity, localHost, panelOpen, hostHeader, layout, keyboardOpen, typeVersion, visible, density, enableGenUi, chatTitles, onRenameChat, onOpenInPaseo, onBack, onBotMenu, onTogglePanel, onStarted, onOpenChat, onOpenChatInBots, onForkedChat, onOpenBotChat, onContinueArchived }: SelectedChatProps) {
+function SelectedChat({ colors, bot, library, selection, selectionIdentity, localHost, panelOpen, hostHeader, layout, keyboardOpen, typeVersion, visible, density, enableGenUi, chatTitles, onRenameChat, onOpenInPaseo, onBack, onBotMenu, onTogglePanel, onStarted, onOpenChat, onOpenChatInBots, onForkedChat, onOpenBotChat, onContinueArchived, onPromoteToGroup }: SelectedChatProps) {
   const { t } = useI18n();
   const host = useBotHost(bot.hostId, localHost);
   const chat = useChat(host.api, selection.chatId, host.isLocal);
@@ -1317,6 +1578,22 @@ function SelectedChat({ colors, bot, library, selection, selectionIdentity, loca
       onContinueArchived={
         selection.chatId && host.isLocal && onContinueArchived
           ? () => onContinueArchived(bot, host, selection.chatId!)
+          : undefined
+      }
+      onPromoteToGroup={
+        onPromoteToGroup
+          ? () =>
+              onPromoteToGroup(
+                bot,
+                selection.chatId,
+                resolveChatTitle({
+                  hostKey: host.key,
+                  chatId: selection.chatId,
+                  nativeTitle: chat.agent?.title,
+                  chatTitles,
+                  fallback: "",
+                }),
+              )
           : undefined
       }
     />

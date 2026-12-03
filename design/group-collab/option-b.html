@@ -1,0 +1,784 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Option B · 清透悬浮空间风 — Paseo GroupBots</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet" />
+  <script>
+    tailwind.config = {
+      theme: {
+        extend: {
+          fontFamily: {
+            sans: ['Inter', '-apple-system', 'BlinkMacSystemFont', 'PingFang SC', 'Microsoft YaHei', 'sans-serif'],
+            mono: ['JetBrains Mono', 'ui-monospace', 'SFMono-Regular', 'monospace'],
+          }
+        }
+      }
+    }
+  </script>
+  <style>
+    :root {
+      --canvas: #f2f5f9;
+      --island: #ffffff;
+      --subtle: #f6f8fb;
+      --border: rgba(15, 23, 42, 0.07);
+      --border-strong: rgba(15, 23, 42, 0.12);
+      --ink: #0f172a;
+      --ink-2: #475569;
+      --ink-3: #64748b;
+      --accent: #2563eb;
+    }
+    * { box-sizing: border-box; }
+    body {
+      background: var(--canvas);
+      color: var(--ink);
+      font-feature-settings: "tnum" 1;
+      margin: 0;
+      overflow: hidden;
+    }
+    .island {
+      background: var(--island);
+      border: 1px solid var(--border);
+      box-shadow: 0 8px 24px rgba(15, 23, 42, 0.05), 0 1px 2px rgba(15, 23, 42, 0.04);
+    }
+    .card-soft {
+      background: #ffffff;
+      border: 1px solid var(--border);
+      box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04);
+    }
+    .scroll-thin::-webkit-scrollbar { width: 5px; height: 5px; }
+    .scroll-thin::-webkit-scrollbar-track { background: transparent; }
+    .scroll-thin::-webkit-scrollbar-thumb { background: rgba(15, 23, 42, 0.12); border-radius: 4px; }
+    .ease-ui { transition: background-color 160ms cubic-bezier(0.22,1,0.36,1), border-color 160ms cubic-bezier(0.22,1,0.36,1), color 160ms cubic-bezier(0.22,1,0.36,1), box-shadow 160ms cubic-bezier(0.22,1,0.36,1), transform 160ms cubic-bezier(0.22,1,0.36,1); }
+    button:active { transform: scale(0.98); }
+  </style>
+</head>
+<body class="h-screen w-screen p-3.5 flex gap-3.5 text-[14px] leading-[1.55] antialiased selection:bg-blue-100">
+
+  <!-- 左侧轻盈悬浮导航岛（无传统后台贴边侧栏感） -->
+  <aside class="w-[264px] shrink-0 h-full flex flex-col gap-3">
+    <!-- 顶部品牌与模式胶囊 -->
+    <div class="px-2 pt-1 flex items-center justify-between">
+      <div class="flex items-center gap-2.5">
+        <span class="w-7 h-7 rounded-[9px] bg-[#0f172a] text-white flex items-center justify-center font-mono text-[12px] font-medium shadow-sm">P</span>
+        <span class="font-medium text-[15px] tracking-[-0.01em] text-[#0f172a]">Paseo</span>
+      </div>
+      <a href="./index.html" class="text-[12px] text-[#64748b] hover:text-[#0f172a] ease-ui">返回对比</a>
+    </div>
+
+    <!-- 分段胶囊：空间 / 人才库 -->
+    <div class="p-1 rounded-[12px] bg-[#e6ebf2]/80 grid grid-cols-2 gap-1 text-[12px]">
+      <button id="navTabChats" onclick="switchNavMode('chats')" class="h-8 rounded-[9px] font-medium bg-white text-[#0f172a] shadow-sm ease-ui">协作会话</button>
+      <button id="navTabRoster" onclick="switchNavMode('roster')" class="h-8 rounded-[9px] font-medium text-[#475569] hover:text-[#0f172a] ease-ui">人才库</button>
+    </div>
+
+    <!-- 悬浮会话列表卡片 -->
+    <div class="flex-1 min-h-0 island rounded-[18px] p-2.5 flex flex-col">
+      <div class="px-1.5 pb-2.5 flex items-center justify-between gap-2">
+        <button id="needsYouFilterBtn" onclick="toggleNeedsYouFilter()" class="flex-1 h-8 px-3 rounded-[10px] bg-[#f6f8fb] hover:bg-[#edf2f7] border border-slate-200/80 flex items-center justify-between text-[12px] text-[#475569] ease-ui">
+          <span class="flex items-center gap-1.5 font-medium">
+            <span class="w-2 h-2 rounded-full bg-amber-500"></span>
+            <span>Needs you</span>
+          </span>
+          <span id="needsYouCount" class="font-mono text-[11px] text-amber-700 bg-amber-100 px-1.5 py-0.5 rounded-[6px]">2</span>
+        </button>
+        <button onclick="openUpgradeModal()" title="新建协作群" class="w-8 h-8 rounded-[10px] bg-[#f6f8fb] hover:bg-[#edf2f7] border border-slate-200/80 flex items-center justify-center text-[#475569] hover:text-[#0f172a] ease-ui">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 5v14M5 12h14"/></svg>
+        </button>
+      </div>
+
+      <div id="conversationList" class="flex-1 overflow-y-auto scroll-thin space-y-1 px-0.5"></div>
+
+      <div class="mt-2 pt-2.5 px-2 border-t border-slate-100 flex items-center justify-between text-[12px] text-[#64748b]">
+        <span class="flex items-center gap-1.5">
+          <span class="w-2 h-2 rounded-full bg-emerald-500"></span>
+          <span>全局人才库在线</span>
+        </span>
+        <span class="font-mono text-[11px]">4 Bots</span>
+      </div>
+    </div>
+  </aside>
+
+  <!-- 中央悬浮主画布岛 -->
+  <main class="flex-1 min-w-0 h-full island rounded-[20px] flex flex-col overflow-hidden relative">
+
+    <!-- ===== 视图 1：会话画布 ===== -->
+    <div id="chatWorkspace" class="flex-1 min-h-0 flex flex-col">
+      <!-- 顶部通透协作头 -->
+      <header class="shrink-0 px-6 pt-4 pb-3 border-b border-slate-100 bg-white">
+        <div class="flex items-center justify-between gap-4">
+          <div class="flex items-center gap-3 min-w-0">
+            <div id="headerIcon" class="w-9 h-9 rounded-[11px] bg-blue-50 text-[#2563eb] flex items-center justify-center font-mono text-[15px] font-medium">#</div>
+            <div class="min-w-0">
+              <div class="flex items-center gap-2">
+                <h1 id="activeTitle" class="text-[16px] font-medium text-[#0f172a] truncate">billing-mvp</h1>
+                <span id="activeTypeBadge" class="text-[11px] text-[#475569] bg-slate-100 px-2 py-0.5 rounded-[6px]">协作群</span>
+              </div>
+              <p id="activeSubtitle" class="text-[12px] text-[#64748b] truncate">主控：产品总管 · 3 在席 / 1 休眠</p>
+            </div>
+          </div>
+
+          <div class="flex items-center gap-2 shrink-0">
+            <button id="upgradeGroupBtn" onclick="openUpgradeModal()" class="hidden h-9 px-3.5 rounded-[10px] bg-[#2563eb] hover:bg-[#1d4ed8] text-white text-[12px] font-medium items-center gap-1.5 shadow-sm ease-ui">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M19 8v6M22 11h-6"/></svg>
+              <span>拉人升群</span>
+            </button>
+
+            <button id="threadsIndexBtn" onclick="toggleThreadsPopover()" class="h-9 px-3 rounded-[10px] bg-[#f6f8fb] hover:bg-[#edf2f7] border border-slate-200/80 text-[12px] text-[#334155] flex items-center gap-1.5 ease-ui">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M4 6h16M4 12h10M4 18h14"/></svg>
+              <span>Threads</span>
+              <span id="threadsCountBadge" class="font-mono text-[11px] text-[#2563eb] bg-blue-50 px-1.5 rounded">2</span>
+            </button>
+
+            <button onclick="toggleLibrary()" class="h-9 px-3 rounded-[10px] bg-[#f6f8fb] hover:bg-[#edf2f7] border border-slate-200/80 text-[12px] text-[#334155] flex items-center gap-1.5 ease-ui">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/></svg>
+              <span>Library</span>
+              <span class="font-mono text-[11px] text-[#64748b]">3</span>
+            </button>
+          </div>
+        </div>
+
+        <!-- 悬浮感群成员协作胶囊条 -->
+        <div id="rosterBar" class="mt-3 pt-2.5 border-t border-slate-100 flex items-center justify-between gap-3 flex-wrap">
+          <div id="rosterChips" class="flex items-center gap-2 flex-wrap"></div>
+          <span class="text-[11px] text-[#64748b]">点击成员切换主控 / 休眠 / 转 1v1</span>
+        </div>
+      </header>
+
+      <!-- Threads 快速切回浮层 -->
+      <div id="threadsPopover" class="hidden absolute right-28 top-[64px] z-30 w-80 rounded-[14px] island p-2">
+        <div class="px-2.5 py-1.5 flex items-center justify-between border-b border-slate-100 mb-1">
+          <span class="text-[12px] font-medium text-[#0f172a]">本群 Threads 目录</span>
+          <span class="text-[11px] font-mono text-[#64748b]">独立 Brief</span>
+        </div>
+        <div id="threadsPopoverList" class="space-y-1"></div>
+      </div>
+
+      <!-- 主时间线（高呼吸感留白） -->
+      <div id="messageStream" class="flex-1 overflow-y-auto scroll-thin px-8 py-6 space-y-6 max-w-3xl w-full mx-auto"></div>
+
+      <!-- 底部悬浮输入框 -->
+      <div class="shrink-0 px-8 pb-5 pt-2 max-w-3xl w-full mx-auto relative">
+        <div id="asyncStatusBar" class="mb-2.5 px-3.5 py-2 rounded-[11px] bg-blue-50/70 border border-blue-100 flex items-center justify-between text-[12px]">
+          <div class="flex items-center gap-2 text-[#334155]">
+            <span class="w-2 h-2 rounded-full bg-[#2563eb]"></span>
+            <span><strong class="font-medium text-[#0f172a]">UI/原型设计师</strong> 正在后台 Thread 运行中 · 你可以随时异步插话</span>
+          </div>
+          <button onclick="focusThread('t2')" class="text-[#2563eb] font-medium hover:underline">展开查看</button>
+        </div>
+
+        <!-- @ 触发浮层 -->
+        <div id="mentionMenu" class="hidden absolute bottom-[122px] left-8 z-30 w-72 rounded-[14px] island p-1.5">
+          <div class="px-2.5 py-1 text-[11px] text-[#64748b]">选择 Bot（休眠成员 @ 即唤醒）</div>
+          <div id="mentionOptions" class="space-y-0.5 mt-1"></div>
+        </div>
+
+        <div class="rounded-[16px] bg-[#f8fafc] border border-slate-200/90 focus-within:bg-white focus-within:border-[#2563eb]/50 focus-within:shadow-md ease-ui">
+          <textarea id="composerInput" rows="2" placeholder="输入想法或指令… 键入 @ 可点名成员或唤醒休眠 Bot"
+            class="w-full bg-transparent px-4 pt-3.5 pb-1.5 text-[14px] text-[#0f172a] placeholder-[#94a3b8] resize-none focus:outline-none"></textarea>
+          <div class="px-3.5 pb-3 pt-1 flex items-center justify-between gap-2">
+            <div class="flex items-center gap-2.5">
+              <button onclick="toggleMentionMenu()" class="h-7 px-2.5 rounded-[8px] bg-white hover:bg-slate-50 border border-slate-200 text-[12px] text-[#334155] font-mono ease-ui">@ 成员</button>
+              <span id="composerHint" class="text-[12px] text-[#64748b]">不 @ 默认由主控人 <strong class="font-medium text-[#334155]">产品总管</strong> 回复</span>
+            </div>
+            <button onclick="sendMessage()" class="h-8 px-4 rounded-[10px] bg-[#0f172a] hover:bg-[#1e293b] text-white text-[12px] font-medium ease-ui">发送</button>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- ===== 视图 2：全局人才库视图 ===== -->
+    <div id="rosterWorkspace" class="hidden flex-1 min-h-0 flex-col overflow-y-auto scroll-thin">
+      <div class="max-w-3xl w-full mx-auto px-8 py-7">
+        <div class="flex items-end justify-between pb-5 border-b border-slate-100 mb-6">
+          <div>
+            <h1 class="text-[22px] font-medium tracking-[-0.02em] text-[#0f172a]">全局 Bot 人才库</h1>
+            <p class="text-[13px] text-[#64748b] mt-1">按部门 Sections 分组管理；支持隐藏（不停机）与克隆岗位（不携带旧记忆）。</p>
+          </div>
+          <button onclick="switchNavMode('chats')" class="h-9 px-3.5 rounded-[10px] bg-[#f6f8fb] hover:bg-[#edf2f7] border border-slate-200 text-[12px] text-[#334155] ease-ui">返回协作会话</button>
+        </div>
+        <div id="rosterSections" class="space-y-7"></div>
+      </div>
+    </div>
+  </main>
+
+  <!-- 右侧悬浮 Library 产出物抽屉 -->
+  <aside id="libraryDrawer" class="w-[312px] shrink-0 h-full island rounded-[20px] flex flex-col overflow-hidden">
+    <div class="px-5 py-4 border-b border-slate-100 flex items-center justify-between">
+      <div class="flex items-center gap-2">
+        <span class="text-[14px] font-medium text-[#0f172a]">Library 产出物</span>
+        <span class="font-mono text-[11px] text-[#2563eb] bg-blue-50 px-1.5 py-0.5 rounded-[6px]">3</span>
+      </div>
+      <button onclick="toggleLibrary()" class="w-7 h-7 rounded-[8px] hover:bg-slate-100 flex items-center justify-center text-[#64748b] hover:text-[#0f172a]">✕</button>
+    </div>
+    <div class="px-4 py-2.5 border-b border-slate-100 flex items-center gap-1.5 text-[12px]">
+      <button onclick="filterLibrary('all')" data-lib="all" class="lib-tab px-2.5 py-1 rounded-[8px] bg-[#0f172a] text-white">全部</button>
+      <button onclick="filterLibrary('prd')" data-lib="prd" class="lib-tab px-2.5 py-1 rounded-[8px] text-[#475569] hover:bg-slate-100">PRD</button>
+      <button onclick="filterLibrary('research')" data-lib="research" class="lib-tab px-2.5 py-1 rounded-[8px] text-[#475569] hover:bg-slate-100">调研</button>
+      <button onclick="filterLibrary('proto')" data-lib="proto" class="lib-tab px-2.5 py-1 rounded-[8px] text-[#475569] hover:bg-slate-100">原型</button>
+    </div>
+    <div id="libraryList" class="flex-1 overflow-y-auto scroll-thin p-3.5 space-y-2.5"></div>
+    <div id="libraryPreview" class="hidden border-t border-slate-100 p-4 bg-[#f8fafc]">
+      <div class="flex items-center justify-between mb-1">
+        <span id="libPrevTitle" class="text-[12px] font-medium text-[#0f172a]"></span>
+        <button onclick="document.getElementById('libraryPreview').classList.add('hidden')" class="text-[11px] text-[#64748b] hover:text-[#0f172a]">收起</button>
+      </div>
+      <p id="libPrevBody" class="text-[12px] text-[#475569] leading-relaxed"></p>
+    </div>
+  </aside>
+
+  <!-- 成员快捷浮层 -->
+  <div id="memberPopover" class="hidden fixed z-40 w-60 rounded-[14px] island p-2"></div>
+
+  <!-- 拉人升群浮窗 -->
+  <div id="upgradeModal" class="hidden fixed inset-0 z-50 bg-slate-900/25 backdrop-blur-[2px] flex items-center justify-center p-4">
+    <div class="w-full max-w-md rounded-[20px] island overflow-hidden">
+      <div class="px-6 py-4 border-b border-slate-100 flex items-center justify-between">
+        <div>
+          <h2 class="text-[16px] font-medium text-[#0f172a]">拉人升群 · 智能组局</h2>
+          <p class="text-[12px] text-[#64748b] mt-0.5">保留当前 1v1 语境，勾选或一句话拉齐协作角色</p>
+        </div>
+        <button onclick="closeUpgradeModal()" class="text-[#64748b] hover:text-[#0f172a]">✕</button>
+      </div>
+      <div class="p-6 space-y-4">
+        <div>
+          <label class="block text-[12px] font-medium text-[#334155] mb-1.5">一句话智能组局</label>
+          <input id="smartGroupInput" type="text" placeholder="例：拉调研员和设计师进来，一起定计费页改版"
+            class="w-full h-10 px-3.5 rounded-[10px] bg-[#f8fafc] border border-slate-200 text-[13px] text-[#0f172a] placeholder-[#94a3b8] focus:outline-none focus:bg-white focus:border-[#2563eb]" />
+        </div>
+        <div>
+          <div class="text-[12px] font-medium text-[#334155] mb-2">从人才库勾选成员</div>
+          <div id="upgradeBotChecklist" class="space-y-1.5 max-h-48 overflow-y-auto scroll-thin"></div>
+        </div>
+      </div>
+      <div class="px-6 py-4 border-t border-slate-100 bg-[#f8fafc] flex items-center justify-end gap-2">
+        <button onclick="closeUpgradeModal()" class="h-9 px-3.5 rounded-[10px] border border-slate-200 bg-white text-[12px] text-[#475569] hover:text-[#0f172a]">取消</button>
+        <button onclick="confirmUpgradeGroup()" class="h-9 px-4 rounded-[10px] bg-[#2563eb] hover:bg-[#1d4ed8] text-white text-[12px] font-medium">创建并进入协作群</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Toast -->
+  <div id="toast" class="hidden fixed bottom-6 right-6 z-50 px-4 py-2.5 rounded-[12px] bg-[#0f172a] text-white text-[12px] shadow-lg"></div>
+
+<script>
+const state = {
+  navMode: 'chats',
+  needsYouOnly: false,
+  activeConvId: 'group-billing',
+  libraryOpen: true,
+  libraryFilter: 'all',
+  bots: [
+    { id: 'pm', name: '产品总管', dept: '产品与设计组', role: 'Chief of Staff', short: 'PM', hidden: false },
+    { id: 'research', name: '技术与竞品调研员', dept: '产品与设计组', role: 'Researcher', short: 'RS', hidden: false },
+    { id: 'ui', name: 'UI/原型设计师', dept: '产品与设计组', role: 'UI Prototyper', short: 'UI', hidden: false },
+    { id: 'tech', name: '技术总管', dept: '研发与架构组', role: 'Tech Lead', short: 'TL', hidden: false },
+  ],
+  conversations: [
+    {
+      id: 'group-billing',
+      type: 'group',
+      title: 'billing-mvp',
+      time: '刚刚',
+      needsYou: true,
+      needsReason: '待拍板订阅计费分层',
+      primaryBotId: 'pm',
+      members: [
+        { botId: 'pm', status: 'active' },
+        { botId: 'research', status: 'active' },
+        { botId: 'ui', status: 'active' },
+        { botId: 'tech', status: 'standby' },
+      ],
+      messages: [
+        { id: 'm1', senderType: 'user', senderName: '我', time: '14:20', text: '准备启动 billing-mvp：需要支持个人订阅管理 + 家庭分摊记账。先做一轮竞品定价摸底，再出核心账单流原型，本周内定稿。' },
+        { id: 'm2', senderType: 'bot', botId: 'pm', time: '14:21', text: '收到，已拆解为两条独立工作流并分别派发：\n1. @技术与竞品调研员 梳理主流订阅记账 App 的分层定价与留存钩子；\n2. @UI/原型设计师 基于清透财务流输出首屏与订阅周期原型；\n@技术总管 保持休眠不占上下文，方案定稿后再 @ 唤醒评审数据结构。' }
+      ],
+      threads: [
+        {
+          id: 't1',
+          botId: 'research',
+          title: '竞品定价与订阅分层调研',
+          status: 'done',
+          brief: '独立 Brief 上下文 · 1.8k tokens · 不重读全群历史',
+          summary: '已对比 Bobby、Copilot Money、MoneyWiz 3 款产品，建议采用「基础免费 + Pro 年付 68 元」两档结构。',
+          expanded: false,
+          logs: [
+            { sender: '技术与竞品调研员', time: '14:22', text: '抓取 3 款竞品定价页与差评高频词：82% 抱怨导出受限。' },
+            { sender: '技术与竞品调研员', time: '14:25', text: '已将完整对比矩阵写入 Library《competitor-pricing-matrix.md》，主群仅同步结论。' }
+          ]
+        },
+        {
+          id: 't2',
+          botId: 'ui',
+          title: 'MVP 核心交互原型探索',
+          status: 'running',
+          brief: '独立 Brief 上下文 · 2.4k tokens · 不重读全群历史',
+          summary: '正在生成订阅日历 + 月度固定支出卡片交互稿，等待你确认是否保留家庭分摊快捷入口。',
+          expanded: true,
+          logs: [
+            { sender: 'UI/原型设计师', time: '14:23', text: '采用无侧边栏轻画布结构，首屏突出「本月待扣款」与「未来 7 天提醒」。' },
+            { sender: 'UI/原型设计师', time: '14:27', text: '已生成 checkout-flow-v2.html 初稿并同步至 Library，正在补齐 375px 适配。' }
+          ]
+        }
+      ]
+    },
+    {
+      id: 'dm-pm',
+      type: 'dm',
+      title: '产品总管',
+      botId: 'pm',
+      time: '12 分钟前',
+      needsYou: true,
+      needsReason: '待确认 Q2 里程碑范围',
+      handoffNote: null,
+      messages: [
+        { id: 'd1', senderType: 'bot', botId: 'pm', time: '14:05', text: '「家庭分摊记账」放进 MVP 第一版会多 4 天工期。建议先做个人订阅 + 导出，第二版再上多人分摊，你看是否收敛？' },
+        { id: 'd2', senderType: 'user', senderName: '我', time: '14:08', text: '我想先听听调研员和设计师的意见，直接拉他们进来一起定。' }
+      ],
+      threads: []
+    },
+    {
+      id: 'group-release',
+      type: 'group',
+      title: 'release-v2',
+      time: '昨天',
+      needsYou: false,
+      primaryBotId: 'tech',
+      members: [{ botId: 'tech', status: 'active' }, { botId: 'pm', status: 'standby' }],
+      messages: [{ id: 'r1', senderType: 'bot', botId: 'tech', time: '昨天 19:40', text: 'v2.1 灰度稳定，错误率 0.02%，明日上午 10:00 全量切流。' }],
+      threads: []
+    },
+    {
+      id: 'dm-ui',
+      type: 'dm',
+      title: 'UI/原型设计师',
+      botId: 'ui',
+      time: '昨天',
+      needsYou: false,
+      handoffNote: null,
+      messages: [{ id: 'u1', senderType: 'bot', botId: 'ui', time: '昨天 16:12', text: '已完成 3 套模型选择器小样，随时可预览。' }],
+      threads: []
+    }
+  ],
+  library: [
+    { id: 'l1', type: 'prd', title: 'billing-mvp-prd-v1.md', author: '产品总管', updated: '14:21', desc: '核心用户故事、订阅周期状态机与 MVP 验收标准。' },
+    { id: 'l2', type: 'research', title: 'competitor-pricing-matrix.md', author: '技术与竞品调研员', updated: '14:25', desc: '3 款主流竞品定价档位与差评归因矩阵。' },
+    { id: 'l3', type: 'proto', title: 'checkout-flow-v2.html', author: 'UI/原型设计师', updated: '14:27', desc: '可运行高保真交互原型，覆盖订阅卡片与续费提醒。' }
+  ]
+};
+
+const getBot = id => state.bots.find(b => b.id === id) || state.bots[0];
+const getActiveConv = () => state.conversations.find(c => c.id === state.activeConvId);
+
+function showToast(msg) {
+  const el = document.getElementById('toast');
+  el.textContent = msg;
+  el.classList.remove('hidden');
+  clearTimeout(window._t);
+  window._t = setTimeout(() => el.classList.add('hidden'), 2600);
+}
+
+function renderSidebar() {
+  const list = document.getElementById('conversationList');
+  document.getElementById('needsYouCount').textContent = state.conversations.filter(c => c.needsYou).length;
+  const fBtn = document.getElementById('needsYouFilterBtn');
+  fBtn.className = state.needsYouOnly
+    ? 'flex-1 h-8 px-3 rounded-[10px] bg-amber-50 border border-amber-300/80 flex items-center justify-between text-[12px] text-amber-800 ease-ui'
+    : 'flex-1 h-8 px-3 rounded-[10px] bg-[#f6f8fb] hover:bg-[#edf2f7] border border-slate-200/80 flex items-center justify-between text-[12px] text-[#475569] ease-ui';
+
+  const items = state.conversations.filter(c => !state.needsYouOnly || c.needsYou);
+  list.innerHTML = items.map(c => {
+    const active = c.id === state.activeConvId && state.navMode === 'chats';
+    const sub = c.needsYou ? c.needsReason : (c.type === 'group' ? `${c.members.length} 位成员` : '1v1 私聊');
+    return `
+      <button onclick="selectConversation('${c.id}')" class="w-full text-left px-2.5 py-2.5 rounded-[12px] ease-ui flex items-start gap-2.5 ${active ? 'bg-[#edf3ff] text-[#0f172a]' : 'hover:bg-[#f6f8fb] text-[#475569]'}">
+        <span class="w-7 h-7 rounded-[9px] shrink-0 flex items-center justify-center font-mono text-[12px] ${c.type === 'group' ? (active ? 'bg-[#2563eb] text-white' : 'bg-blue-50 text-[#2563eb]') : 'bg-slate-100 text-[#475569]'}">${c.type === 'group' ? '#' : '@'}</span>
+        <div class="min-w-0 flex-1">
+          <div class="flex items-center justify-between gap-1.5">
+            <span class="text-[13px] font-medium truncate text-[#0f172a]">${c.title}</span>
+            <span class="text-[11px] font-mono text-[#94a3b8] shrink-0">${c.time}</span>
+          </div>
+          <div class="flex items-center justify-between gap-1 mt-0.5">
+            <span class="text-[12px] truncate ${c.needsYou ? 'text-amber-700' : 'text-[#64748b]'}">${sub}</span>
+            ${c.needsYou ? '<span class="w-1.5 h-1.5 rounded-full bg-amber-500 shrink-0"></span>' : ''}
+          </div>
+        </div>
+      </button>
+    `;
+  }).join('');
+}
+
+function renderHeaderAndRoster() {
+  const conv = getActiveConv();
+  const isGroup = conv.type === 'group';
+  document.getElementById('headerIcon').textContent = isGroup ? '#' : '@';
+  document.getElementById('activeTitle').textContent = conv.title;
+  document.getElementById('activeTypeBadge').textContent = isGroup ? '协作群' : '1v1 私聊';
+
+  const upgradeBtn = document.getElementById('upgradeGroupBtn');
+  const threadsBtn = document.getElementById('threadsIndexBtn');
+  const rosterBar = document.getElementById('rosterBar');
+  const asyncBar = document.getElementById('asyncStatusBar');
+
+  if (isGroup) {
+    upgradeBtn.classList.add('hidden'); upgradeBtn.classList.remove('flex');
+    threadsBtn.classList.remove('hidden'); rosterBar.classList.remove('hidden');
+    const primary = getBot(conv.primaryBotId);
+    const activeN = conv.members.filter(m => m.status === 'active').length;
+    document.getElementById('activeSubtitle').textContent = `主控：${primary.name} · ${activeN} 在席 / ${conv.members.length - activeN} 休眠`;
+    document.getElementById('composerHint').innerHTML = `不 @ 默认由主控人 <strong class="font-medium text-[#334155]">${primary.name}</strong> 回复`;
+    document.getElementById('threadsCountBadge').textContent = conv.threads.length;
+    asyncBar.classList.toggle('hidden', !conv.threads.some(t => t.status === 'running'));
+
+    document.getElementById('rosterChips').innerHTML = conv.members.map(m => {
+      const bot = getBot(m.botId);
+      const isPrimary = conv.primaryBotId === m.botId;
+      const isStandby = m.status === 'standby';
+      return `
+        <button onclick="openMemberPopover(event, '${m.botId}')" class="h-8 px-3 rounded-[999px] border text-[12px] flex items-center gap-1.5 ease-ui ${
+          isPrimary
+            ? 'border-blue-200 bg-blue-50/80 text-[#1e40af]'
+            : isStandby
+              ? 'border-slate-200/80 bg-slate-50 text-[#94a3b8] hover:text-[#475569]'
+              : 'border-slate-200/80 bg-white text-[#334155] hover:bg-slate-50'
+        }">
+          <span class="w-1.5 h-1.5 rounded-full ${isStandby ? 'bg-slate-300' : 'bg-emerald-500'}"></span>
+          <span class="font-medium">${bot.name}</span>
+          <span class="text-[11px] opacity-70">${bot.dept.replace('组','')}</span>
+          ${isPrimary ? '<span class="text-[10px] bg-[#2563eb] text-white px-1.5 py-0.2 rounded-full">主控</span>' : ''}
+          ${isStandby ? '<span class="text-[10px]">休眠</span>' : ''}
+        </button>
+      `;
+    }).join('');
+  } else {
+    upgradeBtn.classList.remove('hidden'); upgradeBtn.classList.add('flex');
+    threadsBtn.classList.add('hidden'); rosterBar.classList.add('hidden'); asyncBar.classList.add('hidden');
+    const bot = getBot(conv.botId);
+    document.getElementById('activeSubtitle').textContent = `${bot.dept} · ${bot.role} · 1v1 深度私聊`;
+    document.getElementById('composerHint').innerHTML = `直接与 <strong class="font-medium text-[#334155]">${bot.name}</strong> 对话，可随时点击右上角「拉人升群」`;
+  }
+}
+
+function renderMessages() {
+  const conv = getActiveConv();
+  const stream = document.getElementById('messageStream');
+  let html = '';
+
+  if (conv.type === 'dm' && conv.handoffNote) {
+    html += `
+      <div class="rounded-[14px] bg-blue-50/70 border border-blue-200/70 px-4 py-3 flex items-start justify-between gap-3">
+        <div>
+          <div class="text-[12px] font-medium text-[#1d4ed8]">已带入群聊末段摘要进入 1v1 私聊</div>
+          <p class="text-[12px] text-[#475569] mt-1">${conv.handoffNote}</p>
+        </div>
+        <button onclick="selectConversation('group-billing')" class="text-[12px] text-[#2563eb] hover:underline shrink-0">回到原群</button>
+      </div>
+    `;
+  }
+
+  conv.messages.forEach(m => {
+    const isUser = m.senderType === 'user';
+    const bot = isUser ? null : getBot(m.botId);
+    html += `
+      <div class="flex items-start gap-3.5 group">
+        <div class="w-9 h-9 rounded-[11px] shrink-0 flex items-center justify-center font-mono text-[11px] font-medium ${isUser ? 'bg-[#0f172a] text-white' : 'bg-blue-50 text-[#2563eb]'}">${isUser ? 'ME' : bot.short}</div>
+        <div class="min-w-0 flex-1">
+          <div class="flex items-center gap-2">
+            <span class="text-[13px] font-medium text-[#0f172a]">${isUser ? '我' : bot.name}</span>
+            ${!isUser ? `<span class="text-[11px] text-[#64748b]">${bot.dept}</span>` : ''}
+            <span class="text-[11px] font-mono text-[#94a3b8]">${m.time}</span>
+            ${!isUser && conv.type === 'group' ? `<button onclick="continueInDM('${bot.id}')" class="opacity-0 group-hover:opacity-100 ml-auto text-[11px] text-[#2563eb] hover:underline ease-ui">带摘要转 1v1 →</button>` : ''}
+          </div>
+          <div class="mt-1.5 text-[14px] text-[#1e293b] whitespace-pre-line leading-[1.65]">${m.text}</div>
+        </div>
+      </div>
+    `;
+  });
+
+  if (conv.type === 'group' && conv.threads.length) {
+    html += `<div class="space-y-3 pt-1">`;
+    conv.threads.forEach(t => {
+      const bot = getBot(t.botId);
+      const isRun = t.status === 'running';
+      html += `
+        <div id="thread-${t.id}" class="rounded-[16px] card-soft overflow-hidden ${isRun ? 'border-blue-200/90' : ''}">
+          <button onclick="toggleThread('${t.id}')" class="w-full px-4 py-3.5 text-left flex items-start justify-between gap-3 hover:bg-[#f8fafc] ease-ui">
+            <div class="min-w-0 flex-1">
+              <div class="flex items-center gap-2 flex-wrap">
+                <span class="font-mono text-[11px] px-2 py-0.5 rounded-[6px] bg-slate-100 text-[#334155]">${bot.short}</span>
+                <span class="text-[14px] font-medium text-[#0f172a]">${t.title}</span>
+                <span class="text-[11px] px-2 py-0.5 rounded-full ${isRun ? 'bg-blue-50 text-[#2563eb]' : 'bg-emerald-50 text-emerald-700'}">${isRun ? '后台运行中' : '已完成'}</span>
+              </div>
+              <p class="text-[13px] text-[#475569] mt-1.5 leading-relaxed">${t.summary}</p>
+              <div class="mt-2 text-[11px] font-mono text-[#64748b]">${t.brief} · ${t.logs.length} 条记录</div>
+            </div>
+            <span class="text-[12px] text-[#2563eb] shrink-0 mt-0.5">${t.expanded ? '收起' : '展开过程'}</span>
+          </button>
+          ${t.expanded ? `
+            <div class="border-t border-slate-100 bg-[#f8fafc] px-4 py-3.5 space-y-2.5">
+              ${t.logs.map(l => `
+                <div class="text-[12px] flex items-start gap-2.5">
+                  <span class="font-mono text-[#94a3b8] shrink-0">${l.time}</span>
+                  <div><span class="text-[#0f172a] font-medium mr-1.5">${l.sender}</span><span class="text-[#475569]">${l.text}</span></div>
+                </div>
+              `).join('')}
+              <div class="pt-2 flex items-center gap-2">
+                <input id="threadInput-${t.id}" type="text" placeholder="在当前 Thread 内直接插话纠偏（不污染主群）…"
+                  onkeydown="if(event.key==='Enter') sendThreadReply('${t.id}')"
+                  class="flex-1 h-9 px-3 rounded-[10px] bg-white border border-slate-200 text-[12px] text-[#0f172a] placeholder-[#94a3b8] focus:outline-none focus:border-[#2563eb]" />
+                <button onclick="sendThreadReply('${t.id}')" class="h-9 px-3.5 rounded-[10px] bg-[#0f172a] text-white text-[12px]">插话</button>
+              </div>
+            </div>
+          ` : ''}
+        </div>
+      `;
+    });
+    html += `</div>`;
+  }
+  stream.innerHTML = html;
+  renderThreadsPopover();
+}
+
+function renderThreadsPopover() {
+  const conv = getActiveConv();
+  const box = document.getElementById('threadsPopoverList');
+  if (!conv.threads?.length) { box.innerHTML = `<div class="px-2.5 py-3 text-[12px] text-[#64748b]">暂无工作线程</div>`; return; }
+  box.innerHTML = conv.threads.map(t => `
+    <button onclick="focusThread('${t.id}')" class="w-full text-left px-2.5 py-2 rounded-[10px] hover:bg-[#f6f8fb] ease-ui">
+      <div class="flex items-center justify-between gap-2">
+        <span class="text-[12px] font-medium text-[#0f172a] truncate">${t.title}</span>
+        <span class="text-[10px] ${t.status === 'running' ? 'text-[#2563eb]' : 'text-emerald-600'}">${t.status === 'running' ? '运行中' : '已完成'}</span>
+      </div>
+      <div class="text-[11px] text-[#64748b] mt-0.5">${getBot(t.botId).name} · ${t.logs.length} 条记录</div>
+    </button>
+  `).join('');
+}
+
+function renderLibrary() {
+  document.getElementById('libraryDrawer').classList.toggle('hidden', !state.libraryOpen);
+  const items = state.library.filter(i => state.libraryFilter === 'all' || i.type === state.libraryFilter);
+  const labels = { prd: 'PRD', research: '调研', proto: '原型' };
+  document.getElementById('libraryList').innerHTML = items.map(item => `
+    <button onclick="previewArtifact('${item.id}')" class="w-full text-left p-3.5 rounded-[14px] bg-[#f8fafc] hover:bg-[#f1f5f9] border border-slate-200/70 ease-ui">
+      <div class="flex items-center justify-between gap-2">
+        <span class="font-mono text-[10px] px-2 py-0.5 rounded-[6px] bg-white border border-slate-200 text-[#475569]">${labels[item.type]}</span>
+        <span class="font-mono text-[11px] text-[#94a3b8]">${item.updated}</span>
+      </div>
+      <div class="text-[13px] font-medium text-[#0f172a] mt-2 truncate">${item.title}</div>
+      <div class="text-[12px] text-[#475569] mt-1">${item.desc}</div>
+      <div class="text-[11px] text-[#64748b] mt-2">来自 ${item.author}</div>
+    </button>
+  `).join('');
+}
+
+function renderRosterView() {
+  const depts = [...new Set(state.bots.map(b => b.dept))];
+  document.getElementById('rosterSections').innerHTML = depts.map(dept => {
+    const members = state.bots.filter(b => b.dept === dept);
+    return `
+      <section>
+        <div class="flex items-center justify-between mb-3">
+          <h2 class="text-[13px] font-medium text-[#475569]">${dept}</h2>
+          <span class="font-mono text-[11px] text-[#94a3b8]">${members.length} 个岗位</span>
+        </div>
+        <div class="grid grid-cols-1 md:grid-cols-2 gap-3.5">
+          ${members.map(b => `
+            <div class="p-4 rounded-[16px] card-soft flex flex-col justify-between gap-3 ${b.hidden ? 'opacity-60' : ''}">
+              <div class="flex items-center gap-3">
+                <span class="w-10 h-10 rounded-[11px] bg-blue-50 text-[#2563eb] flex items-center justify-center font-mono text-[12px] font-medium">${b.short}</span>
+                <div>
+                  <div class="flex items-center gap-2">
+                    <span class="text-[14px] font-medium text-[#0f172a]">${b.name}</span>
+                    ${b.hidden ? '<span class="text-[10px] px-1.5 py-0.5 rounded bg-slate-100 text-[#64748b]">已隐藏·不停机</span>' : ''}
+                  </div>
+                  <div class="text-[12px] text-[#64748b]">${b.role}</div>
+                </div>
+              </div>
+              <div class="flex items-center gap-2 pt-2.5 border-t border-slate-100">
+                <button onclick="continueInDM('${b.id}')" class="h-8 px-3 rounded-[9px] bg-[#0f172a] text-white text-[12px]">1v1 私聊</button>
+                <button onclick="cloneBot('${b.id}')" class="h-8 px-3 rounded-[9px] bg-[#f6f8fb] hover:bg-slate-100 border border-slate-200 text-[12px] text-[#334155]">克隆岗位（无旧记忆）</button>
+                <button onclick="toggleHideBot('${b.id}')" class="ml-auto h-8 px-2.5 rounded-[9px] text-[12px] text-[#64748b] hover:text-[#0f172a]">${b.hidden ? '恢复显示' : '隐藏'}</button>
+              </div>
+            </div>
+          `).join('')}
+        </div>
+      </section>
+    `;
+  }).join('');
+}
+
+function switchNavMode(mode) {
+  state.navMode = mode;
+  document.getElementById('navTabChats').className = mode === 'chats' ? 'h-8 rounded-[9px] font-medium bg-white text-[#0f172a] shadow-sm ease-ui' : 'h-8 rounded-[9px] font-medium text-[#475569] hover:text-[#0f172a] ease-ui';
+  document.getElementById('navTabRoster').className = mode === 'roster' ? 'h-8 rounded-[9px] font-medium bg-white text-[#0f172a] shadow-sm ease-ui' : 'h-8 rounded-[9px] font-medium text-[#475569] hover:text-[#0f172a] ease-ui';
+  document.getElementById('chatWorkspace').classList.toggle('hidden', mode !== 'chats');
+  document.getElementById('rosterWorkspace').classList.toggle('hidden', mode !== 'roster');
+  document.getElementById('rosterWorkspace').classList.toggle('flex', mode === 'roster');
+  if (mode === 'roster') renderRosterView();
+  renderSidebar();
+}
+
+function selectConversation(id) {
+  state.activeConvId = id; state.navMode = 'chats';
+  document.getElementById('chatWorkspace').classList.remove('hidden');
+  document.getElementById('rosterWorkspace').classList.add('hidden');
+  document.getElementById('threadsPopover').classList.add('hidden');
+  closeMemberPopover(); renderAll();
+}
+
+function toggleNeedsYouFilter() { state.needsYouOnly = !state.needsYouOnly; renderSidebar(); }
+function toggleThread(tid) { const t = getActiveConv().threads.find(x => x.id === tid); if (t) { t.expanded = !t.expanded; renderMessages(); } }
+function focusThread(tid) {
+  const t = getActiveConv().threads.find(x => x.id === tid);
+  if (t) { t.expanded = true; document.getElementById('threadsPopover').classList.add('hidden'); renderMessages(); setTimeout(() => document.getElementById('thread-' + tid)?.scrollIntoView({ behavior: 'smooth', block: 'center' }), 40); }
+}
+function sendThreadReply(tid) {
+  const input = document.getElementById('threadInput-' + tid); const val = input?.value.trim(); if (!val) return;
+  const t = getActiveConv().threads.find(x => x.id === tid);
+  t.logs.push({ sender: '我（插话纠偏）', time: '刚刚', text: val });
+  t.logs.push({ sender: getBot(t.botId).name, time: '刚刚', text: '收到纠偏，已更新本 Thread 方案，主群保持清爽。' });
+  renderMessages(); showToast('已在 Thread 内同步纠偏');
+}
+function toggleThreadsPopover() { document.getElementById('threadsPopover').classList.toggle('hidden'); }
+function toggleLibrary() { state.libraryOpen = !state.libraryOpen; renderLibrary(); }
+function filterLibrary(type) {
+  state.libraryFilter = type;
+  document.querySelectorAll('.lib-tab').forEach(btn => {
+    btn.className = btn.dataset.lib === type ? 'lib-tab px-2.5 py-1 rounded-[8px] bg-[#0f172a] text-white' : 'lib-tab px-2.5 py-1 rounded-[8px] text-[#475569] hover:bg-slate-100';
+  });
+  renderLibrary();
+}
+function previewArtifact(id) {
+  const item = state.library.find(x => x.id === id); if (!item) return;
+  document.getElementById('libPrevTitle').textContent = item.title;
+  document.getElementById('libPrevBody').textContent = `${item.desc}（同步于 ${item.updated} · ${item.author}）`;
+  document.getElementById('libraryPreview').classList.remove('hidden');
+}
+
+function openMemberPopover(e, botId) {
+  e.stopPropagation();
+  const conv = getActiveConv(), m = conv.members.find(x => x.botId === botId), bot = getBot(botId);
+  const pop = document.getElementById('memberPopover'), rect = e.currentTarget.getBoundingClientRect();
+  pop.style.left = Math.min(rect.left, window.innerWidth - 260) + 'px';
+  pop.style.top = (rect.bottom + 8) + 'px';
+  pop.innerHTML = `
+    <div class="px-2.5 py-1.5 border-b border-slate-100 mb-1">
+      <div class="text-[13px] font-medium text-[#0f172a]">${bot.name}</div>
+      <div class="text-[11px] text-[#64748b]">${bot.dept} · ${m.status === 'active' ? '在席' : '休眠（@ 即唤醒）'}</div>
+    </div>
+    <button onclick="setPrimaryBot('${botId}')" class="w-full text-left px-2.5 py-1.5 rounded-[8px] hover:bg-slate-100 text-[12px] text-[#0f172a]">设为主控人（Primary）</button>
+    <button onclick="toggleMemberStatus('${botId}')" class="w-full text-left px-2.5 py-1.5 rounded-[8px] hover:bg-slate-100 text-[12px] text-[#475569]">${m.status === 'active' ? '切换为休眠（不吃上下文）' : '立即唤醒为在席'}</button>
+    <button onclick="continueInDM('${botId}')" class="w-full text-left px-2.5 py-1.5 rounded-[8px] hover:bg-blue-50 text-[12px] text-[#2563eb] font-medium">带摘要转 1v1 私聊</button>
+  `;
+  pop.classList.remove('hidden');
+}
+function closeMemberPopover() { document.getElementById('memberPopover').classList.add('hidden'); }
+function setPrimaryBot(botId) {
+  const conv = getActiveConv(); conv.primaryBotId = botId;
+  const m = conv.members.find(x => x.botId === botId); if (m) m.status = 'active';
+  closeMemberPopover(); renderHeaderAndRoster(); showToast(`已将 ${getBot(botId).name} 设为主控人`);
+}
+function toggleMemberStatus(botId) {
+  const conv = getActiveConv(), m = conv.members.find(x => x.botId === botId);
+  if (conv.primaryBotId === botId && m.status === 'active') { showToast('主控人不能直接休眠，请先更换主控'); closeMemberPopover(); return; }
+  m.status = m.status === 'active' ? 'standby' : 'active';
+  closeMemberPopover(); renderHeaderAndRoster(); showToast(`${getBot(botId).name} 已切换为${m.status === 'active' ? '在席' : '休眠'}`);
+}
+function continueInDM(botId) {
+  closeMemberPopover(); const bot = getBot(botId);
+  let dm = state.conversations.find(c => c.type === 'dm' && c.botId === botId);
+  const summary = `来自 #billing-mvp 的末段摘要：两档定价已确认，正在收敛家庭分摊入口与 375px 原型适配。`;
+  if (!dm) {
+    dm = { id: 'dm-' + botId, type: 'dm', title: bot.name, botId, time: '刚刚', needsYou: false, handoffNote: summary, messages: [{ id: 'i-' + Date.now(), senderType: 'bot', botId, time: '刚刚', text: '已带入群聊末段摘要，我们可以直接在这里单聊细化。' }], threads: [] };
+    state.conversations.unshift(dm);
+  } else { dm.handoffNote = summary; dm.time = '刚刚'; }
+  selectConversation(dm.id); showToast(`已带入摘要进入与 ${bot.name} 的 1v1`);
+}
+
+function toggleMentionMenu(force) {
+  const menu = document.getElementById('mentionMenu'), conv = getActiveConv();
+  const members = conv.type === 'group' ? conv.members : [{ botId: conv.botId, status: 'active' }];
+  document.getElementById('mentionOptions').innerHTML = members.map(m => {
+    const bot = getBot(m.botId);
+    return `<button onclick="insertMention('${bot.name}', '${m.botId}')" class="w-full text-left px-2.5 py-1.5 rounded-[8px] hover:bg-slate-100 flex items-center justify-between text-[12px]">
+      <span class="font-medium text-[#0f172a]">@${bot.name}</span>
+      <span class="text-[10px] ${m.status === 'standby' ? 'text-amber-600' : 'text-emerald-600'}">${m.status === 'standby' ? '休眠·唤醒' : '在席'}</span>
+    </button>`;
+  }).join('');
+  if (force === true) menu.classList.remove('hidden'); else if (force === false) menu.classList.add('hidden'); else menu.classList.toggle('hidden');
+}
+function insertMention(name, botId) {
+  const input = document.getElementById('composerInput');
+  input.value = (input.value.endsWith('@') ? input.value.slice(0, -1) : input.value) + `@${name} `;
+  input.focus(); toggleMentionMenu(false);
+  const conv = getActiveConv();
+  if (conv.type === 'group') {
+    const m = conv.members.find(x => x.botId === botId);
+    if (m && m.status === 'standby') { m.status = 'active'; renderHeaderAndRoster(); showToast(`已唤醒休眠成员 ${name}`); }
+  }
+}
+function sendMessage() {
+  const input = document.getElementById('composerInput'), text = input.value.trim(); if (!text) return;
+  const conv = getActiveConv();
+  conv.messages.push({ id: 'u-' + Date.now(), senderType: 'user', senderName: '我', time: '刚刚', text });
+  input.value = ''; conv.time = '刚刚';
+  let responderId = conv.type === 'group' ? conv.primaryBotId : conv.botId;
+  const mentioned = state.bots.find(b => text.includes('@' + b.name));
+  if (mentioned) { responderId = mentioned.id; if (conv.type === 'group') { const m = conv.members.find(x => x.botId === mentioned.id); if (m) m.status = 'active'; } }
+  const r = getBot(responderId);
+  conv.messages.push({ id: 'b-' + Date.now(), senderType: 'bot', botId: responderId, time: '刚刚', text: mentioned ? `收到，${r.name} 已响应你的 @ 指令，正在异步处理。` : `收到（主控 ${r.name} 收口），已记录你的最新指令，后台 Thread 继续运行。` });
+  renderAll(); const s = document.getElementById('messageStream'); s.scrollTop = s.scrollHeight;
+}
+function openUpgradeModal() {
+  const conv = getActiveConv();
+  document.getElementById('smartGroupInput').value = conv.type === 'dm' ? '把调研员和设计师拉进来，一起定家庭分摊范围' : '';
+  document.getElementById('upgradeBotChecklist').innerHTML = state.bots.map(b => `
+    <label class="flex items-center justify-between px-3 py-2 rounded-[10px] bg-[#f8fafc] border border-slate-200/80 cursor-pointer hover:bg-slate-50">
+      <div class="flex items-center gap-2.5">
+        <input type="checkbox" value="${b.id}" ${b.id !== 'tech' ? 'checked' : ''} class="accent-[#2563eb]" />
+        <div><div class="text-[13px] font-medium text-[#0f172a]">${b.name}</div><div class="text-[11px] text-[#64748b]">${b.dept}</div></div>
+      </div>
+      <span class="font-mono text-[10px] text-[#94a3b8]">${b.short}</span>
+    </label>
+  `).join('');
+  document.getElementById('upgradeModal').classList.remove('hidden');
+}
+function closeUpgradeModal() { document.getElementById('upgradeModal').classList.add('hidden'); }
+function confirmUpgradeGroup() {
+  const checked = [...document.querySelectorAll('#upgradeBotChecklist input:checked')].map(el => el.value);
+  if (checked.length < 2) { showToast('请至少选择 2 位 Bot'); return; }
+  const prompt = document.getElementById('smartGroupInput').value.trim() || '新建多 Bot 协作群';
+  const id = 'group-' + Date.now();
+  state.conversations.unshift({
+    id, type: 'group', title: 'family-split-scope', time: '刚刚', needsYou: false, primaryBotId: checked[0],
+    members: checked.map((botId, i) => ({ botId, status: i < 3 ? 'active' : 'standby' })),
+    messages: [
+      { id: 'n1', senderType: 'user', senderName: '我', time: '刚刚', text: prompt },
+      { id: 'n2', senderType: 'bot', botId: checked[0], time: '刚刚', text: `已平滑升群，拉入 ${checked.map(i => getBot(i).name).join('、')} 并同步 1v1 讨论背景。` }
+    ],
+    threads: []
+  });
+  closeUpgradeModal(); selectConversation(id); showToast('已平滑升群 #family-split-scope');
+}
+function toggleHideBot(botId) { const b = getBot(botId); b.hidden = !b.hidden; renderRosterView(); showToast(b.hidden ? `${b.name} 已隐藏（不停机）` : `${b.name} 已恢复显示`); }
+function cloneBot(botId) {
+  const b = getBot(botId);
+  state.bots.push({ id: b.id + '-c-' + Date.now().toString().slice(-3), name: `${b.name} · 副本`, dept: b.dept, role: `${b.role} (Clean Memory)`, short: b.short, hidden: false });
+  renderRosterView(); showToast(`已克隆「${b.name} · 副本」（无旧记忆）`);
+}
+function renderAll() { renderSidebar(); renderHeaderAndRoster(); renderMessages(); renderLibrary(); }
+
+document.getElementById('composerInput').addEventListener('input', e => { if (e.target.value.endsWith('@')) toggleMentionMenu(true); });
+document.getElementById('composerInput').addEventListener('keydown', e => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); sendMessage(); } });
+document.addEventListener('click', e => {
+  if (!e.target.closest('#memberPopover')) closeMemberPopover();
+  if (!e.target.closest('#threadsPopover') && !e.target.closest('#threadsIndexBtn')) document.getElementById('threadsPopover').classList.add('hidden');
+});
+renderAll();
+</script>
+</body>
+</html>

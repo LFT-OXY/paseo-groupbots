@@ -78,6 +78,12 @@ export class InteractionStore {
     return records;
   }
 
+  /** 只返回指定群内 Agent 尚待用户作答的卡片 ID。 */
+  async pendingIds(agentIds: ReadonlySet<string>): Promise<string[]> {
+    if (!agentIds.size) return [];
+    return (await this.records()).filter(card => card.status === "pending" && agentIds.has(card.agentId)).map(card => card.id);
+  }
+
   /** Deleted bots cannot receive a response; do not let their pending cards exhaust retention. */
   async pruneDeletedBots(botIds: ReadonlySet<string>): Promise<void> {
     await this.exclusive(`create:${this.directory()}`, async () => {

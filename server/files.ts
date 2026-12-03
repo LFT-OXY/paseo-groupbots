@@ -8,10 +8,10 @@ export function missingFile(error: unknown): boolean {
 }
 
 /** A bounded, regular-file read. Never follows a file's symbolic link. */
-export async function readRegularText(path: string, limit: number): Promise<string | null> {
+export async function readRegularText(path: string, limit: number, truncate = false): Promise<string | null> {
   let file;
   try {
-    file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW);
+    file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | (truncate ? constants.O_NONBLOCK : 0));
   } catch (error) {
     if (missingFile(error)) return null;
     throw error;
@@ -19,7 +19,7 @@ export async function readRegularText(path: string, limit: number): Promise<stri
   try {
     const info = await file.stat();
     if (!info.isFile()) throw new Error(`Not a regular file: ${path}`);
-    if (info.size > limit) throw new Error(`File exceeds the ${Math.round(limit / 1024)} KB limit: ${path}`);
+    if (!truncate && info.size > limit) throw new Error(`File exceeds the ${Math.round(limit / 1024)} KB limit: ${path}`);
     // The file may grow after stat. Read at most limit + 1 bytes even then.
     const buffer = Buffer.alloc(Math.min(info.size + 1, limit + 1));
     let offset = 0;
@@ -28,8 +28,8 @@ export async function readRegularText(path: string, limit: number): Promise<stri
       if (!bytesRead) break;
       offset += bytesRead;
     }
-    if (offset > limit || offset > info.size) throw new Error(`File changed while it was being read: ${path}`);
-    return buffer.subarray(0, offset).toString("utf8");
+    if (!truncate && (offset > limit || offset > info.size)) throw new Error(`File changed while it was being read: ${path}`);
+    return buffer.subarray(0, truncate ? Math.min(offset, limit) : offset).toString("utf8");
   } finally {
     await file.close();
   }
