@@ -1,8 +1,10 @@
 import { useSyncExternalStore } from "react";
+import type { ComposerAttachment } from "../../shared/attachments";
 
 export interface GroupDraft {
   text: string;
   mentions: string[];
+  attachments: ComposerAttachment[];
   sending: boolean;
   menuOpen: boolean;
 }
@@ -11,11 +13,11 @@ export function groupDraftKey(hostId: string, roomId: string): string {
   return JSON.stringify([hostId, roomId]);
 }
 
-/** 草稿与请求状态按宿主和群隔离；晚到失败仅恢复原群，且不覆盖发送后新输入。 */
+/** 草稿与请求状态按宿主和群隔离；晚到失败仅恢复原群，且不覆盖发送后新输入与新附件。 */
 export class GroupDraftStore {
   private drafts = new Map<string, GroupDraft>();
   private listeners = new Set<() => void>();
-  private empty: GroupDraft = { text: "", mentions: [], sending: false, menuOpen: false };
+  private empty: GroupDraft = { text: "", mentions: [], attachments: [], sending: false, menuOpen: false };
   read = (key: string): GroupDraft => this.drafts.get(key) ?? this.empty;
   subscribe = (listener: () => void) => {
     this.listeners.add(listener);
@@ -27,15 +29,22 @@ export class GroupDraftStore {
   }
   async send(key: string, dispatch: (draft: GroupDraft) => Promise<void>): Promise<void> {
     const sent = this.read(key);
-    if (sent.sending || !sent.text.trim()) return;
-    this.patch(key, { text: "", mentions: [], menuOpen: false, sending: true });
+    if (sent.sending || (!sent.text.trim() && sent.attachments.length === 0)) return;
+    this.patch(key, { text: "", mentions: [], attachments: [], menuOpen: false, sending: true });
     try {
       await dispatch(sent);
     } catch (error) {
       const next = this.read(key);
+      const sentIds = new Set(sent.attachments.map((att) => att.id));
+      const mergedText = !next.text.trim()
+        ? sent.text
+        : !sent.text.trim()
+          ? next.text
+          : `${sent.text}\n${next.text}`;
       this.patch(key, {
-        text: next.text ? `${sent.text}\n${next.text}` : sent.text,
+        text: mergedText,
         mentions: [...new Set([...sent.mentions, ...next.mentions])],
+        attachments: [...sent.attachments, ...next.attachments.filter((att) => !sentIds.has(att.id))],
       });
       throw error;
     } finally {

@@ -1,6 +1,7 @@
 import { act, create, type ReactTestRenderer } from "react-test-renderer";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ChatStream, type ChatStreamProps } from "../client/chat/Stream";
+import { clearScrollMemory } from "../client/lib/scroll-memory";
 import type { ChatState } from "../client/useChat";
 
 const mocked = vi.hoisted(() => ({
@@ -45,7 +46,7 @@ vi.mock("../client/web", () => ({
 
 (globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 let root: ReactTestRenderer | undefined;
-beforeEach(() => { vi.clearAllMocks(); mocked.resize = null; });
+beforeEach(() => { vi.clearAllMocks(); mocked.resize = null; clearScrollMemory(); });
 afterEach(async () => { if (root) await act(async () => root!.unmount()); root = undefined; });
 
 const entries = [
@@ -353,5 +354,29 @@ describe("opening chat scroll position", () => {
     });
     expect(root!.root.findByType("FindBar" as never).props.position).toBe(1);
     expect(root!.root.findByType("FindBar" as never).props.total).toBe(1);
+  });
+
+  it("v5.1 PRD 2.4: remembers reading offset across unmount/remount and restores bottom on submitNonce", async () => {
+    const view = await mount({ hostKey: "host-a", botId: "bot-1", agentId: "chat-mem" });
+    await act(async () => {
+      view.surface().onWheel();
+      view.list().onScroll(scrolled(360, 2400, 500));
+    });
+    await act(async () => { root!.unmount(); });
+    root = undefined;
+    mocked.measuredEnd.mockClear();
+    mocked.scrollOffset.mockClear();
+
+    // 重新挂载同一会话，应恢复到 360px 而不是重置到底部
+    const remounted = await mount({ hostKey: "host-a", botId: "bot-1", agentId: "chat-mem" });
+    await act(async () => {
+      remounted.list().onContentSizeChange(800, 2400);
+    });
+    expect(mocked.scrollOffset).toHaveBeenCalledWith(mocked.webList, 360, false);
+    expect(mocked.measuredEnd).not.toHaveBeenCalled();
+
+    // 主动发送消息（submitNonce 递增）后滚底并恢复贴底态
+    await remounted.update({ submitNonce: 1 });
+    expect(mocked.measuredEnd).toHaveBeenCalledWith(mocked.webList, false);
   });
 });

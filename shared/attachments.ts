@@ -1,9 +1,32 @@
 // Composer attachments and their wire format (Paseo's `images` and AgentAttachment).
+import { z } from "zod";
 
-export type ComposerAttachment =
-  | { kind: "image"; id: string; name: string; mimeType: string; size: number; data: string }
-  | { kind: "text"; id: string; name: string; size: number; text: string }
-  | { kind: "file"; id: string; name: string; mimeType: string; size: number; path: string };
+export const ComposerAttachmentSchema = z.discriminatedUnion("kind", [
+  z.object({
+    kind: z.literal("image"),
+    id: z.string().min(1).max(120),
+    name: z.string().max(500),
+    mimeType: z.string().min(1).max(100),
+    size: z.number().int().nonnegative(),
+    data: z.string().min(1),
+  }),
+  z.object({
+    kind: z.literal("text"),
+    id: z.string().min(1).max(120),
+    name: z.string().max(500),
+    size: z.number().int().nonnegative(),
+    text: z.string(),
+  }),
+  z.object({
+    kind: z.literal("file"),
+    id: z.string().min(1).max(120),
+    name: z.string().max(500),
+    mimeType: z.string().min(1).max(200),
+    size: z.number().int().nonnegative(),
+    path: z.string().min(1).max(2000),
+  }),
+]);
+export type ComposerAttachment = z.infer<typeof ComposerAttachmentSchema>;
 
 const IMAGE_MAX_BYTES = 10 * 1024 * 1024;
 const TEXT_MAX_BYTES = 1024 * 1024;
@@ -53,13 +76,35 @@ export function rejectReason(kind: AttachmentKind, size: number, canUpload: bool
   return null;
 }
 
-type WireImage = { data: string; mimeType: string };
-export type WireAttachment =
-  | { type: "text"; mimeType: "text/plain"; contextKind?: "chat_history"; title?: string | null; text: string }
-  | { type: "uploaded_file"; id: string; fileName: string; mimeType: string; size: number; path: string };
+export const WireImageSchema = z.object({
+  data: z.string().min(1),
+  mimeType: z.string().min(1).max(100),
+  /** 可选原文件名，供群聊消息气泡回显。 */
+  name: z.string().max(500).optional(),
+});
+export type WireImage = z.infer<typeof WireImageSchema>;
 
-export function toWire(attachments: readonly ComposerAttachment[]): { images: WireImage[]; attachments: WireAttachment[] } {
-  const images: WireImage[] = [];
+export const WireAttachmentSchema = z.discriminatedUnion("type", [
+  z.object({
+    type: z.literal("text"),
+    mimeType: z.literal("text/plain"),
+    contextKind: z.literal("chat_history").optional(),
+    title: z.string().max(500).nullable().optional(),
+    text: z.string(),
+  }),
+  z.object({
+    type: z.literal("uploaded_file"),
+    id: z.string().min(1).max(120),
+    fileName: z.string().min(1).max(500),
+    mimeType: z.string().min(1).max(200),
+    size: z.number().int().nonnegative(),
+    path: z.string().min(1).max(2000),
+  }),
+]);
+export type WireAttachment = z.infer<typeof WireAttachmentSchema>;
+
+export function toWire(attachments: readonly ComposerAttachment[]): { images: { data: string; mimeType: string }[]; attachments: WireAttachment[] } {
+  const images: { data: string; mimeType: string }[] = [];
   const rest: WireAttachment[] = [];
   for (const attachment of attachments) {
     if (attachment.kind === "image") images.push({ data: attachment.data, mimeType: attachment.mimeType });
@@ -67,6 +112,61 @@ export function toWire(attachments: readonly ComposerAttachment[]): { images: Wi
     else rest.push({ type: "uploaded_file", id: attachment.id, fileName: attachment.name, mimeType: attachment.mimeType, size: attachment.size, path: attachment.path });
   }
   return { images, attachments: rest };
+}
+
+/** 群聊专用 Wire 序列化：保留图片原文件名供用户气泡回显，后端转发给 Paseo 前会剥离 name。 */
+export function toGroupWire(attachments: readonly ComposerAttachment[]): { images: WireImage[]; attachments: WireAttachment[] } {
+  const images: WireImage[] = [];
+  const rest: WireAttachment[] = [];
+  for (const attachment of attachments) {
+    if (attachment.kind === "image") images.push({ data: attachment.data, mimeType: attachment.mimeType, name: attachment.name });
+    else if (attachment.kind === "text") rest.push({ type: "text", mimeType: "text/plain", title: attachment.name, text: attachment.text });
+    else rest.push({ type: "uploaded_file", id: attachment.id, fileName: attachment.name, mimeType: attachment.mimeType, size: attachment.size, path: attachment.path });
+  }
+  return { images, attachments: rest };
+}
+
+/** 将 WireImage / WireAttachment 还原为可渲染的 ComposerAttachment（用于群聊消息落盘与气泡展示）。 */
+export function wireToComposerAttachments(
+  images?: readonly WireImage[],
+  attachments?: readonly WireAttachment[],
+): ComposerAttachment[] {
+  const out: ComposerAttachment[] = [];
+  let imgIndex = 0;
+  for (const img of images ?? []) {
+    imgIndex += 1;
+    const ext = img.mimeType.split("/")[1]?.replace("jpeg", "jpg") || "png";
+    const size = Math.floor((img.data.length * 3) / 4);
+    out.push({
+      kind: "image",
+      id: newAttachmentId(),
+      name: img.name?.trim() || `image-${imgIndex}.${ext}`,
+      mimeType: img.mimeType,
+      size,
+      data: img.data,
+    });
+  }
+  for (const att of attachments ?? []) {
+    if (att.type === "text") {
+      out.push({
+        kind: "text",
+        id: newAttachmentId(),
+        name: att.title?.trim() || "Pasted text",
+        size: att.text.length,
+        text: att.text,
+      });
+    } else {
+      out.push({
+        kind: "file",
+        id: att.id,
+        name: att.fileName,
+        mimeType: att.mimeType,
+        size: att.size,
+        path: att.path,
+      });
+    }
+  }
+  return out;
 }
 
 export function newAttachmentId(): string {

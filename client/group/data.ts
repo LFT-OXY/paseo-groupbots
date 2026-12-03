@@ -1,6 +1,8 @@
 import { useRpc } from "@getpaseo/plugin/client";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useCallback, useMemo } from "react";
+import type { WireAttachment, WireImage } from "../../shared/attachments";
+import type { ChatModelOverride } from "../../shared/bot";
 import {
   groupCreateRpc,
   groupGetRpc,
@@ -11,6 +13,7 @@ import {
   groupPromoteRpc,
   groupRemoveMemberRpc,
   groupSendRpc,
+  groupSetMemberModelRpc,
   groupThreadSteerRpc,
   groupThreadStopRpc,
   groupUpdateRpc,
@@ -52,7 +55,9 @@ export function useGroupRoomSnapshot(roomId: string | null) {
       if (!snapshot) return 3_000;
       const hasRunning =
         snapshot.runningBotIds.length > 0 ||
+        snapshot.permissionBotIds.length > 0 ||
         snapshot.threads.some((thread) => thread.status === "running" || thread.status === "permission") ||
+        snapshot.delegations.some((delegation) => delegation.status === "running" || delegation.status === "permission") ||
         snapshot.messages.some((message) => message.pending);
       return hasRunning ? 1_500 : 4_000;
     },
@@ -72,6 +77,7 @@ export function useGroupActions() {
   const inviteRpc = useRpc(groupInviteRpc);
   const removeMemberRpc = useRpc(groupRemoveMemberRpc);
   const sendRpc = useRpc(groupSendRpc);
+  const setMemberModelRpc = useRpc(groupSetMemberModelRpc);
   const threadSteerRpc = useRpc(groupThreadSteerRpc);
   const threadStopRpc = useRpc(groupThreadStopRpc);
   const loopContinueRpc = useRpc(groupLoopContinueRpc);
@@ -127,8 +133,24 @@ export function useGroupActions() {
         syncSnapshot(result.snapshot);
         return result.snapshot;
       },
-      sendMessage: async (input: { roomId: string; text: string; mentions?: string[]; clientMessageId?: string }) => {
+      sendMessage: async (input: {
+        roomId: string;
+        text: string;
+        mentions?: string[];
+        clientMessageId?: string;
+        images?: WireImage[];
+        attachments?: WireAttachment[];
+      }) => {
         const result = await sendRpc(input);
+        syncSnapshot(result.snapshot);
+        return result;
+      },
+      setMemberModel: async (input: {
+        roomId: string;
+        botId: string;
+        modelOverride: ChatModelOverride | null;
+      }) => {
+        const result = await setMemberModelRpc(input);
         syncSnapshot(result.snapshot);
         return result;
       },
@@ -170,6 +192,7 @@ export function useGroupActions() {
       inviteRpc,
       removeMemberRpc,
       sendRpc,
+      setMemberModelRpc,
       threadSteerRpc,
       threadStopRpc,
       loopContinueRpc,

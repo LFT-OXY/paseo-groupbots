@@ -14,6 +14,11 @@ export function attachGroupOrchestrator(host: BotsHost, orchestrator: GroupOrche
   };
 }
 
+/** 读取当前宿主已绑定的群聊编排器，供群主线校验 ask_bot 委派目标是否已在群内。 */
+export function getGroupOrchestrator(host: BotsHost): GroupOrchestrator | undefined {
+  return orchestrators.get(host);
+}
+
 async function isGroupCaller(caller: ToolCaller): Promise<boolean> {
   if (!orchestrators.has(caller.host) || (await caller.host.bot(caller.bot.id))?.contactBots === "off") return false;
   const chat = await caller.host.chatOf(caller.agentId);

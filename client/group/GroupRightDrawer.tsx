@@ -2,28 +2,198 @@ import type { PluginTheme } from "@getpaseo/plugin";
 import { useRpc } from "@getpaseo/plugin/client";
 import { useQuery } from "@tanstack/react-query";
 import { copyText, Icon, ScrollView, useToast } from "@getpaseo/plugin/client/ui";
-import { useMemo, useState } from "react";
+import { useMemo, useRef, useState } from "react";
 import { Linking, Pressable, Text, TextInput, View } from "react-native";
 import { groupLibraryPreviewRpc } from "../../shared/group-room";
-import type { Bot, BotGroup } from "../../shared/bot";
+import type { Bot, ChatModelOverride } from "../../shared/bot";
 import type {
+  GroupDelegation,
   GroupLibraryItem,
   GroupLibraryKind,
   GroupRoom,
   GroupThread,
+  GroupThreadStatus,
   RoomMember,
   RoomMemberStatus,
 } from "../../shared/group-room";
 import { Avatar } from "../Avatar";
+import { ModelPicker } from "../chat/composer/ModelPicker";
+import type { BotHost } from "../data";
 import { useI18n } from "../i18n";
 import { errorText, nativeTokens, useHover, withAlpha } from "../native";
 import { Button } from "../panel/controls";
 import { ui } from "../typography";
+import { measureAnchor, useMenu, type MenuEntry } from "../ui/Menu";
+import { tooltip } from "../ui/Tooltip";
 
 type Colors = PluginTheme["colors"];
 
 export type GroupDrawerTab = "members" | "threads" | "library";
 export type LibraryFilter = "all" | "doc" | "prototype" | "code";
+export type MemberWorkStateKind = "permission" | "working" | "sleeping" | "idle";
+
+export interface MemberWorkState {
+  kind: MemberWorkStateKind;
+  /** 正在运行或待审批的关联 thread + delegation 数量（不含主线本身）。 */
+  activeTaskCount: number;
+  /** 成员主线是否正在运行。 */
+  mainRunning: boolean;
+  /** 点击状态微标时可优先跳转的目标会话（botId + agentId）。 */
+  targetSession: { botId: string; agentId: string } | null;
+}
+
+/**
+ * 计算群成员实时工作态（PRD 2.1）：
+ * 优先级：permission（待审批） > working（工作中） > sleeping（休眠） > idle（空闲）。
+ */
+export function resolveMemberWorkState(input: {
+  member: Pick<RoomMember, "botId" | "status" | "agentId">;
+  runningBotIds: readonly string[];
+  permissionBotIds: readonly string[];
+  threads: readonly Pick<GroupThread, "requesterBotId" | "targetBotId" | "agentId" | "status">[];
+  delegations: readonly Pick<GroupDelegation, "requesterBotId" | "targetBotId" | "agentId" | "status">[];
+}): MemberWorkState {
+  const { member, runningBotIds, permissionBotIds, threads, delegations } = input;
+  const isRelated = (item: { requesterBotId: string | null; targetBotId: string }) =>
+    item.targetBotId === member.botId || item.requesterBotId === member.botId;
+
+  const relatedThreads = threads.filter(isRelated);
+  const relatedDelegations = delegations.filter(isRelated);
+
+  const permThreads = relatedThreads.filter((t) => t.status === "permission");
+  const permDelegations = relatedDelegations.filter((d) => d.status === "permission");
+  const runningThreads = relatedThreads.filter((t) => t.status === "running");
+  const runningDelegations = relatedDelegations.filter((d) => d.status === "running");
+
+  const mainRunning = runningBotIds.includes(member.botId);
+  const hasPermission =
+    permissionBotIds.includes(member.botId) || permThreads.length > 0 || permDelegations.length > 0;
+
+  if (hasPermission) {
+    const firstPermThread = permThreads[0];
+    const firstPermDelegation = permDelegations[0];
+    const targetSession = firstPermThread
+      ? { botId: firstPermThread.targetBotId, agentId: firstPermThread.agentId }
+      : firstPermDelegation
+        ? { botId: firstPermDelegation.targetBotId, agentId: firstPermDelegation.agentId }
+        : member.agentId
+          ? { botId: member.botId, agentId: member.agentId }
+          : null;
+    return {
+      kind: "permission",
+      activeTaskCount: permThreads.length + permDelegations.length + runningThreads.length + runningDelegations.length,
+      mainRunning,
+      targetSession,
+    };
+  }
+
+  const runningTaskCount = runningThreads.length + runningDelegations.length;
+  if (mainRunning || runningTaskCount > 0) {
+    const ownRunningThread = runningThreads.find((t) => t.targetBotId === member.botId);
+    const firstRunningThread = runningThreads[0];
+    const firstRunningDelegation = runningDelegations[0];
+    const targetSession = ownRunningThread
+      ? { botId: ownRunningThread.targetBotId, agentId: ownRunningThread.agentId }
+      : mainRunning && member.agentId
+        ? { botId: member.botId, agentId: member.agentId }
+        : firstRunningThread
+          ? { botId: firstRunningThread.targetBotId, agentId: firstRunningThread.agentId }
+          : firstRunningDelegation
+            ? { botId: firstRunningDelegation.targetBotId, agentId: firstRunningDelegation.agentId }
+            : member.agentId
+              ? { botId: member.botId, agentId: member.agentId }
+              : null;
+    return {
+      kind: "working",
+      activeTaskCount: runningTaskCount,
+      mainRunning,
+      targetSession,
+    };
+  }
+
+  const fallbackSession = member.agentId ? { botId: member.botId, agentId: member.agentId } : null;
+  if (member.status === "sleeping") {
+    return { kind: "sleeping", activeTaskCount: 0, mainRunning: false, targetSession: fallbackSession };
+  }
+  return { kind: "idle", activeTaskCount: 0, mainRunning: false, targetSession: fallbackSession };
+}
+
+export type AggregatedThreadItem =
+  | { kind: "thread"; id: string; status: GroupThreadStatus; updatedAt: string; thread: GroupThread }
+  | { kind: "delegation"; id: string; status: GroupThreadStatus; updatedAt: string; delegation: GroupDelegation };
+
+export interface GroupedThreadItems {
+  running: AggregatedThreadItem[];
+  attention: AggregatedThreadItem[];
+  done: AggregatedThreadItem[];
+}
+
+function parseTimestampMs(iso: string): number {
+  if (!iso) return 0;
+  const ms = Date.parse(iso);
+  return Number.isNaN(ms) ? 0 : ms;
+}
+
+/** 聚合群工作线程与 ask_bot 委派子会话，统一按「进行中 → 待处理 → 已完成/失败」分组并按更新时间降序。 */
+export function groupThreadsAndDelegations(
+  threads: readonly GroupThread[],
+  delegations: readonly GroupDelegation[],
+): GroupedThreadItems {
+  const items: AggregatedThreadItem[] = [
+    ...threads.map(
+      (thread): AggregatedThreadItem => ({
+        kind: "thread",
+        id: `thread:${thread.id}`,
+        status: thread.status,
+        updatedAt: thread.updatedAt || thread.createdAt,
+        thread,
+      }),
+    ),
+    ...delegations.map(
+      (delegation): AggregatedThreadItem => ({
+        kind: "delegation",
+        id: `delegation:${delegation.agentId}`,
+        status: delegation.status,
+        updatedAt: delegation.updatedAt || delegation.createdAt,
+        delegation,
+      }),
+    ),
+  ];
+
+  items.sort((a, b) => parseTimestampMs(b.updatedAt) - parseTimestampMs(a.updatedAt));
+
+  const running: AggregatedThreadItem[] = [];
+  const attention: AggregatedThreadItem[] = [];
+  const done: AggregatedThreadItem[] = [];
+  for (const item of items) {
+    if (item.status === "running") running.push(item);
+    else if (item.status === "permission") attention.push(item);
+    else done.push(item);
+  }
+  return { running, attention, done };
+}
+
+/** 统计活跃的群工作线程与 ask_bot 委派总数（供顶栏角标与输入框提示条同步使用）。 */
+export function countActiveWorkItems(
+  threads: readonly Pick<GroupThread, "status">[],
+  delegations: readonly Pick<GroupDelegation, "status">[],
+): { activeThreads: number; activeDelegations: number; activeTotal: number; total: number } {
+  const activeThreads = threads.filter((t) => t.status === "running" || t.status === "permission").length;
+  const activeDelegations = delegations.filter((d) => d.status === "running" || d.status === "permission").length;
+  return {
+    activeThreads,
+    activeDelegations,
+    activeTotal: activeThreads + activeDelegations,
+    total: threads.length + delegations.length,
+  };
+}
+
+function formatShortTime(iso: string): string {
+  if (!iso) return "";
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return "";
+  return `${String(date.getHours()).padStart(2, "0")}:${String(date.getMinutes()).padStart(2, "0")}`;
+}
 
 /** 右侧三合一抽屉互斥切换纯函数：点击已打开的 Tab 收起，点击其他 Tab 切换。 */
 export function toggleRightDrawer(
@@ -39,20 +209,30 @@ export interface GroupRightDrawerProps {
   readOnly?: boolean;
   room: GroupRoom;
   threads: readonly GroupThread[];
+  delegations?: readonly GroupDelegation[];
   library: readonly GroupLibraryItem[];
   botsById: ReadonlyMap<string, Bot>;
   teamNameByBotId: ReadonlyMap<string, string>;
   expandedThreadId: string | null;
   compact: boolean;
+  localHost?: BotHost | null;
+  runningBotIds?: readonly string[];
+  permissionBotIds?: readonly string[];
   onClose(): void;
   onInviteMembers(): void;
   onSetPrimary(botId: string): void;
   onToggleMemberStatus(botId: string, nextStatus: RoomMemberStatus): void;
   onContinue1v1(botId: string): void;
   onRemoveMember(botId: string): void;
+  onSetMemberModel?(
+    botId: string,
+    modelOverride: ChatModelOverride | null,
+  ): Promise<{ notice?: string | null; partialWarning?: string | null }>;
   onFocusThread(threadId: string): void;
   onSteerThread(threadId: string, text: string): Promise<void>;
   onStopThread(threadId: string): Promise<void>;
+  onOpenAgentSession?(botId: string, agentId: string): void;
+  onOpenThreads?(): void;
 }
 
 export function GroupRightDrawer({
@@ -61,20 +241,27 @@ export function GroupRightDrawer({
   readOnly = false,
   room,
   threads,
+  delegations = [],
   library,
   botsById,
   teamNameByBotId,
   expandedThreadId,
   compact,
+  localHost = null,
+  runningBotIds = [],
+  permissionBotIds = [],
   onClose,
   onInviteMembers,
   onSetPrimary,
   onToggleMemberStatus,
   onContinue1v1,
   onRemoveMember,
+  onSetMemberModel,
   onFocusThread,
   onSteerThread,
   onStopThread,
+  onOpenAgentSession,
+  onOpenThreads,
 }: GroupRightDrawerProps) {
   const { t } = useI18n();
   const tokens = nativeTokens(colors);
@@ -133,29 +320,40 @@ export function GroupRightDrawer({
         </Pressable>
       </View>
 
-      {readOnly && mode !== "library" ? (
-        <View style={{ padding: 12 }}><Text style={{ color: colors.foregroundMuted }}>已归档 · 只读浏览，请打开 Library 查看产出物。</Text></View>
-      ) : mode === "members" ? (
+      {mode === "members" ? (
         <MembersDrawerBody
           colors={colors}
           room={room}
+          threads={threads}
+          delegations={delegations}
           botsById={botsById}
           teamNameByBotId={teamNameByBotId}
+          localHost={localHost}
+          runningBotIds={runningBotIds}
+          permissionBotIds={permissionBotIds}
+          compact={compact}
+          readOnly={readOnly}
           onInviteMembers={onInviteMembers}
           onSetPrimary={onSetPrimary}
           onToggleMemberStatus={onToggleMemberStatus}
           onContinue1v1={onContinue1v1}
           onRemoveMember={onRemoveMember}
+          onSetMemberModel={onSetMemberModel}
+          onOpenAgentSession={onOpenAgentSession}
+          onOpenThreads={onOpenThreads}
         />
       ) : mode === "threads" ? (
         <ThreadsDrawerBody
           colors={colors}
           threads={threads}
+          delegations={delegations}
           botsById={botsById}
           expandedThreadId={expandedThreadId}
+          readOnly={readOnly}
           onFocusThread={onFocusThread}
           onSteerThread={onSteerThread}
           onStopThread={onStopThread}
+          onOpenAgentSession={onOpenAgentSession}
         />
       ) : (
         <LibraryDrawerBody roomId={room.id} colors={colors} library={library} botsById={botsById} />
@@ -169,26 +367,48 @@ export function GroupRightDrawer({
 function MembersDrawerBody({
   colors,
   room,
+  threads,
+  delegations,
   botsById,
   teamNameByBotId,
+  localHost,
+  runningBotIds,
+  permissionBotIds,
+  compact,
+  readOnly,
   onInviteMembers,
   onSetPrimary,
   onToggleMemberStatus,
   onContinue1v1,
   onRemoveMember,
+  onSetMemberModel,
+  onOpenAgentSession,
+  onOpenThreads,
 }: {
   colors: Colors;
   room: GroupRoom;
+  threads: readonly GroupThread[];
+  delegations: readonly GroupDelegation[];
   botsById: ReadonlyMap<string, Bot>;
   teamNameByBotId: ReadonlyMap<string, string>;
+  localHost: BotHost | null;
+  runningBotIds: readonly string[];
+  permissionBotIds: readonly string[];
+  compact: boolean;
+  readOnly: boolean;
   onInviteMembers(): void;
   onSetPrimary(botId: string): void;
   onToggleMemberStatus(botId: string, nextStatus: RoomMemberStatus): void;
   onContinue1v1(botId: string): void;
   onRemoveMember(botId: string): void;
+  onSetMemberModel?(
+    botId: string,
+    modelOverride: ChatModelOverride | null,
+  ): Promise<{ notice?: string | null; partialWarning?: string | null }>;
+  onOpenAgentSession?(botId: string, agentId: string): void;
+  onOpenThreads?(): void;
 }) {
   const { t } = useI18n();
-  const tokens = nativeTokens(colors);
 
   const { primaryMember, activeMembers, sleepingMembers } = useMemo(() => {
     let primary: RoomMember | null = null;
@@ -219,6 +439,13 @@ function MembersDrawerBody({
           const bot = botsById.get(member.botId);
           const isPrimary = member.botId === room.primaryBotId;
           const teamName = teamNameByBotId.get(member.botId);
+          const workState = resolveMemberWorkState({
+            member,
+            runningBotIds,
+            permissionBotIds,
+            threads,
+            delegations,
+          });
           return (
             <MemberCard
               key={member.botId}
@@ -228,10 +455,17 @@ function MembersDrawerBody({
               teamName={teamName}
               isPrimary={isPrimary}
               canRemove={canRemove}
+              localHost={localHost}
+              workState={workState}
+              compact={compact}
+              readOnly={readOnly}
               onSetPrimary={() => onSetPrimary(member.botId)}
               onToggleStatus={() => onToggleMemberStatus(member.botId, member.status === "active" ? "sleeping" : "active")}
               onContinue1v1={() => onContinue1v1(member.botId)}
               onRemove={() => onRemoveMember(member.botId)}
+              onSetMemberModel={onSetMemberModel ? (next) => onSetMemberModel(member.botId, next) : undefined}
+              onOpenAgentSession={onOpenAgentSession}
+              onOpenThreads={onOpenThreads}
             />
           );
         })}
@@ -241,14 +475,31 @@ function MembersDrawerBody({
 
   return (
     <ScrollView style={{ flex: 1 }} contentContainerStyle={{ padding: 12, gap: 14 }}>
-      <Button
-        colors={colors}
-        variant="default"
-        size="sm"
-        icon="UserPlus"
-        label={t("group.inviteMembers")}
-        onPress={onInviteMembers}
-      />
+      {readOnly ? (
+        <View
+          style={{
+            paddingHorizontal: 10,
+            paddingVertical: 6,
+            borderRadius: 8,
+            backgroundColor: colors.surface1,
+            borderWidth: 1,
+            borderColor: colors.border,
+          }}
+        >
+          <Text style={{ fontSize: ui(12), color: colors.foregroundMuted }}>
+            {t("group.member.archivedReadOnly")}
+          </Text>
+        </View>
+      ) : (
+        <Button
+          colors={colors}
+          variant="default"
+          size="sm"
+          icon="UserPlus"
+          label={t("group.inviteMembers")}
+          onPress={onInviteMembers}
+        />
+      )}
       {primaryMember ? renderSection(t("group.member.sectionPrimary"), [primaryMember]) : null}
       {renderSection(t("group.member.sectionActive"), activeMembers)}
       {renderSection(t("group.member.sectionSleeping"), sleepingMembers)}
@@ -263,10 +514,17 @@ function MemberCard({
   teamName,
   isPrimary,
   canRemove,
+  localHost,
+  workState,
+  compact,
+  readOnly,
   onSetPrimary,
   onToggleStatus,
   onContinue1v1,
   onRemove,
+  onSetMemberModel,
+  onOpenAgentSession,
+  onOpenThreads,
 }: {
   colors: Colors;
   member: RoomMember;
@@ -274,14 +532,81 @@ function MemberCard({
   teamName: string | undefined;
   isPrimary: boolean;
   canRemove: boolean;
+  localHost: BotHost | null;
+  workState: MemberWorkState;
+  compact: boolean;
+  readOnly: boolean;
   onSetPrimary(): void;
   onToggleStatus(): void;
   onContinue1v1(): void;
   onRemove(): void;
+  onSetMemberModel?(
+    next: ChatModelOverride | null,
+  ): Promise<{ notice?: string | null; partialWarning?: string | null }>;
+  onOpenAgentSession?(botId: string, agentId: string): void;
+  onOpenThreads?(): void;
 }) {
   const { t } = useI18n();
   const tokens = nativeTokens(colors);
+  const menu = useMenu();
+  const moreRef = useRef<View>(null);
   const sleeping = member.status === "sleeping";
+  const isWorking = workState.kind === "working";
+  const isPermission = workState.kind === "permission";
+
+  const handleWorkStatusPress = () => {
+    if (workState.targetSession && onOpenAgentSession) {
+      onOpenAgentSession(workState.targetSession.botId, workState.targetSession.agentId);
+      return;
+    }
+    onOpenThreads?.();
+  };
+
+  const openMoreMenu = () => {
+    void measureAnchor(moreRef).then((anchor) => {
+      if (!anchor) return;
+      const entries: MenuEntry[] = [];
+      if (!readOnly && !isPrimary) {
+        entries.push({
+          label: t("group.member.setPrimary"),
+          icon: "Crown",
+          onSelect: onSetPrimary,
+        });
+      }
+      if (member.agentId && onOpenAgentSession) {
+        entries.push({
+          label: t("group.member.viewSession"),
+          icon: "ExternalLink",
+          onSelect: () => onOpenAgentSession(member.botId, member.agentId!),
+        });
+      }
+      if (!readOnly && canRemove) {
+        if (entries.length > 0) entries.push({ kind: "separator" });
+        entries.push({
+          label: t("group.member.remove"),
+          icon: "UserMinus",
+          destructive: true,
+          onSelect: onRemove,
+        });
+      }
+      if (entries.length === 0) return;
+      menu.open({
+        anchor,
+        align: "end",
+        width: 210,
+        title: bot?.name ?? member.botId,
+        entries,
+      });
+    });
+  };
+
+  const hasMoreMenuItems =
+    (!readOnly && (!isPrimary || canRemove)) || Boolean(member.agentId && onOpenAgentSession);
+
+  const workingLabel =
+    workState.activeTaskCount > 0
+      ? t("group.member.statusTasks", { count: workState.activeTaskCount })
+      : t("group.member.statusThinking");
 
   return (
     <View
@@ -289,123 +614,304 @@ function MemberCard({
         padding: 10,
         borderRadius: 10,
         borderWidth: 1,
-        borderColor: isPrimary ? withAlpha(colors.accent, 0.4) : colors.border,
+        borderColor: isPermission
+          ? withAlpha(tokens.statusDotWarning, 0.55)
+          : isPrimary
+            ? withAlpha(colors.accent, 0.4)
+            : colors.border,
         backgroundColor: colors.surface1,
         gap: 8,
-
       }}
     >
-      <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
-        {bot ? (
-          <Avatar avatar={bot.avatar} size={28} />
-        ) : (
-          <View
-            style={{
-              width: 28,
-              height: 28,
-              borderRadius: 14,
-              backgroundColor: colors.surface2,
-              alignItems: "center",
-              justifyContent: "center",
-            }}
-          >
-            <Icon name="Bot" size={14} color={colors.foregroundMuted} />
-          </View>
-        )}
-        <View style={{ flex: 1, minWidth: 0, gap: 1 }}>
-          <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-            <Text numberOfLines={1} style={{ fontSize: ui(13), fontWeight: "600", color: colors.foreground, flexShrink: 1 }}>
-              {bot?.name ?? member.botId}
-            </Text>
-            {isPrimary ? (
-              <View
-                style={{
-                  paddingHorizontal: 5,
-                  paddingVertical: 1,
-                  borderRadius: 999,
-                  backgroundColor: colors.surface2,
-                  borderWidth: 1,
-                  borderColor: colors.accent,
-                }}
-              >
-                <Text style={{ fontSize: ui(10), fontWeight: "600", color: colors.foreground }}>
-                  {t("group.primaryBadge")}
-                </Text>
-              </View>
-            ) : null}
-          </View>
-          <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-            {teamName ? (
-              <Text numberOfLines={1} style={{ fontSize: ui(11), color: colors.foregroundMuted, flexShrink: 1 }}>
-                {teamName}
-              </Text>
-            ) : null}
-            <Text
+      <View style={{ flexDirection: "row", alignItems: "flex-start", gap: 8 }}>
+        {/* 头像 + 右下角实时工作态角标 */}
+        <View style={{ position: "relative", width: 28, height: 28, flexShrink: 0, opacity: workState.kind === "sleeping" ? 0.6 : 1 }}>
+          {bot ? (
+            <Avatar avatar={bot.avatar} size={28} />
+          ) : (
+            <View
               style={{
-                fontSize: ui(10),
-                fontWeight: "500",
-                color: colors.foreground,
+                width: 28,
+                height: 28,
+                borderRadius: 14,
                 backgroundColor: colors.surface2,
-                borderWidth: 1,
-                borderColor: sleeping ? colors.border : tokens.statusDotSuccess,
-                borderRadius: 4,
-                paddingHorizontal: 4,
+                alignItems: "center",
+                justifyContent: "center",
               }}
             >
-              {sleeping ? t("group.member.sleeping") : t("group.member.active")}
-            </Text>
+              <Icon name="Bot" size={14} color={colors.foregroundMuted} />
+            </View>
+          )}
+          {isWorking ? (
+            <View
+              style={{
+                position: "absolute",
+                right: -2,
+                bottom: -2,
+                width: 12,
+                height: 12,
+                borderRadius: 6,
+                backgroundColor: withAlpha(tokens.statusDotRunning, 0.3),
+                alignItems: "center",
+                justifyContent: "center",
+              }}
+            >
+              <View
+                style={{
+                  width: 7,
+                  height: 7,
+                  borderRadius: 4,
+                  backgroundColor: tokens.statusDotRunning,
+                  borderWidth: 1,
+                  borderColor: colors.surface1,
+                }}
+              />
+            </View>
+          ) : (
+            <View
+              style={{
+                position: "absolute",
+                right: -1,
+                bottom: -1,
+                width: 9,
+                height: 9,
+                borderRadius: 5,
+                backgroundColor: isPermission
+                  ? tokens.statusDotWarning
+                  : workState.kind === "sleeping"
+                    ? colors.foregroundMuted
+                    : tokens.statusDotSuccess,
+                borderWidth: 1.5,
+                borderColor: colors.surface1,
+              }}
+            />
+          )}
+        </View>
+
+        <View style={{ flex: 1, minWidth: 0, gap: 3 }}>
+          {/* 顶行：成员名 + 主控微标 + 右侧精简操作图标（方案 A） */}
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+            <View style={{ flex: 1, minWidth: 0, flexDirection: "row", alignItems: "center", gap: 5, opacity: workState.kind === "sleeping" ? 0.68 : 1 }}>
+              <Text numberOfLines={1} style={{ fontSize: ui(13), fontWeight: "600", color: colors.foreground, flexShrink: 1 }}>
+                {bot?.name ?? member.botId}
+              </Text>
+              {isPrimary ? (
+                <View
+                  style={{
+                    paddingHorizontal: 5,
+                    paddingVertical: 1,
+                    borderRadius: 999,
+                    backgroundColor: colors.surface2,
+                    borderWidth: 1,
+                    borderColor: colors.accent,
+                    flexShrink: 0,
+                  }}
+                >
+                  <Text style={{ fontSize: ui(10), fontWeight: "600", color: colors.foreground }}>
+                    {t("group.primaryBadge")}
+                  </Text>
+                </View>
+              ) : null}
+            </View>
+
+            {/* 顶部右侧紧凑操作区：非归档露出 1v1 + 休眠/唤醒 + 更多菜单；归档仅保留只读查看入口 */}
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 2, flexShrink: 0 }}>
+              {!readOnly ? (
+                <>
+                  <CompactIconButton
+                    colors={colors}
+                    icon="MessageSquare"
+                    label={t("group.member.tooltipDirect")}
+                    onPress={onContinue1v1}
+                  />
+                  <CompactIconButton
+                    colors={colors}
+                    icon={sleeping ? "Sun" : "Moon"}
+                    label={sleeping ? t("group.member.tooltipWake") : t("group.member.tooltipSleep")}
+                    onPress={onToggleStatus}
+                  />
+                  {hasMoreMenuItems ? (
+                    <View ref={moreRef} collapsable={false}>
+                      <CompactIconButton
+                        colors={colors}
+                        icon="MoreHorizontal"
+                        label={t("group.member.moreActions")}
+                        onPress={openMoreMenu}
+                      />
+                    </View>
+                  ) : null}
+                </>
+              ) : member.agentId && onOpenAgentSession ? (
+                <CompactIconButton
+                  colors={colors}
+                  icon="ExternalLink"
+                  label={t("group.member.viewSession")}
+                  onPress={() => onOpenAgentSession(member.botId, member.agentId!)}
+                />
+              ) : null}
+            </View>
           </View>
+
+          {/* 副行：团队名 + 实时工作态（待审批 / 工作中 / 休眠；空闲态不渲染冗余「活跃」胶囊） */}
+          {teamName || isPermission || isWorking || workState.kind === "sleeping" ? (
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+              {teamName ? (
+                <Text numberOfLines={1} style={{ fontSize: ui(11), color: colors.foregroundMuted, flexShrink: 1 }}>
+                  {teamName}
+                </Text>
+              ) : null}
+              {isPermission ? (
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel={t("group.member.statusPermission")}
+                  onPress={handleWorkStatusPress}
+                  style={({ pressed }) => ({
+                    flexDirection: "row",
+                    alignItems: "center",
+                    gap: 4,
+                    paddingHorizontal: 5,
+                    paddingVertical: 1,
+                    borderRadius: 4,
+                    backgroundColor: pressed ? colors.surface1 : colors.surface2,
+                    borderWidth: 1,
+                    borderColor: tokens.statusDotWarning,
+                  })}
+                >
+                  <Icon name="AlertCircle" size={10} color={tokens.statusDotWarning} />
+                  <Text style={{ fontSize: ui(10), fontWeight: "600", color: colors.foreground }}>
+                    {t("group.member.statusPermission")}
+                  </Text>
+                </Pressable>
+              ) : isWorking ? (
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel={workingLabel}
+                  onPress={handleWorkStatusPress}
+                  style={({ pressed }) => ({
+                    flexDirection: "row",
+                    alignItems: "center",
+                    gap: 4,
+                    paddingHorizontal: 5,
+                    paddingVertical: 1,
+                    borderRadius: 4,
+                    backgroundColor: pressed ? colors.surface1 : colors.surface2,
+                    borderWidth: 1,
+                    borderColor: withAlpha(tokens.statusDotRunning, 0.45),
+                  })}
+                >
+                  <View
+                    style={{
+                      width: 6,
+                      height: 6,
+                      borderRadius: 3,
+                      backgroundColor: tokens.statusDotRunning,
+                    }}
+                  />
+                  <Text style={{ fontSize: ui(10), fontWeight: "500", color: colors.foreground }}>
+                    {workingLabel}
+                  </Text>
+                </Pressable>
+              ) : workState.kind === "sleeping" ? (
+                <Text
+                  style={{
+                    fontSize: ui(10),
+                    fontWeight: "500",
+                    color: colors.foregroundMuted,
+                    backgroundColor: colors.surface2,
+                    borderWidth: 1,
+                    borderColor: colors.border,
+                    borderRadius: 4,
+                    paddingHorizontal: 4,
+                  }}
+                >
+                  {t("group.member.sleeping")}
+                </Text>
+              ) : null}
+            </View>
+          ) : null}
         </View>
       </View>
 
-      <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
-        {!isPrimary ? (
-          <SmallActionChip colors={colors} icon="Crown" label={t("group.member.setPrimary")} onPress={onSetPrimary} />
-        ) : null}
-        <SmallActionChip
-          colors={colors}
-          icon={sleeping ? "Sun" : "Moon"}
-          label={sleeping ? t("group.member.wake") : t("group.member.sleep")}
-          onPress={onToggleStatus}
-        />
-        <SmallActionChip
-          colors={colors}
-          icon="MessageSquare"
-          label={t("group.member.continue1v1")}
-          onPress={onContinue1v1}
-        />
-        {canRemove ? (
-          <SmallActionChip
+      {bot && localHost ? (
+        <View style={{ flexDirection: "row", alignItems: "center", minWidth: 0 }}>
+          <ModelPicker
             colors={colors}
-            icon="UserMinus"
-            label={t("group.member.remove")}
-            destructive
-            onPress={onRemove}
+            bot={bot}
+            host={localHost}
+            chatId={null}
+            compact={compact}
+            disabled={readOnly || !onSetMemberModel}
+            modelOverride={member.modelOverride ?? null}
+            overrideMode="group_member"
+            hasActiveAgent={Boolean(member.agentId)}
+            useModal
+            crossProviderBlockedReason={workState.mainRunning ? t("group.member.modelRunningBlocked") : null}
+            onApplyGroupModelOverride={onSetMemberModel}
           />
-        ) : null}
-      </View>
+        </View>
+      ) : null}
     </View>
   );
 }
 
-// ---------------------------------------------------------------- Threads 目录面板
+/** 24×24 紧凑图标按钮（带 hover 背景与 Tooltip）。 */
+function CompactIconButton({
+  colors,
+  icon,
+  label,
+  onPress,
+}: {
+  colors: Colors;
+  icon: string;
+  label: string;
+  onPress(): void;
+}) {
+  const { hovered, hoverProps } = useHover();
+  return (
+    <Pressable
+      accessibilityRole="button"
+      accessibilityLabel={label}
+      {...tooltip(label)}
+      onPress={onPress}
+      {...hoverProps}
+      style={({ pressed }) => ({
+        width: 24,
+        height: 24,
+        borderRadius: 6,
+        alignItems: "center",
+        justifyContent: "center",
+        backgroundColor: pressed || hovered ? colors.surface2 : "transparent",
+      })}
+    >
+      <Icon name={icon} size={13} color={hovered ? colors.foreground : colors.foregroundMuted} />
+    </Pressable>
+  );
+}
+
+// ---------------------------------------------------------------- Threads 目录面板（全量聚合群线程 + ask_bot 委派）
 
 function ThreadsDrawerBody({
   colors,
   threads,
+  delegations,
   botsById,
   expandedThreadId,
+  readOnly,
   onFocusThread,
   onSteerThread,
   onStopThread,
+  onOpenAgentSession,
 }: {
   colors: Colors;
   threads: readonly GroupThread[];
+  delegations: readonly GroupDelegation[];
   botsById: ReadonlyMap<string, Bot>;
   expandedThreadId: string | null;
+  readOnly: boolean;
   onFocusThread(threadId: string): void;
   onSteerThread(threadId: string, text: string): Promise<void>;
   onStopThread(threadId: string): Promise<void>;
+  onOpenAgentSession?(botId: string, agentId: string): void;
 }) {
   const { t } = useI18n();
   const tokens = nativeTokens(colors);
@@ -413,19 +919,12 @@ function ThreadsDrawerBody({
   const [steerDrafts, setSteerDrafts] = useState<Record<string, string>>({});
   const [busyId, setBusyId] = useState<string | null>(null);
 
-  const grouped = useMemo(() => {
-    const running: GroupThread[] = [];
-    const attention: GroupThread[] = [];
-    const done: GroupThread[] = [];
-    for (const thread of threads) {
-      if (thread.status === "running") running.push(thread);
-      else if (thread.status === "permission") attention.push(thread);
-      else done.push(thread);
-    }
-    return { running, attention, done };
-  }, [threads]);
+  const grouped = useMemo(
+    () => groupThreadsAndDelegations(threads, delegations),
+    [threads, delegations],
+  );
 
-  if (threads.length === 0) {
+  if (threads.length === 0 && delegations.length === 0) {
     return (
       <View style={{ flex: 1, alignItems: "center", justifyContent: "center", padding: 24, gap: 8 }}>
         <Icon name="GitBranch" size={20} color={colors.foregroundMuted} />
@@ -436,28 +935,114 @@ function ThreadsDrawerBody({
     );
   }
 
-  const renderGroup = (label: string, items: readonly GroupThread[]) => {
+  const statusMeta = (status: GroupThreadStatus) => {
+    switch (status) {
+      case "running":
+        return { color: tokens.statusDotRunning, label: t("group.thread.statusRunning") };
+      case "permission":
+        return { color: tokens.statusDotWarning, label: t("group.thread.statusPermission") };
+      case "error":
+        return { color: colors.statusDanger, label: t("group.thread.statusError") };
+      case "canceled":
+        return { color: colors.foregroundMuted, label: t("group.thread.statusCanceled") };
+      default:
+        return { color: tokens.statusDotSuccess, label: t("group.thread.statusFinished") };
+    }
+  };
+
+  const renderGroup = (label: string, items: readonly AggregatedThreadItem[]) => {
     if (items.length === 0) return null;
     return (
       <View style={{ gap: 8 }}>
         <Text style={{ fontSize: ui(11), fontWeight: "600", color: colors.foregroundMuted }}>
           {`${label} (${items.length})`}
         </Text>
-        {items.map((thread) => {
+        {items.map((item) => {
+          if (item.kind === "delegation") {
+            const { delegation } = item;
+            const requesterBot = botsById.get(delegation.requesterBotId);
+            const targetBot = botsById.get(delegation.targetBotId);
+            const meta = statusMeta(delegation.status);
+            const updatedClock = formatShortTime(delegation.updatedAt || delegation.createdAt);
+            return (
+              <View
+                key={item.id}
+                style={{
+                  borderRadius: 10,
+                  borderWidth: 1,
+                  borderColor:
+                    delegation.status === "permission"
+                      ? withAlpha(tokens.statusDotWarning, 0.55)
+                      : colors.border,
+                  backgroundColor: colors.surface1,
+                  padding: 10,
+                  gap: 8,
+                }}
+              >
+                <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+                  {targetBot ? (
+                    <Avatar avatar={targetBot.avatar} size={22} />
+                  ) : (
+                    <Icon name="GitBranch" size={15} color={colors.accent} />
+                  )}
+                  <Text numberOfLines={1} style={{ flex: 1, fontSize: ui(13), fontWeight: "600", color: colors.foreground }}>
+                    {delegation.title.trim() || t("group.thread.delegationUntitled")}
+                  </Text>
+                  <View style={{ width: 8, height: 8, borderRadius: 4, backgroundColor: meta.color }} />
+                </View>
+
+                <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                  <View
+                    style={{
+                      paddingHorizontal: 5,
+                      paddingVertical: 1,
+                      borderRadius: 4,
+                      backgroundColor: colors.surface2,
+                      borderWidth: 1,
+                      borderColor: withAlpha(colors.accent, 0.35),
+                    }}
+                  >
+                    <Text style={{ fontSize: ui(10), fontWeight: "600", color: colors.foreground }}>
+                      {t("group.thread.sourceDelegation")}
+                    </Text>
+                  </View>
+                  <Text numberOfLines={1} style={{ fontSize: ui(11), color: colors.foregroundMuted, flexShrink: 1 }}>
+                    {`${requesterBot?.name ?? delegation.requesterBotId} → ${targetBot?.name ?? delegation.targetBotId}`}
+                  </Text>
+                </View>
+
+                <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                  <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+                    <Text style={{ fontSize: ui(11), fontWeight: "500", color: colors.foreground }}>
+                      {meta.label}
+                    </Text>
+                    {updatedClock ? (
+                      <Text style={{ fontSize: ui(10), color: colors.foregroundMuted }}>
+                        {updatedClock}
+                      </Text>
+                    ) : null}
+                  </View>
+                  {onOpenAgentSession ? (
+                    <OpenSessionButton
+                      colors={colors}
+                      label={t("group.thread.openSession")}
+                      onPress={() => onOpenAgentSession(delegation.targetBotId, delegation.agentId)}
+                    />
+                  ) : null}
+                </View>
+              </View>
+            );
+          }
+
+          const { thread } = item;
           const targetBot = botsById.get(thread.targetBotId);
+          const requesterBot = thread.requesterBotId ? botsById.get(thread.requesterBotId) : null;
           const selected = expandedThreadId === thread.id;
           const draft = steerDrafts[thread.id] ?? "";
-          const statusColor =
-            thread.status === "running"
-              ? tokens.statusDotRunning
-              : thread.status === "permission"
-                ? tokens.statusDotWarning
-                : thread.status === "error"
-                  ? colors.statusDanger
-                  : tokens.statusDotSuccess;
+          const meta = statusMeta(thread.status);
           return (
             <View
-              key={thread.id}
+              key={item.id}
               style={{
                 borderRadius: 10,
                 borderWidth: 1,
@@ -477,24 +1062,28 @@ function ThreadsDrawerBody({
                   <Text numberOfLines={1} style={{ flex: 1, fontSize: ui(13), fontWeight: "600", color: colors.foreground }}>
                     {thread.title}
                   </Text>
-                  <View style={{ width: 8, height: 8, borderRadius: 4, backgroundColor: statusColor }} />
+                  <View style={{ width: 8, height: 8, borderRadius: 4, backgroundColor: meta.color }} />
                 </View>
                 <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-                  <Text style={{ fontSize: ui(11), color: colors.foregroundMuted }}>
-                    {targetBot?.name ?? thread.targetBotId}
-                  </Text>
                   <View
                     style={{
                       paddingHorizontal: 5,
                       paddingVertical: 1,
                       borderRadius: 4,
                       backgroundColor: colors.surface2,
+                      borderWidth: 1,
+                      borderColor: colors.border,
                     }}
                   >
-                    <Text style={{ fontSize: ui(10), color: colors.foregroundMuted }}>
-                      {t("group.thread.briefLabel")}
+                    <Text style={{ fontSize: ui(10), fontWeight: "600", color: colors.foreground }}>
+                      {t("group.thread.sourceThread")}
                     </Text>
                   </View>
+                  <Text style={{ fontSize: ui(11), color: colors.foregroundMuted }}>
+                    {requesterBot
+                      ? `${requesterBot.name} → ${targetBot?.name ?? thread.targetBotId}`
+                      : targetBot?.name ?? thread.targetBotId}
+                  </Text>
                   {thread.stepCount > 0 ? (
                     <Text style={{ fontSize: ui(10), color: colors.foregroundMuted }}>
                       {`${thread.stepCount} steps`}
@@ -508,7 +1097,20 @@ function ThreadsDrawerBody({
                 ) : null}
               </Pressable>
 
-              {selected ? (
+              <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                <Text style={{ fontSize: ui(11), fontWeight: "500", color: colors.foreground }}>
+                  {meta.label}
+                </Text>
+                {onOpenAgentSession ? (
+                  <OpenSessionButton
+                    colors={colors}
+                    label={t("group.thread.openSession")}
+                    onPress={() => onOpenAgentSession(thread.targetBotId, thread.agentId)}
+                  />
+                ) : null}
+              </View>
+
+              {selected && !readOnly ? (
                 <View style={{ gap: 6, borderTopWidth: 1, borderTopColor: colors.border, paddingTop: 8 }}>
                   <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
                     <TextInput
@@ -594,10 +1196,47 @@ function ThreadsDrawerBody({
 
   return (
     <ScrollView style={{ flex: 1 }} contentContainerStyle={{ padding: 12, gap: 14 }}>
-      {renderGroup(t("group.thread.groupAttention"), grouped.attention)}
       {renderGroup(t("group.thread.groupRunning"), grouped.running)}
+      {renderGroup(t("group.thread.groupAttention"), grouped.attention)}
       {renderGroup(t("group.thread.groupDone"), grouped.done)}
     </ScrollView>
+  );
+}
+
+/** 醒目的「查看会话（↗）」按钮。 */
+function OpenSessionButton({
+  colors,
+  label,
+  onPress,
+}: {
+  colors: Colors;
+  label: string;
+  onPress(): void;
+}) {
+  const { hovered, hoverProps } = useHover();
+  return (
+    <Pressable
+      accessibilityRole="button"
+      accessibilityLabel={label}
+      onPress={onPress}
+      {...hoverProps}
+      style={({ pressed }) => ({
+        flexDirection: "row",
+        alignItems: "center",
+        gap: 4,
+        paddingHorizontal: 8,
+        paddingVertical: 3,
+        borderRadius: 6,
+        borderWidth: 1,
+        borderColor: withAlpha(colors.accent, 0.45),
+        backgroundColor: pressed || hovered ? withAlpha(colors.accent, 0.18) : colors.surface2,
+      })}
+    >
+      <Text style={{ fontSize: ui(11), fontWeight: "600", color: colors.foreground }}>
+        {label}
+      </Text>
+      <Icon name="ExternalLink" size={11} color={colors.accent} />
+    </Pressable>
   );
 }
 
@@ -785,43 +1424,4 @@ export function LibraryPreview({ colors, roomId, itemId }: { colors: Colors; roo
   </View>;
 }
 
-function SmallActionChip({
-  colors,
-  icon,
-  label,
-  destructive = false,
-  onPress,
-}: {
-  colors: Colors;
-  icon: string;
-  label: string;
-  destructive?: boolean;
-  onPress(): void;
-}) {
-  const { hovered, hoverProps } = useHover();
-  const tint = destructive ? colors.statusDanger : colors.foregroundMuted;
-  return (
-    <Pressable
-      accessibilityRole="button"
-      accessibilityLabel={label}
-      onPress={onPress}
-      {...hoverProps}
-      style={({ pressed }) => ({
-        flexDirection: "row",
-        alignItems: "center",
-        gap: 4,
-        paddingHorizontal: 7,
-        paddingVertical: 4,
-        borderRadius: 6,
-        borderWidth: 1,
-        borderColor: destructive ? withAlpha(colors.statusDanger, 0.35) : colors.border,
-        backgroundColor: pressed || hovered ? colors.surface2 : colors.surface0,
-      })}
-    >
-      <Icon name={icon} size={11} color={tint} />
-      <Text style={{ fontSize: ui(11), color: colors.foreground }}>
-        {label}
-      </Text>
-    </Pressable>
-  );
-}
+

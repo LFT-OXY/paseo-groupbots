@@ -1,9 +1,31 @@
 import type { PluginTheme } from "@getpaseo/plugin";
-import { Icon, ScrollView, TextInput, useToast } from "@getpaseo/plugin/client/ui";
+import { useRpc } from "@getpaseo/plugin/client";
+import { Icon, Modal, ScrollView, SettingsAction, SettingsCard, SettingsRow, TextInput, useToast } from "@getpaseo/plugin/client/ui";
 import { useQuery } from "@tanstack/react-query";
-import { useEffect, useMemo, useRef, useState } from "react";
-import { ActivityIndicator, Platform, Pressable, Text, View, type LayoutRectangle } from "react-native";
-import type { Bot, BotGroup } from "../../shared/bot";
+import { useCallback, useEffect, useMemo, useRef, useState, type RefObject } from "react";
+import {
+  ActivityIndicator,
+  Platform,
+  Pressable,
+  Text,
+  View,
+  useWindowDimensions,
+  type LayoutRectangle,
+  type NativeScrollEvent,
+  type NativeSyntheticEvent,
+  type ScrollView as NativeScrollView,
+  type TextInput as NativeTextInput,
+} from "react-native";
+import {
+  newAttachmentId,
+  normalizeMimeType,
+  preflightFile,
+  toGroupWire,
+  type ComposerAttachment,
+  type WireAttachment,
+  type WireImage,
+} from "../../shared/attachments";
+import type { Bot, BotGroup, ChatModelOverride } from "../../shared/bot";
 import {
   resolveGroupMentions,
   type GroupMessage,
@@ -13,13 +35,18 @@ import {
   type RoomMember,
   type RoomMemberStatus,
 } from "../../shared/group-room";
+import { uploadRpc } from "../../shared/rpc";
+import { AttachmentPill, PendingAttachmentPill } from "../AttachmentPill";
 import { GroupInteractionCard } from "./GroupInteractionCard";
 import { threadTimelineSummary } from "./timeline";
 import { groupDraftKey, groupDrafts, useGroupDraft } from "./drafts";
 import { PermissionCard } from "../chat/Permission";
 import { Avatar } from "../Avatar";
+import type { BotHost } from "../data";
 import { Markdown } from "../Markdown";
 import { useI18n } from "../i18n";
+import { scrollMenuItemIntoView, type MenuItemLayout, type ScrollableMenuRef } from "../lib/menu-scroll";
+import { getScrollMemory, groupScrollMemoryKey, setScrollMemory } from "../lib/scroll-memory";
 import { CONTENT_MAX_WIDTH, errorText, nativeTokens, placeholderColor, useHover, withAlpha } from "../native";
 import type { PaseoApi } from "../paseo";
 import { content, ui } from "../typography";
@@ -29,13 +56,35 @@ import {
   parseMentionQuery,
   replaceMentionToken,
 } from "../chat/composer/mention";
-import { isImeComposing, type ComposerKeyEvent } from "../chat/composer/logic";
-import { measureAnchor, useMenu } from "../ui/Menu";
+import { useInputHeight } from "../chat/composer/height";
+import {
+  isImeComposing,
+  MIN_INPUT_HEIGHT_NATIVE,
+  MIN_INPUT_HEIGHT_WEB,
+  resolveEnterKey,
+  resolveMaxInputHeight,
+  type ComposerKeyEvent,
+} from "../chat/composer/logic";
+import { useSendBehavior } from "../chat/composer/storage";
+import { measureAnchor, useMenu, type MenuEntry } from "../ui/Menu";
+import { tooltip } from "../ui/Tooltip";
 import { useChat } from "../useChat";
+import {
+  decodeUtf8,
+  domNode,
+  listenForFileDrop,
+  listenForImagePaste,
+  pickFileHandles,
+  scrollWebListToEnd,
+  scrollWebListToOffset,
+  type FileHandle,
+} from "../web";
 import { InviteMembersDialog } from "./GroupDialogs";
-import { GroupRightDrawer, toggleRightDrawer, type GroupDrawerTab } from "./GroupRightDrawer";
+import { countActiveWorkItems, GroupRightDrawer, toggleRightDrawer, type GroupDrawerTab } from "./GroupRightDrawer";
 
 type Colors = PluginTheme["colors"];
+const isWeb = Platform.OS === "web";
+const GROUP_BOTTOM_THRESHOLD = 40;
 
 export type BubbleAlignment = "right" | "left" | "center";
 
@@ -62,19 +111,30 @@ export interface GroupChatPaneProps {
   groups: readonly BotGroup[];
   loopCap: number;
   localApi: PaseoApi | null;
+  localHost?: BotHost | null;
   compact: boolean;
   bottomInset: number;
   onBack?(): void;
   onRenameRoom(): void;
-  onSendMessage(roomId: string, text: string, mentions: string[]): Promise<void>;
+  onSendMessage(
+    roomId: string,
+    text: string,
+    mentions: string[],
+    payload?: { images: WireImage[]; attachments: WireAttachment[] },
+  ): Promise<void>;
   onSetPrimary(botId: string): Promise<void>;
   onToggleMemberStatus(botId: string, nextStatus: RoomMemberStatus): Promise<void>;
   onInviteMembers(botIds: string[], syncSummary: boolean): Promise<void>;
   onRemoveMember(botId: string): Promise<void>;
+  onSetMemberModel?(
+    botId: string,
+    modelOverride: ChatModelOverride | null,
+  ): Promise<{ notice?: string | null; partialWarning?: string | null }>;
   onContinue1v1(botId: string): Promise<void>;
   onSteerThread(threadId: string, text: string): Promise<void>;
   onStopThread(threadId: string): Promise<void>;
   onContinueLoop(): Promise<void>;
+  onOpenAgentSession?(botId: string, agentId: string): void;
 }
 
 export function GroupChatPane(props: GroupChatPaneProps) {
@@ -91,6 +151,7 @@ function GroupChatPaneContent({
   groups,
   loopCap,
   localApi,
+  localHost = null,
   compact,
   bottomInset,
   onBack,
@@ -100,26 +161,122 @@ function GroupChatPaneContent({
   onToggleMemberStatus,
   onInviteMembers,
   onRemoveMember,
+  onSetMemberModel,
   onContinue1v1,
   onSteerThread,
   onStopThread,
   onContinueLoop,
+  onOpenAgentSession,
 }: GroupChatPaneProps) {
   const { t, bi } = useI18n();
   const tokens = nativeTokens(colors);
   const toast = useToast();
   const menu = useMenu();
+  const upload = useRpc(uploadRpc);
+  const { height: windowHeight } = useWindowDimensions();
+  // 遵循用户发送行为偏好（群聊为非阻塞异步路由，桌面端 Enter 发送、Shift+Enter 换行）。
+  useSendBehavior();
 
   const [drawer, setDrawer] = useState<GroupDrawerTab | null>(null);
   const [inviteOpen, setInviteOpen] = useState(false);
   const [expandedThreadId, setExpandedThreadId] = useState<string | null>(null);
   const draftKey = groupDraftKey(hostId, roomId);
-  const { text: draft, mentions: explicitMentions, sending } = useGroupDraft(draftKey);
+  const { text: draft, mentions: explicitMentions, attachments: draftAttachments, sending } = useGroupDraft(draftKey);
+  const [pendingAttachments, setPendingAttachments] = useState<{ id: string; name: string }[]>([]);
+  const [pasting, setPasting] = useState(false);
   const [mentionDismissed, setMentionDismissed] = useState(false);
+  const [mentionKeyNavNonce, setMentionKeyNavNonce] = useState(0);
   const [activeMentionBotId, setActiveMentionBotId] = useState<string | null>(null);
   const hoverGuardRef = useRef(createPointerHoverGuard());
+  const mentionScrollRef = useRef<ScrollableMenuRef | null>(null);
+  const mentionScrollOffsetRef = useRef(0);
+  const mentionViewportHeightRef = useRef(240);
+  const mentionItemLayoutsRef = useRef(new Map<string, MenuItemLayout>());
+  const mentionItemRefs = useRef(new Map<string, unknown>());
+  const lastMentionScrolledNonceRef = useRef(0);
   const [continuingLoop, setContinuingLoop] = useState(false);
-  const scrollRef = useRef<{ scrollToEnd?: (opts?: { animated?: boolean }) => void } | null>(null);
+
+  const paneRef = useRef<View>(null);
+  const inputRef = useRef<NativeTextInput>(null);
+  const attachRef = useRef<View>(null);
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  // 会话滚动位置记忆（PRD 2.4）：首次进入滚底，切回时恢复上次停留位置或保持贴底。
+  const scrollMemoryKey = groupScrollMemoryKey(roomId);
+  const initialMemoryRef = useRef<ReturnType<typeof getScrollMemory> | undefined>(undefined);
+  if (initialMemoryRef.current === undefined) {
+    initialMemoryRef.current = getScrollMemory(scrollMemoryKey);
+  }
+  const initialOffset = initialMemoryRef.current?.mode === "offset" ? initialMemoryRef.current.scrollTop : null;
+  const scrollRef = useRef<(NativeScrollView & { getScrollableNode?: () => unknown }) | null>(null);
+  const isAtBottomRef = useRef(initialOffset === null);
+  const pendingRestoreOffsetRef = useRef<number | null>(initialOffset);
+  const initialScrollPendingRef = useRef(initialOffset === null);
+  const scrollMetricsRef = useRef({ offset: initialOffset ?? 0, content: 0, viewport: 0 });
+
+  const restoreSettleTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const clearRestoreSettleTimer = useCallback(() => {
+    if (restoreSettleTimerRef.current !== null) {
+      clearTimeout(restoreSettleTimerRef.current);
+      restoreSettleTimerRef.current = null;
+    }
+  }, []);
+  useEffect(() => clearRestoreSettleTimer, [clearRestoreSettleTimer]);
+
+  const scrollToEndNow = useCallback((animated: boolean) => {
+    clearRestoreSettleTimer();
+    pendingRestoreOffsetRef.current = null;
+    isAtBottomRef.current = true;
+    setScrollMemory(scrollMemoryKey, { mode: "bottom" });
+    if (isWeb && scrollRef.current && typeof scrollRef.current.getScrollableNode === "function") {
+      scrollWebListToEnd(scrollRef.current as { getScrollableNode(): unknown }, animated);
+    } else {
+      scrollRef.current?.scrollToEnd?.({ animated });
+    }
+  }, [scrollMemoryKey, clearRestoreSettleTimer]);
+
+  const scrollToOffsetNow = useCallback((offset: number) => {
+    if (isWeb && scrollRef.current && typeof scrollRef.current.getScrollableNode === "function") {
+      scrollWebListToOffset(scrollRef.current as { getScrollableNode(): unknown }, offset, false);
+    } else {
+      scrollRef.current?.scrollTo?.({ y: Math.max(0, offset), animated: false });
+    }
+    scrollMetricsRef.current.offset = Math.max(0, offset);
+  }, []);
+
+  const tryRestoreGroupScroll = useCallback((target: number) => {
+    scrollToOffsetNow(target);
+    const { content, viewport } = scrollMetricsRef.current;
+    if (viewport > 0 && content >= target + viewport) {
+      clearRestoreSettleTimer();
+      pendingRestoreOffsetRef.current = null;
+      return;
+    }
+    clearRestoreSettleTimer();
+    restoreSettleTimerRef.current = setTimeout(() => {
+      restoreSettleTimerRef.current = null;
+      if (pendingRestoreOffsetRef.current === target) {
+        scrollToOffsetNow(target);
+        pendingRestoreOffsetRef.current = null;
+      }
+    }, 300);
+  }, [scrollToOffsetNow, clearRestoreSettleTimer]);
+
+  const minInputHeight = isWeb ? MIN_INPUT_HEIGHT_WEB : MIN_INPUT_HEIGHT_NATIVE;
+  const inputHeight = useInputHeight(
+    inputRef,
+    draft,
+    minInputHeight,
+    resolveMaxInputHeight(windowHeight),
+    content(),
+    Boolean(snapshot && !snapshot.room.archivedAt),
+  );
 
   const botsById = useMemo(() => new Map(bots.map((bot) => [bot.id, bot])), [bots]);
   const teamNameByBotId = useMemo(() => {
@@ -168,6 +325,114 @@ function GroupChatPaneContent({
     }
   }, [mentionsVisible, filteredMentionMembers, activeMentionBotId]);
 
+  // 群聊 @ 候选浮层键盘导航自动滚动跟随（PRD 2.6）：仅在 keyboardNavNonce 递增时触发。
+  useEffect(() => {
+    if (
+      !mentionsVisible ||
+      mentionKeyNavNonce <= 0 ||
+      mentionKeyNavNonce === lastMentionScrolledNonceRef.current ||
+      !activeMentionBotId
+    ) {
+      return;
+    }
+    lastMentionScrolledNonceRef.current = mentionKeyNavNonce;
+    scrollMenuItemIntoView({
+      itemNodeRef: mentionItemRefs.current.get(activeMentionBotId),
+      scrollViewRef: mentionScrollRef.current,
+      itemLayout: mentionItemLayoutsRef.current.get(activeMentionBotId),
+      scrollOffset: mentionScrollOffsetRef.current,
+      viewportHeight: mentionViewportHeightRef.current,
+    });
+  }, [mentionsVisible, mentionKeyNavNonce, activeMentionBotId]);
+
+  // 群聊附件处理：剪贴板粘贴图片、菜单选文件、整窗拖拽文件（PRD 2.2）。
+  const uploadTargetBotId = snapshot?.room.primaryBotId ?? snapshot?.room.members[0]?.botId ?? null;
+  const isReadOnlyRoom = Boolean(snapshot?.room.archivedAt);
+  const canUploadFiles = Boolean(uploadTargetBotId && (localHost ? localHost.isLocal : true));
+
+  const addFiles = useCallback(
+    async (files: FileHandle[]) => {
+      if (isReadOnlyRoom || files.length === 0) return;
+      const accepted: { file: FileHandle; kind: ComposerAttachment["kind"]; mimeType: string; pendingId: string }[] = [];
+      for (const file of files) {
+        const mimeType = normalizeMimeType(file.mimeType) || "application/octet-stream";
+        const { kind, reason } = preflightFile(file.name, mimeType, file.size, canUploadFiles);
+        if (reason) {
+          toast.error(`${file.name}: ${reason}`);
+          continue;
+        }
+        accepted.push({ file, kind, mimeType, pendingId: newAttachmentId() });
+      }
+      if (accepted.length === 0) return;
+      setPendingAttachments((current) => [...current, ...accepted.map((entry) => ({ id: entry.pendingId, name: entry.file.name }))]);
+      for (const { file, kind, mimeType, pendingId } of accepted) {
+        try {
+          const base64 = await file.readBase64();
+          let attachment: ComposerAttachment;
+          if (kind === "image") {
+            attachment = { kind, id: newAttachmentId(), name: file.name, mimeType, size: file.size, data: base64 };
+          } else if (kind === "text") {
+            attachment = { kind, id: newAttachmentId(), name: file.name, size: file.size, text: decodeUtf8(base64) };
+          } else {
+            if (!uploadTargetBotId) {
+              toast.error(bi("No target bot available for file upload.", "当前群暂无可用的文件上传目标 Bot。"));
+              continue;
+            }
+            const stored = await upload({ botId: uploadTargetBotId, fileName: file.name, dataBase64: base64 });
+            attachment = { kind, id: newAttachmentId(), name: file.name, mimeType, size: stored.size, path: stored.path };
+          }
+          const latestDraft = groupDrafts.read(draftKey);
+          groupDrafts.patch(draftKey, { attachments: [...latestDraft.attachments, attachment] });
+        } catch (error) {
+          toast.error(error instanceof Error ? error.message : bi("Failed to upload file", "上传文件失败"));
+        } finally {
+          if (mountedRef.current) {
+            setPendingAttachments((current) => current.filter((entry) => entry.id !== pendingId));
+          }
+        }
+      }
+    },
+    [isReadOnlyRoom, canUploadFiles, uploadTargetBotId, upload, draftKey, toast, bi],
+  );
+
+  const addFilesRef = useRef(addFiles);
+  addFilesRef.current = addFiles;
+  const dropEnabledRef = useRef(false);
+  dropEnabledRef.current = !isReadOnlyRoom && !sending && pendingAttachments.length === 0;
+
+  // Web 端监听输入框 Cmd/Ctrl+V 粘贴图片
+  useEffect(() => {
+    if (!isWeb || isReadOnlyRoom) return;
+    return listenForImagePaste(domNode(inputRef.current), (files) => void addFilesRef.current(files));
+  }, [isReadOnlyRoom, Boolean(snapshot)]);
+
+  // Web 端监听整窗拖拽文件上传
+  useEffect(() => {
+    if (!isWeb || isReadOnlyRoom) return;
+    const target = domNode(paneRef.current);
+    if (!target) return;
+    return listenForFileDrop(target, {
+      label: bi("Drop files here", "拖拽文件到此处上传"),
+      background: colors.surface0,
+      foreground: colors.foreground,
+      isEnabled: () => dropEnabledRef.current,
+      onFiles: (files) => void addFilesRef.current(files),
+    });
+  }, [isReadOnlyRoom, Boolean(snapshot), colors.surface0, colors.foreground, bi]);
+
+  // 快照就绪后执行首次滚底或恢复历史偏移
+  const messageCount = snapshot?.messages.length ?? 0;
+  useEffect(() => {
+    if (!snapshot || messageCount === 0) return;
+    if (pendingRestoreOffsetRef.current !== null) {
+      tryRestoreGroupScroll(pendingRestoreOffsetRef.current);
+      return;
+    }
+    if (initialScrollPendingRef.current || isAtBottomRef.current) {
+      scrollToEndNow(false);
+    }
+  }, [Boolean(snapshot), messageCount, scrollToEndNow, tryRestoreGroupScroll]);
+
   if (loading && !snapshot) {
     return (
       <View style={{ flex: 1, backgroundColor: colors.surface0, alignItems: "center", justifyContent: "center", gap: 8 }}>
@@ -188,13 +453,17 @@ function GroupChatPaneContent({
   }
 
   const { room, messages, threads, library, runningBotIds } = snapshot;
+  const permissionBotIds = snapshot.permissionBotIds ?? [];
+  const delegations = snapshot.delegations ?? [];
   const readOnly = Boolean(room.archivedAt);
   const threadsById = new Map(threads.map((thread) => [thread.id, thread]));
   const membersById = new Map(room.members.map((member) => [member.botId, member]));
   const primaryBot = room.primaryBotId ? botsById.get(room.primaryBotId) ?? null : null;
   const activeMemberCount = room.members.filter((m) => m.status === "active").length;
-  const activeThreadCount = threads.filter((tr) => tr.status === "running" || tr.status === "permission").length;
-  const backgroundRunningCount = runningBotIds.length + activeThreadCount;
+  const workCounts = countActiveWorkItems(threads, delegations);
+  const activeWorkCount = workCounts.activeTotal;
+  const totalWorkCount = workCounts.total;
+  const backgroundRunningCount = runningBotIds.length + activeWorkCount;
 
   const openBotQuickMenu = (botId: string, anchor: LayoutRectangle) => {
     if (readOnly) return;
@@ -276,12 +545,14 @@ function GroupChatPaneContent({
       if (key.key === "ArrowDown") {
         return consume(() => {
           hoverGuardRef.current.lockKeyboard();
+          setMentionKeyNavNonce((n) => n + 1);
           setActiveMentionBotId(filteredMentionMembers[(currentIdx + 1) % filteredMentionMembers.length]!.botId);
         });
       }
       if (key.key === "ArrowUp") {
         return consume(() => {
           hoverGuardRef.current.lockKeyboard();
+          setMentionKeyNavNonce((n) => n + 1);
           setActiveMentionBotId(
             filteredMentionMembers[(currentIdx - 1 + filteredMentionMembers.length) % filteredMentionMembers.length]!.botId,
           );
@@ -294,25 +565,93 @@ function GroupChatPaneContent({
     if (mentionsVisible && key.key === "Escape") {
       return consume(() => setMentionDismissed(true));
     }
-    if (key.key === "Enter" && !key.shiftKey) {
+    const action = resolveEnterKey(key, { submitOnEnter: !compact, running: false, canQueue: false });
+    if (action && pendingAttachments.length === 0 && !sending) {
       consume(handleSend);
     }
   };
 
+  const pickFiles = async (accept?: string) => {
+    try {
+      const files = await pickFileHandles({ accept });
+      await addFiles(files);
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : bi("Failed to upload file", "上传文件失败"));
+    }
+  };
+
+  const openAttachMenu = async () => {
+    if (readOnly || sending) return;
+    const anchor = await measureAnchor(attachRef);
+    if (!anchor) return;
+    const entries: MenuEntry[] = isWeb
+      ? [
+          { label: bi("Add image", "添加图片"), icon: "Image", onSelect: () => void pickFiles("image/*") },
+          { label: bi("Upload file", "上传文件"), icon: "Paperclip", onSelect: () => void pickFiles() },
+        ]
+      : [
+          {
+            label: bi("Paste text", "粘贴文本"),
+            icon: "ClipboardPaste",
+            onSelect: () => setPasting(true),
+          },
+        ];
+    menu.open({ anchor, align: "start", width: 220, title: bi("Add attachment", "添加附件"), entries });
+  };
+
+  const hasSendableContent = draft.trim().length > 0 || draftAttachments.length > 0;
+  const sendDisabled = !hasSendableContent || sending || pendingAttachments.length > 0 || readOnly;
+
   const handleSend = () => {
     const trimmed = draft.trim();
-    if (!trimmed || sending || readOnly) return;
+    if ((!trimmed && draftAttachments.length === 0) || sending || pendingAttachments.length > 0 || readOnly) return;
     const parsedFromText = resolveGroupMentions(trimmed, memberDescriptors);
     const presentSet = new Set(parsedFromText);
     const activeExplicit = explicitMentions.filter((id) => presentSet.has(id));
     const resolvedMentions = resolveGroupMentions(trimmed, memberDescriptors, activeExplicit);
-    void groupDrafts.send(draftKey, () => onSendMessage(roomId, trimmed, resolvedMentions))
+    const currentAttachments = draftAttachments;
+    const wire = currentAttachments.length > 0 ? toGroupWire(currentAttachments) : undefined;
+    void groupDrafts
+      .send(draftKey, () =>
+        wire
+          ? onSendMessage(roomId, trimmed, resolvedMentions, wire)
+          : onSendMessage(roomId, trimmed, resolvedMentions),
+      )
       .then(() => {
-        scrollRef.current?.scrollToEnd?.({ animated: true });
+        scrollToEndNow(true);
       })
       .catch((err: unknown) => {
         toast.error(errorText(err));
       });
+  };
+
+  const handleMessageScroll = (event: NativeSyntheticEvent<NativeScrollEvent>) => {
+    const { contentOffset, contentSize, layoutMeasurement } = event.nativeEvent;
+    scrollMetricsRef.current = {
+      offset: contentOffset.y,
+      content: contentSize.height,
+      viewport: layoutMeasurement.height,
+    };
+    if (pendingRestoreOffsetRef.current !== null) return;
+    const distance = contentSize.height - (contentOffset.y + layoutMeasurement.height);
+    const atBottom = distance <= GROUP_BOTTOM_THRESHOLD;
+    // 首次滚底期间（用户尚未主动滚轮/触摸前），忽略尚未滚到底的程序性 onScroll，防止首屏撑高中断滚底。
+    if (initialScrollPendingRef.current && !atBottom) return;
+    if (atBottom) initialScrollPendingRef.current = false;
+    isAtBottomRef.current = atBottom;
+    setScrollMemory(scrollMemoryKey, atBottom ? { mode: "bottom" } : { mode: "offset", scrollTop: contentOffset.y });
+  };
+
+  const handleMessageContentSizeChange = (_width: number, height: number) => {
+    const prevHeight = scrollMetricsRef.current.content;
+    scrollMetricsRef.current.content = height;
+    if (pendingRestoreOffsetRef.current !== null) {
+      tryRestoreGroupScroll(pendingRestoreOffsetRef.current);
+      return;
+    }
+    if ((initialScrollPendingRef.current || isAtBottomRef.current) && height !== prevHeight) {
+      scrollToEndNow(false);
+    }
   };
 
   const composerPlaceholder = primaryBot
@@ -325,12 +664,16 @@ function GroupChatPaneContent({
       mode={drawer}
       room={room}
       threads={threads}
+      delegations={delegations}
       library={library}
       botsById={botsById}
       teamNameByBotId={teamNameByBotId}
       expandedThreadId={expandedThreadId}
       compact={compact}
       readOnly={readOnly}
+      localHost={localHost}
+      runningBotIds={runningBotIds}
+      permissionBotIds={permissionBotIds}
       onClose={() => setDrawer(null)}
       onInviteMembers={() => setInviteOpen(true)}
       onSetPrimary={(botId) => void onSetPrimary(botId).catch((err: unknown) => toast.error(errorText(err)))}
@@ -339,16 +682,19 @@ function GroupChatPaneContent({
       }
       onContinue1v1={(botId) => void onContinue1v1(botId).catch((err: unknown) => toast.error(errorText(err)))}
       onRemoveMember={(botId) => void onRemoveMember(botId).catch((err: unknown) => toast.error(errorText(err)))}
+      onSetMemberModel={onSetMemberModel}
       onFocusThread={(threadId) => setExpandedThreadId((prev) => (prev === threadId ? null : threadId))}
       onSteerThread={onSteerThread}
       onStopThread={onStopThread}
+      onOpenAgentSession={onOpenAgentSession}
+      onOpenThreads={() => setDrawer("threads")}
     />
   ) : null;
 
   return (
     <View style={{ flex: 1, minHeight: 0, flexDirection: "row", backgroundColor: colors.surface0 }}>
       {/* 左侧主聊区 */}
-      <View style={{ flex: 1, minWidth: 0, minHeight: 0 }}>
+      <View ref={paneRef} collapsable={false} style={{ flex: 1, minWidth: 0, minHeight: 0 }}>
         {/* 极简顶栏（修订②：移除横向成员条，成员管理收口到右侧群成员抽屉） */}
         <View
           style={{
@@ -440,9 +786,9 @@ function GroupChatPaneContent({
             colors={colors}
             icon="GitBranch"
             label={compact ? "" : t("group.drawer.threads")}
-            badge={activeThreadCount > 0 ? `${activeThreadCount}/${threads.length}` : threads.length > 0 ? String(threads.length) : undefined}
+            badge={activeWorkCount > 0 ? `${activeWorkCount}/${totalWorkCount}` : totalWorkCount > 0 ? String(totalWorkCount) : undefined}
             active={drawer === "threads"}
-            highlight={activeThreadCount > 0}
+            highlight={activeWorkCount > 0}
             onPress={() => setDrawer((prev) => toggleRightDrawer(prev, "threads"))}
           />
           <DrawerToggleButton
@@ -463,11 +809,36 @@ function GroupChatPaneContent({
           />
         </View>
 
-        {/* 主消息流（修订①：用户靠右、Bot 靠左、系统居中、Thread 折叠卡） */}
+        {/* 主消息流（修订①：用户靠右、Bot 靠左、系统居中、Thread 折叠卡；PRD 2.4 记忆滚动位置） */}
+        <View
+          style={{ flex: 1, minHeight: 0 }}
+          {...(isWeb
+            ? {
+                onWheel: () => {
+                  pendingRestoreOffsetRef.current = null;
+                  initialScrollPendingRef.current = false;
+                },
+                onTouchStart: () => {
+                  pendingRestoreOffsetRef.current = null;
+                  initialScrollPendingRef.current = false;
+                },
+                onPointerDown: () => {
+                  pendingRestoreOffsetRef.current = null;
+                  initialScrollPendingRef.current = false;
+                },
+              }
+            : {})}
+        >
         <ScrollView
           ref={scrollRef as never}
           style={{ flex: 1 }}
           keyboardShouldPersistTaps="handled"
+          scrollEventThrottle={16}
+          onScroll={handleMessageScroll}
+          onContentSizeChange={handleMessageContentSizeChange}
+          onLayout={(event) => {
+            scrollMetricsRef.current.viewport = event.nativeEvent.layout.height;
+          }}
           contentContainerStyle={{
             paddingHorizontal: compact ? 12 : 20,
             paddingVertical: 16,
@@ -579,36 +950,71 @@ function GroupChatPaneContent({
                   onToggle={() => setExpandedThreadId((prev) => (prev === thread.id ? null : thread.id))}
                   onSteer={(text) => onSteerThread(thread.id, text)}
                   onStop={() => onStopThread(thread.id)}
+                  onOpenAgentSession={onOpenAgentSession}
                 />
               );
             }
 
             if (alignment === "right") {
+              const messageAttachments = message.attachments ?? [];
+              const hasText = message.text.trim().length > 0;
               return (
                 <View
                   key={message.id}
                   style={{
                     alignSelf: "flex-end",
                     maxWidth: "80%",
+                    minWidth: 0,
                     alignItems: "flex-end",
                     gap: 4,
                   }}
                 >
-                  <View
-                    style={{
-                      paddingHorizontal: 12,
-                      paddingVertical: 9,
-                      borderRadius: 14,
-                      borderBottomRightRadius: 4,
-                      backgroundColor: withAlpha(colors.accent, 0.16),
-                      borderWidth: 1,
-                      borderColor: withAlpha(colors.accent, 0.3),
-                    }}
-                  >
-                    <Text style={{ fontSize: ui(14), color: colors.foreground, lineHeight: ui(20) }}>
-                      {message.text}
-                    </Text>
-                  </View>
+                  {messageAttachments.length > 0 ? (
+                    <View
+                      style={{
+                        flexDirection: "row",
+                        flexWrap: "wrap",
+                        justifyContent: "flex-end",
+                        gap: 6,
+                        maxWidth: "100%",
+                      }}
+                    >
+                      {messageAttachments.map((attachment) => (
+                        <AttachmentPill key={attachment.id} colors={colors} attachment={attachment} />
+                      ))}
+                    </View>
+                  ) : null}
+                  {hasText ? (
+                    <View
+                      style={{
+                        maxWidth: "100%",
+                        minWidth: 0,
+                        overflow: "hidden",
+                        paddingHorizontal: 12,
+                        paddingVertical: 9,
+                        borderRadius: 14,
+                        borderBottomRightRadius: 4,
+                        backgroundColor: withAlpha(colors.accent, 0.16),
+                        borderWidth: 1,
+                        borderColor: withAlpha(colors.accent, 0.3),
+                      }}
+                    >
+                      <Text
+                        style={[
+                          { fontSize: ui(14), color: colors.foreground, lineHeight: ui(20) },
+                          isWeb
+                            ? ({
+                                overflowWrap: "anywhere",
+                                wordBreak: "break-word",
+                                whiteSpace: "pre-wrap",
+                              } as object)
+                            : null,
+                        ]}
+                      >
+                        {message.text}
+                      </Text>
+                    </View>
+                  ) : null}
                   <Text style={{ fontSize: ui(10), color: colors.foregroundMuted }}>
                     {formatClock(message.createdAt)}
                   </Text>
@@ -631,6 +1037,7 @@ function GroupChatPaneContent({
           })}
           {!readOnly ? room.members.filter((member) => member.agentId).map((member) => <AgentPermissions hostId={hostId} key={member.agentId} colors={colors} api={localApi} agentId={member.agentId!} />) : null}
           {!readOnly ? threads.map((thread) => <AgentPermissions hostId={hostId} key={thread.agentId} colors={colors} api={localApi} agentId={thread.agentId} />) : null}
+          {!readOnly ? delegations.filter((d) => d.status === "running" || d.status === "permission").map((delegation) => <AgentPermissions hostId={hostId} key={delegation.agentId} colors={colors} api={localApi} agentId={delegation.agentId} />) : null}
           {!readOnly ? [...new Set(snapshot.pendingInteractionIds)].map((id) => <GroupInteractionCard
             key={id}
             id={id}
@@ -645,6 +1052,7 @@ function GroupChatPaneContent({
             }}
           />) : null}
         </ScrollView>
+        </View>
 
         {!readOnly ? <>
         {/* 非阻塞运行提示条 + 与原版 Composer 统一外观的智能输入框（绝不锁死输入框） */}
@@ -660,24 +1068,30 @@ function GroupChatPaneContent({
         >
           <View style={{ maxWidth: CONTENT_MAX_WIDTH, width: "100%", gap: 10 }}>
             {backgroundRunningCount > 0 ? (
-              <View
-                style={{
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel={t("group.composer.asyncHint", { count: backgroundRunningCount })}
+                onPress={() => setDrawer("threads")}
+                style={({ pressed }) => ({
                   flexDirection: "row",
                   alignItems: "center",
                   gap: 6,
                   paddingHorizontal: 10,
                   paddingVertical: 5,
                   borderRadius: 8,
-                  backgroundColor: withAlpha(tokens.statusDotRunning, 0.1),
+                  backgroundColor: pressed
+                    ? withAlpha(tokens.statusDotRunning, 0.18)
+                    : withAlpha(tokens.statusDotRunning, 0.1),
                   borderWidth: 1,
                   borderColor: withAlpha(tokens.statusDotRunning, 0.25),
-                }}
+                })}
               >
                 <ActivityIndicator size="small" color={tokens.statusDotRunning} />
-                <Text style={{ fontSize: ui(11), color: colors.foregroundMuted }}>
+                <Text numberOfLines={1} style={{ flex: 1, fontSize: ui(11), color: colors.foregroundMuted }}>
                   {t("group.composer.asyncHint", { count: backgroundRunningCount })}
                 </Text>
-              </View>
+                <Icon name="ChevronRight" size={12} color={colors.foregroundMuted} />
+              </Pressable>
             ) : null}
 
             <View style={{ position: "relative" }}>
@@ -710,9 +1124,17 @@ function GroupChatPaneContent({
                     </View>
                   ) : (
                     <ScrollView
+                      ref={mentionScrollRef as never}
                       keyboardShouldPersistTaps="always"
                       style={{ flexGrow: 0, flexShrink: 1 }}
                       contentContainerStyle={{ paddingVertical: 4 }}
+                      scrollEventThrottle={16}
+                      onScroll={(event) => {
+                        mentionScrollOffsetRef.current = event.nativeEvent.contentOffset.y;
+                      }}
+                      onLayout={(event) => {
+                        mentionViewportHeightRef.current = event.nativeEvent.layout.height;
+                      }}
                     >
                       {filteredMentionMembers.map((member) => {
                         const bot = botsById.get(member.botId);
@@ -742,6 +1164,14 @@ function GroupChatPaneContent({
                         return (
                           <Pressable
                             key={member.botId}
+                            ref={(node) => {
+                              if (node) mentionItemRefs.current.set(member.botId, node);
+                              else mentionItemRefs.current.delete(member.botId);
+                            }}
+                            onLayout={(event) => {
+                              const { y, height } = event.nativeEvent.layout;
+                              mentionItemLayoutsRef.current.set(member.botId, { y, height });
+                            }}
                             accessibilityRole="menuitem"
                             accessibilityLabel={bot?.name ?? member.botId}
                             {...webPointerProps}
@@ -796,9 +1226,10 @@ function GroupChatPaneContent({
                 </View>
               ) : null}
 
-              {/* 输入框卡片：沿用原版 Composer 视觉规范，关闭浏览器默认焦点粗框 */}
+              {/* 输入框卡片：沿用原版 Composer 视觉规范，支持自适应高度与全套附件能力（不含 ModelPicker / ContextMeter） */}
               <View
                 style={{
+                  flexShrink: 1,
                   gap: 12,
                   backgroundColor: colors.surface1,
                   borderWidth: 1,
@@ -808,26 +1239,49 @@ function GroupChatPaneContent({
                   paddingHorizontal: compact ? 12 : 16,
                 }}
               >
+                {draftAttachments.length > 0 || pendingAttachments.length > 0 ? (
+                  <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
+                    {draftAttachments.map((attachment) => (
+                      <AttachmentPill
+                        key={attachment.id}
+                        colors={colors}
+                        attachment={attachment}
+                        alwaysShowRemove={!isWeb || compact}
+                        disabled={sending}
+                        onRemove={() =>
+                          groupDrafts.patch(draftKey, {
+                            attachments: groupDrafts.read(draftKey).attachments.filter((entry) => entry.id !== attachment.id),
+                          })
+                        }
+                      />
+                    ))}
+                    {pendingAttachments.map((entry) => (
+                      <PendingAttachmentPill key={entry.id} colors={colors} name={entry.name} />
+                    ))}
+                  </View>
+                ) : null}
+
                 <TextInput
+                  ref={inputRef}
                   multiline
                   value={draft}
                   onChangeText={handleDraftChange}
                   placeholder={composerPlaceholder}
                   placeholderTextColor={placeholderColor(colors)}
+                  scrollEnabled={inputHeight.scrollEnabled}
                   onKeyPress={handleComposerKeyPress}
+                  {...(isWeb ? ({ dataSet: { pbComposerInput: "true" } } as object) : {})}
                   style={[
                     {
                       flexShrink: 1,
                       width: "100%",
-                      minHeight: compact ? 24 : 28,
-                      maxHeight: 160,
                       color: colors.foreground,
                       fontSize: content(),
                       fontWeight: "normal",
                       padding: 0,
                       textAlignVertical: "top",
                     },
-                    Platform.OS === "web"
+                    isWeb
                       ? ({
                           lineHeight: content() * 1.4,
                           outlineStyle: "none",
@@ -836,24 +1290,36 @@ function GroupChatPaneContent({
                           scrollbarGutter: "stable",
                         } as object)
                       : null,
+                    inputHeight.style,
                   ]}
                 />
 
                 <View
                   style={{
+                    flexShrink: 0,
                     flexDirection: "row",
                     alignItems: "center",
                     justifyContent: "space-between",
+                    gap: 8,
                     marginHorizontal: -4,
                   }}
                 >
-                  <Text numberOfLines={1} style={{ fontSize: ui(12), color: colors.foregroundMuted, flex: 1 }}>
-                    {primaryBot ? t("group.primaryLabel", { name: primaryBot.name }) : t("group.noPrimary")}
-                  </Text>
+                  <View style={{ flex: 1, minWidth: 0, flexDirection: "row", alignItems: "center", gap: 6 }}>
+                    <GroupAttachButton
+                      colors={colors}
+                      anchorRef={attachRef}
+                      iconSize={isWeb ? 16 : 20}
+                      disabled={sending || readOnly}
+                      onPress={() => void openAttachMenu()}
+                    />
+                    <Text numberOfLines={1} style={{ fontSize: ui(12), color: colors.foregroundMuted, flex: 1, minWidth: 0 }}>
+                      {primaryBot ? t("group.primaryLabel", { name: primaryBot.name }) : t("group.noPrimary")}
+                    </Text>
+                  </View>
                   <Pressable
                     accessibilityRole="button"
                     accessibilityLabel={bi("Send", "发送")}
-                    disabled={!draft.trim() || sending}
+                    disabled={sendDisabled}
                     onPress={handleSend}
                     style={({ pressed }) => ({
                       width: 30,
@@ -862,10 +1328,10 @@ function GroupChatPaneContent({
                       alignItems: "center",
                       justifyContent: "center",
                       backgroundColor: colors.accent,
-                      opacity: !draft.trim() || sending ? 0.35 : pressed ? 0.85 : 1,
+                      opacity: sendDisabled ? 0.35 : pressed ? 0.85 : 1,
                     })}
                   >
-                    {sending ? (
+                    {sending || pendingAttachments.length > 0 ? (
                       <ActivityIndicator size="small" color={colors.accentForeground} />
                     ) : (
                       <Icon name="ArrowUp" size={16} color={colors.accentForeground} />
@@ -897,6 +1363,24 @@ function GroupChatPaneContent({
         >
           {rightDrawerElement}
         </View>
+      ) : null}
+
+      {/* 移动端粘贴文本弹窗 */}
+      {pasting && !readOnly ? (
+        <GroupPasteTextSheet
+          colors={colors}
+          onClose={() => setPasting(false)}
+          onAttach={(pasted, title) => {
+            const latestDraft = groupDrafts.read(draftKey);
+            groupDrafts.patch(draftKey, {
+              attachments: [
+                ...latestDraft.attachments,
+                { kind: "text", id: newAttachmentId(), name: title, size: pasted.length, text: pasted },
+              ],
+            });
+            setPasting(false);
+          }}
+        />
       ) : null}
 
       {/* 邀请成员进群弹窗 */}
@@ -941,7 +1425,7 @@ function BotMessageBubble({
   };
 
   return (
-    <View style={{ alignSelf: "flex-start", maxWidth: "85%", flexDirection: "row", alignItems: "flex-start", gap: 10 }}>
+    <View style={{ alignSelf: "flex-start", maxWidth: "85%", minWidth: 0, flexDirection: "row", alignItems: "flex-start", gap: 10 }}>
       <View ref={triggerRef} collapsable={false}>
         <Pressable accessibilityRole="button" onPress={handleOpenMenu}>
           {bot ? (
@@ -963,7 +1447,7 @@ function BotMessageBubble({
         </Pressable>
       </View>
 
-      <View style={{ flexShrink: 1, minWidth: 0, gap: 4 }}>
+      <View style={{ flexShrink: 1, minWidth: 0, maxWidth: "100%", gap: 4 }}>
         {/* Bot 名称 + 团队标签 + 主控微标 + 时间 */}
         <Pressable
           accessibilityRole="button"
@@ -1000,6 +1484,9 @@ function BotMessageBubble({
         {/* 消息正文气泡 */}
         <View
           style={{
+            maxWidth: "100%",
+            minWidth: 0,
+            overflow: "hidden",
             paddingHorizontal: 12,
             paddingVertical: 9,
             borderRadius: 14,
@@ -1035,6 +1522,7 @@ function ThreadCollapseCard({
   onToggle,
   onSteer,
   onStop,
+  onOpenAgentSession,
 }: {
   colors: Colors;
   thread: GroupThread;
@@ -1045,6 +1533,7 @@ function ThreadCollapseCard({
   onToggle(): void;
   onSteer(text: string): Promise<void>;
   onStop(): Promise<void>;
+  onOpenAgentSession?(botId: string, agentId: string): void;
 }) {
   const { t } = useI18n();
   const tokens = nativeTokens(colors);
@@ -1120,6 +1609,33 @@ function ThreadCollapseCard({
           <Text style={{ fontSize: ui(11), color: colors.foreground }}>
             {expanded ? t("group.thread.collapse") : t("group.thread.expand")}
           </Text>
+          {onOpenAgentSession ? (
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={t("group.thread.openFullSession")}
+              onPress={(event) => {
+                event?.stopPropagation?.();
+                onOpenAgentSession(thread.targetBotId, thread.agentId);
+              }}
+              style={({ pressed }) => ({
+                marginLeft: "auto",
+                flexDirection: "row",
+                alignItems: "center",
+                gap: 4,
+                paddingHorizontal: 7,
+                paddingVertical: 2,
+                borderRadius: 6,
+                borderWidth: 1,
+                borderColor: withAlpha(colors.accent, 0.45),
+                backgroundColor: pressed ? withAlpha(colors.accent, 0.18) : colors.surface2,
+              })}
+            >
+              <Text style={{ fontSize: ui(11), fontWeight: "600", color: colors.foreground }}>
+                {t("group.thread.openFullSession")}
+              </Text>
+              <Icon name="ExternalLink" size={11} color={colors.accent} />
+            </Pressable>
+          ) : null}
         </View>
 
         {!expanded && thread.summaryReply ? (
@@ -1377,5 +1893,105 @@ function DrawerToggleButton({
         </Text>
       ) : null}
     </Pressable>
+  );
+}
+
+/** 群聊输入框左侧「添加附件」按钮（对齐私聊 Composer 的 AttachButton）。 */
+function GroupAttachButton({
+  colors,
+  anchorRef,
+  iconSize,
+  disabled,
+  onPress,
+}: {
+  colors: Colors;
+  anchorRef: RefObject<View | null>;
+  iconSize: number;
+  disabled: boolean;
+  onPress(): void;
+}) {
+  const { bi } = useI18n();
+  const { hovered, hoverProps } = useHover();
+  const label = bi("Add attachment", "添加附件");
+  return (
+    <Pressable
+      accessibilityRole="button"
+      accessibilityLabel={label}
+      {...tooltip(label)}
+      disabled={disabled}
+      onPress={onPress}
+      {...hoverProps}
+      style={{
+        width: 28,
+        height: 28,
+        borderRadius: 14,
+        alignItems: "center",
+        justifyContent: "center",
+        backgroundColor: hovered ? colors.surface2 : "transparent",
+        opacity: disabled ? 0.5 : 1,
+      }}
+    >
+      <View ref={anchorRef} collapsable={false} style={{ width: 28, height: 28, alignItems: "center", justifyContent: "center" }}>
+        <Icon name="Plus" size={iconSize} color={hovered ? colors.foreground : colors.foregroundMuted} />
+      </View>
+    </Pressable>
+  );
+}
+
+/** 移动端「粘贴文本」附件弹窗（对齐私聊 Composer 的 PasteTextSheet）。 */
+function GroupPasteTextSheet({
+  colors,
+  onClose,
+  onAttach,
+}: {
+  colors: Colors;
+  onClose(): void;
+  onAttach(text: string, title: string): void;
+}) {
+  const { t, bi } = useI18n();
+  const [text, setText] = useState("");
+  const tokens = nativeTokens(colors);
+  return (
+    <Modal title={t("composer.pasteTextTitle")} open onOpenChange={(open) => !open && onClose()}>
+      <Modal.Content>
+        <SettingsCard>
+          <SettingsRow label={t("composer.pasteTextLabel")} hint={t("composer.pasteTextHint")}>
+            <TextInput
+              accessibilityLabel={t("composer.textToAttach")}
+              value={text}
+              onChangeText={setText}
+              multiline
+              placeholder={t("composer.pasteHere")}
+              placeholderTextColor={placeholderColor(colors)}
+              style={{
+                width: "100%",
+                minHeight: 140,
+                color: colors.foreground,
+                backgroundColor: colors.surface1,
+                borderColor: tokens.borderAccent,
+                borderWidth: 1,
+                borderRadius: 8,
+                padding: 10,
+                fontSize: ui(14),
+                textAlignVertical: "top",
+              }}
+            />
+          </SettingsRow>
+          <SettingsAction
+            label={bi("Attach it to the message", "附加到当前消息")}
+            actionLabel={t("composer.attachAction")}
+            disabled={!text.trim()}
+            onPress={() =>
+              onAttach(
+                text,
+                bi("Pasted text ({words} words)", "粘贴的文本（{words} 词）", {
+                  words: text.trim().split(/\s+/).length,
+                }),
+              )
+            }
+          />
+        </SettingsCard>
+      </Modal.Content>
+    </Modal>
   );
 }

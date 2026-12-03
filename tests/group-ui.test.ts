@@ -361,13 +361,14 @@ describe("v5 二轮收口：高对比度状态、决策卡与真实产出物预�
     expect(ratio(colors.foreground, colors.surface2)).toBeGreaterThanOrEqual(4.5);
     expect(ratio(colors.foreground, colors.surface1)).toBeGreaterThanOrEqual(4.5);
     let tree!: ReturnType<typeof create>;
-    await act(async () => { tree = create(createElement(GroupRightDrawer, { ...drawerProps, colors, mode: "members" })); });
+    await act(async () => { tree = create(createElement(GroupRightDrawer, { ...drawerProps, colors, mode: "members", permissionBotIds: ["bot-review"] })); });
     const primary = tree.root.findAllByType("Text" as never).find((node) => ["Primary", "主控"].includes(node.props.children) && node.props.style.fontSize === 10);
     expect(primary?.props.style.color).toBe(colors.foreground);
     expect(primary?.parent?.props.style.backgroundColor).toBe(colors.surface2);
     expect(primary?.parent?.props.style.borderWidth).toBe(1);
-    const active = tree.root.findAllByType("Text" as never).find((node) => ["Active", "在席"].includes(node.props.children));
-    expect(active?.props.style.color).toBe(colors.foreground);
+    // v5.2 PRD 2.1: 空闲活跃态不再渲染冗余「活跃/在席」文字胶囊；待审批状态采用高对比度 foreground + surface2
+    const permissionBadge = tree.root.findAllByType("Text" as never).find((node) => ["Approval needed", "待审批"].includes(node.props.children));
+    expect(permissionBadge?.props.style.color).toBe(colors.foreground);
     await act(async () => { tree.update(createElement(StreamSidebar, { colors, bots: [], rooms: [makeRoom({ id: "room-pending", name: "待决策", needsYou: true })], ui: DEFAULT_BOT_LIST_UI, localHost: { id: "host", label: "local" }, activeGroupRoomId: null, selection: null, talentActive: false, bottomInset: 0, onSelectGroup: vi.fn(), onSelectDirect: vi.fn(), onNewGroup: vi.fn(), onNewDirect: vi.fn(), onOpenTalent: vi.fn(), onToggleArchived: vi.fn() })); });
     const all = tree.root.findAllByType("Text" as never).find((node) => ["All", "全部"].includes(node.props.children));
     expect(all?.props.style.color).toBe(colors.foreground);

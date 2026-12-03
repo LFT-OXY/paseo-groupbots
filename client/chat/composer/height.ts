@@ -31,6 +31,7 @@ export function useInputHeight(
   minHeight: number,
   maxHeight: number,
   fontSize: number,
+  enabled = true,
 ): { style: TextStyle; scrollEnabled: boolean } {
   const [height, setHeight] = useState(minHeight);
   const measurer = useRef<TextMeasurer | null>(null);
@@ -71,10 +72,10 @@ export function useInputHeight(
   }, []);
 
   useLayoutEffect(() => {
-    if (web) measure();
-  }, [text, fontSize, measure]);
+    if (web && enabled) measure();
+  }, [text, fontSize, measure, enabled]);
 
-  useEffect(() => (web ? observeWidth(domNode(inputRef.current), measure) : undefined), [inputRef, measure]);
+  useEffect(() => (web && enabled ? observeWidth(domNode(inputRef.current), measure) : undefined), [inputRef, measure, enabled]);
 
   if (!web) return { style: { minHeight, maxHeight }, scrollEnabled: true };
   // Web 端始终保持 scrollEnabled: true，避免在 maxHeight 边界反复开关滚动条触发 clientWidth 跳变。

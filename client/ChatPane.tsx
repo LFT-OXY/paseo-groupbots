@@ -93,6 +93,9 @@ export interface ChatPaneProps {
   onContinueArchived?(): Promise<void>;
   /** 1v1 私聊一键「+ 拉人升群」（传入时在顶栏右侧显示入口按钮）。 */
   onPromoteToGroup?(): void;
+  /** 从协作群一键跳转查看子会话时，提供返回原群的面包屑上下文。 */
+  returnToGroup?: { roomId: string; roomName: string } | null;
+  onReturnToGroup?(): void;
 }
 
 export interface SourceBreadcrumbInfo {
@@ -144,7 +147,7 @@ export interface OutgoingMessage {
   modelOverride?: ChatModelOverride | null;
 }
 
-export function ChatPane({ colors, bot, host, chat, chatId, panelOpen, layout, keyboardOpen, typeVersion, visible = true, hostHeader = false, draftId = null, density = "normal", enableGenUi = false, chatTitles, onRenameChat, onOpenInPaseo, onBack, onBotMenu, onTogglePanel, onStart, onOpenChat, onOpenChatInBots, onForkedChat, onOpenBotChat, onRestoreArchived, onContinueArchived, onPromoteToGroup }: ChatPaneProps) {
+export function ChatPane({ colors, bot, host, chat, chatId, panelOpen, layout, keyboardOpen, typeVersion, visible = true, hostHeader = false, draftId = null, density = "normal", enableGenUi = false, chatTitles, onRenameChat, onOpenInPaseo, onBack, onBotMenu, onTogglePanel, onStart, onOpenChat, onOpenChatInBots, onForkedChat, onOpenBotChat, onRestoreArchived, onContinueArchived, onPromoteToGroup, returnToGroup = null, onReturnToGroup }: ChatPaneProps) {
   const { t } = useI18n();
   const settings = useSettings(botSettings);
   const allBots = settings.status === "ready" ? settings.values.bots : [];
@@ -282,6 +285,13 @@ export function ChatPane({ colors, bot, host, chat, chatId, panelOpen, layout, k
         onBookmarks={() => setBookmarksOpen(true)}
         onPromoteToGroup={onPromoteToGroup}
       />
+      {returnToGroup && onReturnToGroup ? (
+        <ReturnToGroupBar
+          colors={colors}
+          roomName={returnToGroup.roomName}
+          onPress={onReturnToGroup}
+        />
+      ) : null}
       {sourceBreadcrumb ? (
         <SourceBreadcrumbBar
           colors={colors}
@@ -515,6 +525,53 @@ function Header({ colors, title, subtitle, hostBadge, compact, panelOpen, onRena
 }
 
 // ---------------------------------------------------------------- source breadcrumb & delegations
+
+function ReturnToGroupBar({
+  colors,
+  roomName,
+  onPress,
+}: {
+  colors: Colors;
+  roomName: string;
+  onPress(): void;
+}) {
+  const { t } = useI18n();
+  const label = t("group.returnToGroup", { name: roomName });
+  return (
+    <View
+      style={{
+        paddingHorizontal: 12,
+        paddingVertical: 6,
+        borderBottomWidth: 1,
+        borderBottomColor: colors.border,
+        backgroundColor: colors.surface0,
+      }}
+    >
+      <Pressable
+        accessibilityRole="button"
+        accessibilityLabel={label}
+        onPress={onPress}
+        style={({ pressed }) => ({
+          flexDirection: "row",
+          alignItems: "center",
+          gap: 6,
+          alignSelf: "flex-start",
+          paddingHorizontal: 10,
+          paddingVertical: 4,
+          borderRadius: 6,
+          borderWidth: 1,
+          borderColor: withAlpha(colors.accent, 0.45),
+          backgroundColor: pressed ? withAlpha(colors.accent, 0.22) : withAlpha(colors.accent, 0.12),
+        })}
+      >
+        <Icon name="ArrowLeft" size={13} color={colors.accent} />
+        <Text numberOfLines={1} style={{ color: colors.foreground, fontSize: ui(12), fontWeight: "600", flexShrink: 1 }}>
+          {label}
+        </Text>
+      </Pressable>
+    </View>
+  );
+}
 
 function SourceBreadcrumbBar({
   colors,

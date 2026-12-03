@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { classifyFile, rejectReason, toWire } from "../shared/attachments";
+import { classifyFile, rejectReason, toGroupWire, toWire } from "../shared/attachments";
 
 describe("attachments", () => {
   it("classifies images, text and other files", () => {
@@ -18,14 +18,20 @@ describe("attachments", () => {
   });
 
   it("maps to Paseo's images and attachments", () => {
-    expect(
-      toWire([
-        { kind: "image", id: "1", name: "a.png", mimeType: "image/png", size: 3, data: "AAA" },
-        { kind: "text", id: "2", name: "notes.md", size: 5, text: "hello" },
-        { kind: "file", id: "3", name: "r.pdf", mimeType: "application/pdf", size: 9, path: "/x/r.pdf" },
-      ]),
-    ).toEqual({
+    const items = [
+      { kind: "image" as const, id: "1", name: "a.png", mimeType: "image/png", size: 3, data: "AAA" },
+      { kind: "text" as const, id: "2", name: "notes.md", size: 5, text: "hello" },
+      { kind: "file" as const, id: "3", name: "r.pdf", mimeType: "application/pdf", size: 9, path: "/x/r.pdf" },
+    ];
+    expect(toWire(items)).toEqual({
       images: [{ data: "AAA", mimeType: "image/png" }],
+      attachments: [
+        { type: "text", mimeType: "text/plain", title: "notes.md", text: "hello" },
+        { type: "uploaded_file", id: "3", fileName: "r.pdf", mimeType: "application/pdf", size: 9, path: "/x/r.pdf" },
+      ],
+    });
+    expect(toGroupWire(items)).toEqual({
+      images: [{ data: "AAA", mimeType: "image/png", name: "a.png" }],
       attachments: [
         { type: "text", mimeType: "text/plain", title: "notes.md", text: "hello" },
         { type: "uploaded_file", id: "3", fileName: "r.pdf", mimeType: "application/pdf", size: 9, path: "/x/r.pdf" },

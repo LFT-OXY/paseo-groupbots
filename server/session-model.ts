@@ -341,7 +341,13 @@ async function persistedContext(handle: PaseoAgentHandle, bot: Bot, agentId: str
   };
 }
 
-export async function forkChatWithModel(host: BotsHost, relay: Relay, bridge: LocalDaemonBridge, input: RpcInput<typeof chatForkWithModelRpc>) {
+export async function forkChatWithModel(
+  host: BotsHost,
+  relay: Relay,
+  bridge: LocalDaemonBridge,
+  input: RpcInput<typeof chatForkWithModelRpc>,
+  options: { extraLabels?: Record<string, string> } = {},
+) {
   const bot = await host.bot(input.botId);
   if (!bot) throw new Error("Bot 不存在。");
   const sourceChat = await readChat(host, input.sourceAgentId);
@@ -394,7 +400,7 @@ export async function forkChatWithModel(host: BotsHost, relay: Relay, bridge: Lo
     plugin: { tools: await relay.mountTools(bot.id, agentId), apps: bot.apps.length ? await relay.mountApps(bot.id) : null },
     systemPrompt: system, prompt, title,
     attachments: forkContext.attachment ? [{ ...forkContext.attachment, contextKind: "chat_history" }] : undefined,
-    labels: { [FORKED_FROM_LABEL]: input.sourceAgentId },
+    labels: { ...options.extraLabels, [FORKED_FROM_LABEL]: input.sourceAgentId },
   });
   return { agentId: createdId, title, itemCount: forkContext.itemCount };
 }

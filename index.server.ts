@@ -35,6 +35,7 @@ import {
   groupInviteRpc,
   groupRemoveMemberRpc,
   groupSendRpc,
+  groupSetMemberModelRpc,
   groupThreadSteerRpc,
   groupThreadStopRpc,
   groupLoopContinueRpc,
@@ -125,7 +126,7 @@ export default function contribute(server: PluginServerContext) {
   // Bots' tools and connected apps go through this relay; it reads the saved settings on every call.
   const relay = new Relay(host, BOT_TOOLS);
   const groupStore = new GroupStore();
-  const groups = new GroupOrchestrator(host, relay, groupStore);
+  const groups = new GroupOrchestrator(host, relay, groupStore, undefined, localDaemonBridge);
   const detachGroups = attachGroupOrchestrator(host, groups);
   const stopGroups = registerGroupOrchestrator(server, host, groups);
   const oauth = new McpOAuth(host, () => relay.start());
@@ -166,6 +167,10 @@ export default function contribute(server: PluginServerContext) {
   server.handle(groupSendRpc, (input, context) => {
     attach(context);
     return groups.send(input);
+  });
+  server.handle(groupSetMemberModelRpc, (input, context) => {
+    attach(context);
+    return groups.setMemberModel(input);
   });
   server.handle(groupThreadSteerRpc, (input, context) => {
     attach(context);

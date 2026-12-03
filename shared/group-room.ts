@@ -1,5 +1,7 @@
 import { defineRpc } from "@getpaseo/plugin";
 import { z } from "zod";
+import { ComposerAttachmentSchema, WireAttachmentSchema, WireImageSchema } from "./attachments";
+import { ChatModelOverrideSchema } from "./bot";
 
 /** 协作群底层 Paseo Agent 标签常量。 */
 export const ROOM_ID_LABEL = "paseo-bots.room-id";
@@ -29,6 +31,8 @@ export const RoomMemberSchema = z.object({
   /** 是否允许向该成员注入入群前的滚动摘要。 */
   canReadPriorSummary: z.boolean().default(true),
   joinedAt: z.string(),
+  /** 该成员在当前协作群内的独立模型/思考深度覆盖（null 表示沿用 Bot 全局默认，不影响其他会话）。 */
+  modelOverride: ChatModelOverrideSchema.nullable().default(null),
   /** Phase 2 预留：是否为临时特聘角色。 */
   temporary: z.boolean().optional(),
 });
@@ -172,9 +176,24 @@ export const GroupMessageSchema = z.object({
   pending: z.boolean().optional(),
   /** 客户端乐观消息去重键。 */
   clientMessageId: z.string().max(120).optional(),
+  /** 本条消息携带的附件（图片/文本/文件），供用户气泡渲染与历史回显。 */
+  attachments: z.array(ComposerAttachmentSchema).default([]),
   createdAt: z.string(),
 });
 export type GroupMessage = z.infer<typeof GroupMessageSchema>;
+
+/** 群成员通过 ask_bot 派发的外部/队内委派子会话实时摘要（动态聚合，不落盘）。 */
+export const GroupDelegationSchema = z.object({
+  agentId: z.string().min(1),
+  requesterBotId: BotIdRefSchema,
+  targetBotId: BotIdRefSchema,
+  title: z.string().max(200).default(""),
+  status: GroupThreadStatusSchema,
+  pendingPermissionCount: z.number().int().nonnegative().default(0),
+  createdAt: z.string().default(""),
+  updatedAt: z.string().default(""),
+});
+export type GroupDelegation = z.infer<typeof GroupDelegationSchema>;
 
 /** 单群完整快照（供 GroupChatPane 渲染）。 */
 export const GroupRoomSnapshotSchema = z.object({
@@ -184,6 +203,10 @@ export const GroupRoomSnapshotSchema = z.object({
   library: z.array(GroupLibraryItemSchema),
   /** 当前正在执行中的主群发言 Bot ID 列表。 */
   runningBotIds: z.array(BotIdRefSchema).default([]),
+  /** 本群当前存在待审批权限或待确认交互的成员 Bot ID 列表（动态聚合）。 */
+  permissionBotIds: z.array(BotIdRefSchema).default([]),
+  /** 本群成员通过 ask_bot 派发的活跃/历史委派子会话（通过 ASKED_IN_LABEL 动态聚合）。 */
+  delegations: z.array(GroupDelegationSchema).default([]),
   /** 本群当前待用户确认的显式决策卡（Interaction）ID 列表。 */
   pendingInteractionIds: z.array(z.string()).default([]),
 });
@@ -242,8 +265,13 @@ export function toGroupRoomSummary(
   threads: readonly GroupThread[],
   library: readonly GroupLibraryItem[],
 ): GroupRoomSummary {
-  const lastVisible = [...messages].reverse().find((m) => m.text.trim().length > 0);
+  const lastVisible = [...messages].reverse().find((m) => m.text.trim().length > 0 || (m.attachments?.length ?? 0) > 0);
   const activeThreadCount = threads.filter((t) => t.status === "running" || t.status === "permission").length;
+  const previewRaw = lastVisible?.text.trim()
+    ? lastVisible.text
+    : lastVisible && (lastVisible.attachments?.length ?? 0) > 0
+      ? `[${lastVisible.attachments.length} attachment${lastVisible.attachments.length > 1 ? "s" : ""}]`
+      : "";
   return {
     id: room.id,
     name: room.name,
@@ -254,7 +282,7 @@ export function toGroupRoomSummary(
     libraryCount: library.length,
     needsYou: room.needsYou,
     needsYouReason: room.needsYouReason,
-    lastMessagePreview: (lastVisible?.text ?? "").replace(/\s+/g, " ").trim().slice(0, 140),
+    lastMessagePreview: previewRaw.replace(/\s+/g, " ").trim().slice(0, 140),
     pinned: room.pinned,
     archivedAt: room.archivedAt,
     createdAt: room.createdAt,
@@ -324,19 +352,43 @@ export const groupRemoveMemberRpc = defineRpc({
   output: z.object({ snapshot: GroupRoomSnapshotSchema }),
 });
 
-/** 在协作群发送用户消息（非回合制异步路由：不 @ 仅主控响应，@ 仅被 @ 者响应，休眠自动唤醒）。 */
+/** 在协作群发送用户消息（非回合制异步路由：不 @ 仅主控响应，@ 仅被 @ 者响应，休眠自动唤醒，支持图片/文件附件）。 */
 export const groupSendRpc = defineRpc({
   name: "bots.groups.send",
-  input: z.object({
-    roomId: RoomIdSchema,
-    text: z.string().trim().min(1).max(60_000),
-    mentions: z.array(BotIdRefSchema).max(20).optional(),
-    clientMessageId: z.string().max(120).optional(),
-  }),
+  input: z
+    .object({
+      roomId: RoomIdSchema,
+      text: z.string().trim().max(60_000).default(""),
+      mentions: z.array(BotIdRefSchema).max(20).optional(),
+      clientMessageId: z.string().max(120).optional(),
+      images: z.array(WireImageSchema).max(20).optional(),
+      attachments: z.array(WireAttachmentSchema).max(20).optional(),
+    })
+    .refine(
+      (value) => value.text.length > 0 || (value.images?.length ?? 0) > 0 || (value.attachments?.length ?? 0) > 0,
+      { message: "消息内容与附件不能同时为空。" },
+    ),
   output: z.object({
     snapshot: GroupRoomSnapshotSchema,
     dispatchedBotIds: z.array(BotIdRefSchema),
     awakenedBotIds: z.array(BotIdRefSchema),
+  }),
+});
+
+/** 群内单独设置/恢复某成员的模型或思考深度（仅作用于当前群，绝不修改 Bot 全局配置）。 */
+export const groupSetMemberModelRpc = defineRpc({
+  name: "bots.groups.set-member-model",
+  input: z.object({
+    roomId: RoomIdSchema,
+    botId: BotIdRefSchema,
+    /** 目标模型覆盖；传 null 表示恢复该 Bot 全局默认配置。 */
+    modelOverride: ChatModelOverrideSchema.nullable(),
+  }),
+  output: z.object({
+    snapshot: GroupRoomSnapshotSchema,
+    mode: z.enum(["persisted_only", "updated_in_place", "forked"]),
+    notice: z.string().nullable().default(null),
+    partialWarning: z.string().nullable().default(null),
   }),
 });
 

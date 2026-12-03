@@ -5,22 +5,29 @@ import type { RpcInput } from "@getpaseo/plugin";
 import type { PluginHookEvents, PluginServerContext } from "@getpaseo/plugin/server";
 import { z } from "zod";
 import { lastTurn } from "../shared/activity";
-import { BOT_LABEL, type Bot } from "../shared/bot";
+import { WireAttachmentSchema, WireImageSchema, wireToComposerAttachments, type WireAttachment, type WireImage } from "../shared/attachments";
+import { applyModelOverride, BOT_LABEL, type Bot, type ChatModelOverride } from "../shared/bot";
+import { ASKED_BY_LABEL, ASKED_IN_LABEL } from "../shared/handoff";
 import * as groups from "../shared/group-room";
 import type { GroupRoomSnapshot, GroupThread } from "../shared/group-room";
 import { botDataPath } from "./bot-home";
 import { startChat } from "./chats";
+import type { LocalDaemonBridge } from "./connection";
 import type { BotsHost } from "./host";
 import type { Relay } from "./relay";
 import { GroupStore } from "./group-store";
 import { readRegularText } from "./files";
 import { interactions, type InteractionStore } from "./interactions";
+import { forkChatWithModel, setChatModel } from "./session-model";
 
 const now = () => new Date().toISOString();
 const INITIAL_MESSAGE_LABEL = "paseo-bots.room-initial-message";
+const ATTACHMENT_FALLBACK_TEXT = "See the attached files.";
 const JobSchema = z.object({
   id: z.string(), botId: z.string(), agentId: z.string(), prompt: z.string(), seq: z.number(),
   chainId: z.string(), sent: z.boolean().default(false), canceled: z.boolean().default(false),
+  images: z.array(WireImageSchema).optional(),
+  attachments: z.array(WireAttachmentSchema).optional(),
 });
 const CompletionSchema = z.object({
   id: z.string(), agentId: z.string(), turnId: z.string().nullable(),
@@ -53,7 +60,41 @@ function runtime(snapshot: GroupRoomSnapshot) {
 }
 function mainText(snapshot: GroupRoomSnapshot, after = 0, through = Infinity) {
   return snapshot.messages.filter(m => !m.pending && m.seq > after && m.seq <= through && (m.kind === "user" || m.kind === "bot" || m.kind === "thread_card"))
-    .slice(-groups.MAIN_CONTEXT_WINDOW).map(m => `${m.senderBotId ?? "用户"}：${m.text}`).join("\n\n");
+    .slice(-groups.MAIN_CONTEXT_WINDOW).map(m => `${m.senderBotId ?? "用户"}：${m.text.trim() ? m.text : (m.attachments?.length ? ATTACHMENT_FALLBACK_TEXT : m.text)}`).join("\n\n");
+}
+function normalizeModelOverride(override: ChatModelOverride | null): ChatModelOverride | null {
+  if (!override) return null;
+  const next: ChatModelOverride = {};
+  if (override.provider !== undefined) {
+    const trimmed = override.provider.trim();
+    if (trimmed) next.provider = trimmed;
+  }
+  if (override.model !== undefined) {
+    if (override.model === null) next.model = null;
+    else {
+      const trimmed = override.model.trim();
+      if (trimmed) next.model = trimmed;
+    }
+  }
+  if (override.thinkingOptionId !== undefined) {
+    if (override.thinkingOptionId === null) next.thinkingOptionId = null;
+    else {
+      const trimmed = override.thinkingOptionId.trim();
+      if (trimmed) next.thinkingOptionId = trimmed;
+    }
+  }
+  if (override.modeId !== undefined) {
+    if (override.modeId === null) next.modeId = null;
+    else {
+      const trimmed = override.modeId.trim();
+      if (trimmed) next.modeId = trimmed;
+    }
+  }
+  return Object.keys(next).length > 0 ? next : null;
+}
+function agentProvider(agent: { provider?: string | null; runtimeInfo?: { provider?: string | null } | null; config?: { provider?: string | null } | null }, fallback: string): string {
+  const raw = agent.runtimeInfo?.provider || agent.provider || agent.config?.provider || fallback;
+  return raw.includes("/") ? raw.split("/")[0]! : raw;
 }
 function summary(snapshot: GroupRoomSnapshot) {
   return [snapshot.room.rollingSummary, mainText(snapshot)].filter(Boolean).join("\n\n").slice(-16_000);
@@ -76,7 +117,18 @@ export class GroupOrchestrator {
   private stopped = false;
   private refreshing: Promise<void> | null = null;
 
-  constructor(readonly host: BotsHost, readonly relay: Relay, readonly store: GroupStore, private readonly interactionStore: Pick<InteractionStore, "pendingIds"> = interactions) {}
+  constructor(
+    readonly host: BotsHost,
+    readonly relay: Relay,
+    readonly store: GroupStore,
+    private readonly interactionStore: Pick<InteractionStore, "pendingIds"> & Partial<Pick<InteractionStore, "pendingAgentIds">> = interactions,
+    private readonly bridge?: LocalDaemonBridge,
+  ) {}
+
+  private requireBridge(): LocalDaemonBridge {
+    if (!this.bridge) throw new Error("本机守护进程桥接未初始化，无法切换模型。");
+    return this.bridge;
+  }
 
   private exclusive<T>(key: string, work: () => Promise<T>): Promise<T> {
     const task = (this.locks.get(key) ?? Promise.resolve()).catch(() => {}).then(work);
@@ -111,7 +163,124 @@ export class GroupOrchestrator {
   async list(input: RpcInput<typeof groups.groupListRpc>) { return { rooms: await this.store.list(input.includeArchived) }; }
   async get(input: RpcInput<typeof groups.groupGetRpc>) {
     if (await this.store.get(input.roomId)) await this.refreshRoom(input.roomId);
-    return { snapshot: await this.store.get(input.roomId) };
+    const snapshot = await this.store.get(input.roomId);
+    if (!snapshot) return { snapshot: null };
+    const delegations = await this.listMemberDelegations(snapshot);
+    const permissionBotIds = await this.collectPermissionBotIds(snapshot, delegations);
+    return { snapshot: { ...snapshot, delegations, permissionBotIds } };
+  }
+
+  /** 动态聚合群内各成员主线 Agent 通过 ask_bot 派发的子会话（不落盘，单成员查询失败安全降级）。 */
+  private async listMemberDelegations(snapshot: GroupRoomSnapshot): Promise<groups.GroupDelegation[]> {
+    const paseo = this.host.paseo;
+    if (!paseo?.agents?.list) return [];
+    const members = snapshot.room.members.filter((m): m is typeof m & { agentId: string } => m.agentId !== null);
+    if (!members.length) return [];
+    const byId = new Map<string, groups.GroupDelegation>();
+    await Promise.all(members.map(async member => {
+      try {
+        const page = await paseo.agents.list({
+          filter: {
+            labels: { [ASKED_BY_LABEL]: member.botId, [ASKED_IN_LABEL]: member.agentId },
+            includeBackground: true,
+          },
+          sort: [{ key: "updated_at", direction: "desc" }],
+          page: { limit: 50 },
+        });
+        for (const { agent } of page.entries) {
+          if (agent.archivedAt != null) continue;
+          const labels = agent.labels;
+          const targetBotId = labels?.[BOT_LABEL];
+          if (!targetBotId || labels?.[ASKED_BY_LABEL] !== member.botId || labels?.[ASKED_IN_LABEL] !== member.agentId) continue;
+          if (byId.has(agent.id)) continue;
+          const pendingPermissionCount = agent.pendingPermissions?.length ?? 0;
+          const status: groups.GroupThreadStatus = pendingPermissionCount > 0
+            ? "permission"
+            : (agent.status === "running" || agent.status === "initializing")
+              ? "running"
+              : agent.status === "error"
+                ? "error"
+                : "finished";
+          const parsed = groups.GroupDelegationSchema.safeParse({
+            agentId: agent.id,
+            requesterBotId: member.botId,
+            targetBotId,
+            title: (agent.title ?? "").slice(0, 200),
+            status,
+            pendingPermissionCount,
+            createdAt: agent.createdAt ?? "",
+            updatedAt: agent.updatedAt ?? "",
+          });
+          if (parsed.success) byId.set(agent.id, parsed.data);
+        }
+      } catch {
+        // 单成员委派查询失败不影响其他成员及主群打开。
+      }
+    }));
+    return [...byId.values()].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+  }
+
+  /** 精准汇总当前存在待审批权限或待确认交互的群成员 Bot ID 列表。 */
+  private async collectPermissionBotIds(
+    snapshot: GroupRoomSnapshot,
+    delegations: readonly groups.GroupDelegation[],
+  ): Promise<string[]> {
+    const botIds = new Set<string>();
+    const memberBotIds = new Set(snapshot.room.members.map(m => m.botId));
+    const memberByAgent = new Map<string, string>();
+    for (const member of snapshot.room.members) {
+      if (member.agentId) memberByAgent.set(member.agentId, member.botId);
+    }
+
+    const paseo = this.host.paseo;
+    if (paseo?.agents?.ref && memberByAgent.size > 0) {
+      await Promise.all([...memberByAgent.entries()].map(async ([agentId, botId]) => {
+        try {
+          const agent = (await paseo.agents.ref(agentId).refresh())?.agent;
+          if (agent?.labels?.[groups.ROOM_ID_LABEL] === snapshot.room.id && (agent.pendingPermissions?.length ?? 0) > 0) {
+            botIds.add(botId);
+          }
+        } catch {
+          // 忽略单成员权限查询失败。
+        }
+      }));
+    }
+
+    if (snapshot.pendingInteractionIds.length > 0 && this.interactionStore.pendingAgentIds) {
+      const threadByAgent = new Map<string, string>();
+      for (const thread of snapshot.threads) {
+        if (!thread.endedAt) threadByAgent.set(thread.agentId, thread.targetBotId);
+      }
+      const allAgentIds = new Set<string>([...memberByAgent.keys(), ...threadByAgent.keys()]);
+      try {
+        const pendingAgents = await this.interactionStore.pendingAgentIds(allAgentIds);
+        for (const agentId of pendingAgents) {
+          const memberBot = memberByAgent.get(agentId);
+          if (memberBot) botIds.add(memberBot);
+          const threadBot = threadByAgent.get(agentId);
+          if (threadBot) botIds.add(threadBot);
+        }
+      } catch {
+        // 忽略交互归属查询失败。
+      }
+    }
+
+    for (const thread of snapshot.threads) {
+      if (!thread.endedAt && thread.status === "permission") {
+        botIds.add(thread.targetBotId);
+      }
+    }
+
+    for (const delegation of delegations) {
+      if (delegation.status === "permission") {
+        botIds.add(delegation.requesterBotId);
+        if (memberBotIds.has(delegation.targetBotId)) {
+          botIds.add(delegation.targetBotId);
+        }
+      }
+    }
+
+    return [...botIds];
   }
 
   async create(input: RpcInput<typeof groups.groupCreateRpc>) {
@@ -173,18 +342,28 @@ export class GroupOrchestrator {
   }
 
   async send(input: RpcInput<typeof groups.groupSendRpc>) {
+    const text = (input.text ?? "").trim();
+    const hasMedia = (input.images?.length ?? 0) > 0 || (input.attachments?.length ?? 0) > 0;
+    if (!text && !hasMedia) throw new Error("消息内容与附件不能同时为空。");
     const bots = await this.host.bots();
     const result = await this.store.mutate(input.roomId, s => {
       requireOpen(s);
       if (input.clientMessageId && s.messages.some(m => m.kind === "user" && m.clientMessageId === input.clientMessageId)) return { dispatchedBotIds: [], awakenedBotIds: [] as string[] };
-      const mentions = groups.resolveGroupMentions(input.text, s.room.members.map(m => ({ botId: m.botId, name: bots.find(b => b.id === m.botId)?.name ?? m.botId })), input.mentions);
+      const mentions = groups.resolveGroupMentions(text, s.room.members.map(m => ({ botId: m.botId, name: bots.find(b => b.id === m.botId)?.name ?? m.botId })), input.mentions);
       const dispatchedBotIds = groups.resolveTargetResponders(s.room, mentions);
       for (const id of dispatchedBotIds) {
         const bot = bots.find(b => b.id === id);
         if (!bot || bot.archived || this.host.isRemoteHost(bot.hostId)) throw new Error("目标成员不可用。");
       }
       resetChain(s);
-      this.store.append(s, { kind: "user", text: input.text, mentions, ...(input.clientMessageId ? { clientMessageId: input.clientMessageId } : {}) });
+      const messageAttachments = wireToComposerAttachments(input.images, input.attachments);
+      this.store.append(s, {
+        kind: "user",
+        text,
+        mentions,
+        ...(messageAttachments.length ? { attachments: messageAttachments } : {}),
+        ...(input.clientMessageId ? { clientMessageId: input.clientMessageId } : {}),
+      });
       const awakenedBotIds: string[] = [];
       for (const id of dispatchedBotIds) {
         const member = s.room.members.find(m => m.botId === id)!;
@@ -192,7 +371,7 @@ export class GroupOrchestrator {
           member.status = "active"; awakenedBotIds.push(id);
           this.store.append(s, { kind: "system", text: `已唤醒 ${bots.find(b => b.id === id)?.name ?? id}` });
         }
-        this.enqueue(s, id);
+        this.enqueue(s, id, undefined, { images: input.images, attachments: input.attachments });
       }
       return { dispatchedBotIds, awakenedBotIds };
     });
@@ -200,7 +379,97 @@ export class GroupOrchestrator {
     return { snapshot: await this.snapshot(input.roomId), ...result };
   }
 
-  private enqueue(s: GroupRoomSnapshot, botId: string, instruction?: string) {
+  async setMemberModel(input: RpcInput<typeof groups.groupSetMemberModelRpc>) {
+    return this.exclusive(`main:${input.roomId}:${input.botId}`, async () => {
+      const current = await this.snapshot(input.roomId);
+      requireOpen(current);
+      const member = current.room.members.find(m => m.botId === input.botId);
+      if (!member) throw new Error("成员不在本群。");
+      const bot = await this.bot(input.botId);
+      const normalizedOverride = normalizeModelOverride(input.modelOverride);
+
+      const existing = member.agentId ? await this.host.requirePaseo().agents.ref(member.agentId).refresh() : null;
+      if (!member.agentId || !existing) {
+        await this.store.mutate(input.roomId, s => {
+          requireOpen(s);
+          const target = s.room.members.find(m => m.botId === input.botId);
+          if (!target) throw new Error("成员不在本群。");
+          target.modelOverride = normalizedOverride;
+        });
+        return { snapshot: await this.snapshot(input.roomId), mode: "persisted_only" as const, notice: null, partialWarning: null };
+      }
+
+      this.checkAgent(existing.agent.labels, input.roomId, bot.id, "main");
+      const effectiveTarget = applyModelOverride(bot, normalizedOverride);
+      const currentProvider = agentProvider(existing.agent as Parameters<typeof agentProvider>[0], bot.provider);
+
+      if (currentProvider === effectiveTarget.provider) {
+        const result = await setChatModel(this.host, this.requireBridge(), {
+          agentId: member.agentId,
+          modelId: effectiveTarget.model ?? null,
+          thinkingOptionId: effectiveTarget.thinkingOptionId ?? null,
+        });
+        await this.store.mutate(input.roomId, s => {
+          requireOpen(s);
+          const target = s.room.members.find(m => m.botId === input.botId);
+          if (!target) throw new Error("成员不在本群。");
+          target.modelOverride = normalizedOverride;
+        });
+        return {
+          snapshot: await this.snapshot(input.roomId),
+          mode: "updated_in_place" as const,
+          notice: result.notice,
+          partialWarning: result.partialWarning,
+        };
+      }
+
+      const hasPendingMessage = current.messages.some(m => m.kind === "bot" && m.senderBotId === input.botId && m.pending);
+      if (
+        existing.agent.status === "running" ||
+        existing.agent.status === "initializing" ||
+        (existing.agent.pendingPermissions?.length ?? 0) > 0 ||
+        hasPendingMessage
+      ) {
+        throw new Error("该成员正在回复或等待审批，请等待本轮完成后再切换服务商。");
+      }
+
+      const forked = await forkChatWithModel(
+        this.host,
+        this.relay,
+        this.requireBridge(),
+        {
+          botId: bot.id,
+          sourceAgentId: member.agentId,
+          provider: effectiveTarget.provider,
+          model: effectiveTarget.model ?? null,
+          thinkingOptionId: effectiveTarget.thinkingOptionId ?? null,
+          modeId: effectiveTarget.modeId,
+          title: current.room.name,
+        },
+        {
+          extraLabels: {
+            [groups.ROOM_ID_LABEL]: input.roomId,
+            [groups.ROOM_ROLE_LABEL]: "main",
+          },
+        },
+      );
+      await this.store.mutate(input.roomId, s => {
+        requireOpen(s);
+        const target = s.room.members.find(m => m.botId === input.botId);
+        if (!target) throw new Error("成员不在本群。");
+        target.agentId = forked.agentId;
+        target.modelOverride = normalizedOverride;
+      });
+      return {
+        snapshot: await this.snapshot(input.roomId),
+        mode: "forked" as const,
+        notice: null,
+        partialWarning: null,
+      };
+    });
+  }
+
+  private enqueue(s: GroupRoomSnapshot, botId: string, instruction?: string, media?: { images?: WireImage[]; attachments?: WireAttachment[] }) {
     const member = s.room.members.find(m => m.botId === botId);
     if (!member || member.status !== "active") return;
     const state = runtime(s);
@@ -208,10 +477,22 @@ export class GroupOrchestrator {
     member.agentId ??= randomUUID();
     const previous = Math.max(member.visibleFromSeq, state.jobs.filter(j => j.botId === botId && !j.canceled).at(-1)?.seq ?? member.lastSyncedSeq);
     const library = member.canReadPriorSummary ? s.library : s.library.filter(a => s.messages.some(m => m.id === a.sourceMessageId && m.seq > member.visibleFromSeq));
-    const prompt = [instruction, member.canReadPriorSummary && s.room.rollingSummary && `群滚动摘要：\n${s.room.rollingSummary}`, `主群增量消息：\n${mainText(s, previous, seq)}`,
+    const deltaText = mainText(s, previous, seq) || ((media?.images?.length || media?.attachments?.length) ? ATTACHMENT_FALLBACK_TEXT : "");
+    const prompt = [instruction, member.canReadPriorSummary && s.room.rollingSummary && `群滚动摘要：\n${s.room.rollingSummary}`, `主群增量消息：\n${deltaText}`,
       library.length ? `Library 引用：\n${library.map(a => `${a.title}: ${a.pathOrUrl}`).join("\n").slice(-8000)}` : ""].filter(Boolean).join("\n\n");
     const pending = this.store.append(s, { kind: "bot", text: "", senderBotId: botId, pending: true });
-    state.jobs.push({ id: pending.id, botId, agentId: member.agentId, prompt: `群任务标识：${pending.id}\n\n${prompt}`, seq, chainId: s.room.relayChain?.chainId ?? "", sent: false, canceled: false });
+    state.jobs.push({
+      id: pending.id,
+      botId,
+      agentId: member.agentId,
+      prompt: `群任务标识：${pending.id}\n\n${prompt}`,
+      seq,
+      chainId: s.room.relayChain?.chainId ?? "",
+      sent: false,
+      canceled: false,
+      ...(media?.images?.length ? { images: media.images } : {}),
+      ...(media?.attachments?.length ? { attachments: media.attachments } : {}),
+    });
   }
 
   private async flush(roomId: string) {
@@ -233,13 +514,29 @@ export class GroupOrchestrator {
         const bot = await this.bot(job.botId);
         const ref = this.host.requirePaseo().agents.ref(job.agentId);
         const existing = await ref.refresh();
+        const images = job.images?.length ? job.images.map(({ data, mimeType }) => ({ data, mimeType })) : undefined;
+        const attachments = job.attachments?.length ? job.attachments : undefined;
         if (existing) {
           this.checkAgent(existing.agent.labels, roomId, bot.id, "main");
           // 首次创建携带不可变消息标签；恢复时不把已经原子提交的初始 prompt 再发送一次。
-          if (existing.agent.labels?.[INITIAL_MESSAGE_LABEL] !== job.id) await ref.send(job.prompt, { messageId: job.id, activeTurnBehavior: "steer" });
+          if (existing.agent.labels?.[INITIAL_MESSAGE_LABEL] !== job.id) {
+            await ref.send(job.prompt, {
+              messageId: job.id,
+              activeTurnBehavior: "steer",
+              ...(images ? { images } : {}),
+              ...(attachments ? { attachments } : {}),
+            });
+          }
         } else {
-          await startChat(this.host, this.relay, bot, { agentId: job.agentId, title: current.room.name, prompt: job.prompt,
-            labels: { [groups.ROOM_ID_LABEL]: roomId, [groups.ROOM_ROLE_LABEL]: "main", [INITIAL_MESSAGE_LABEL]: job.id } });
+          await startChat(this.host, this.relay, bot, {
+            agentId: job.agentId,
+            title: current.room.name,
+            prompt: job.prompt,
+            labels: { [groups.ROOM_ID_LABEL]: roomId, [groups.ROOM_ROLE_LABEL]: "main", [INITIAL_MESSAGE_LABEL]: job.id },
+            ...(images ? { images } : {}),
+            ...(attachments ? { attachments } : {}),
+            modelOverride: target.modelOverride ?? null,
+          });
         }
         await this.store.mutate(roomId, s => {
           const found = runtime(s).jobs.find(j => j.id === job.id); if (found) found.sent = true;
@@ -329,11 +626,17 @@ export class GroupOrchestrator {
     }
     try {
       const target = await this.bot(thread.targetBotId);
+      const member = snapshot.room.members.find(m => m.botId === thread.targetBotId);
       const ref = this.host.requirePaseo().agents.ref(thread.agentId);
       const existing = await ref.refresh();
       if (existing) this.checkAgent(existing.agent.labels, roomId, target.id, "thread", thread.id);
-      else await startChat(this.host, this.relay, target, { agentId: thread.agentId, title: thread.title,
-        prompt: this.threadPrompt(thread), labels: { [groups.ROOM_ID_LABEL]: roomId, [groups.ROOM_ROLE_LABEL]: "thread", [groups.ROOM_THREAD_ID_LABEL]: threadId } });
+      else await startChat(this.host, this.relay, target, {
+        agentId: thread.agentId,
+        title: thread.title,
+        prompt: this.threadPrompt(thread),
+        labels: { [groups.ROOM_ID_LABEL]: roomId, [groups.ROOM_ROLE_LABEL]: "thread", [groups.ROOM_THREAD_ID_LABEL]: threadId },
+        modelOverride: member?.modelOverride ?? null,
+      });
       await this.store.mutate(roomId, s => { runtime(s).threadDispatched[threadId] = true; });
     } catch (error) {
       await this.store.mutate(roomId, s => {

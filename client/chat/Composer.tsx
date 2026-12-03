@@ -167,6 +167,7 @@ function ChatComposer({ colors, bot, host, agentId, running, layout, keyboardOpe
   const [drain, setDrain] = useState<QueueDrainState>(() => queuePaused ? "stopped" : "idle");
   const [commandState, setCommandState] = useState<{ agentId: string; commands: SlashCommand[]; error: string | null } | null>(null);
   const [activeCommand, setActiveCommand] = useState(0);
+  const [commandKeyNavNonce, setCommandKeyNavNonce] = useState(0);
   const [commandsDismissed, setCommandsDismissed] = useState(false);
 
   const inputRef = useRef<NativeTextInput>(null);
@@ -703,8 +704,18 @@ function ChatComposer({ colors, bot, host, agentId, running, layout, keyboardOpe
     };
     const count = commandList.length;
     if (commandsVisible && count > 0) {
-      if (key.key === "ArrowDown") return consume(() => setActiveCommand((index) => (index + 1) % count));
-      if (key.key === "ArrowUp") return consume(() => setActiveCommand((index) => (index - 1 + count) % count));
+      if (key.key === "ArrowDown") {
+        return consume(() => {
+          setCommandKeyNavNonce((n) => n + 1);
+          setActiveCommand((index) => (index + 1) % count);
+        });
+      }
+      if (key.key === "ArrowUp") {
+        return consume(() => {
+          setCommandKeyNavNonce((n) => n + 1);
+          setActiveCommand((index) => (index - 1 + count) % count);
+        });
+      }
       if ((key.key === "Enter" && !key.shiftKey) || key.key === "Tab") return consume(() => selectCommand(commandList[Math.min(activeCommand, count - 1)]!));
     }
     if (commandsVisible && key.key === "Escape") return consume(() => setCommandsDismissed(true));
@@ -821,6 +832,7 @@ function ChatComposer({ colors, bot, host, agentId, running, layout, keyboardOpe
               colors={colors}
               commands={commandList}
               activeIndex={activeCommand}
+              keyboardNavNonce={commandKeyNavNonce}
               loading={commandState?.agentId !== agentId}
               error={commandState?.agentId === agentId ? commandState.error : null}
               onHover={setActiveCommand}

@@ -750,4 +750,32 @@ describe("最终收口：本地镜像与分页健壮性", () => {
     expect(saved.epoch).toBe("E2");
     expect(saved.entries.map((entry: { item: { text: string } }) => entry.item.text)).toEqual(["新E2条目"]);
   });
+
+  it("forkChatWithModel 支持合并 extraLabels 并保留 FORKED_FROM_LABEL", async () => {
+    const f = fixture();
+    const relayStub = { mountTools: vi.fn(async () => null), mountApps: vi.fn(async () => null) } as unknown as Relay;
+    await forkChatWithModel(
+      f.host as unknown as BotsHost,
+      relayStub,
+      f.bridge,
+      { botId: f.bot.id, sourceAgentId: "source", provider: "codex", model: "new", thinkingOptionId: "high" },
+      {
+        extraLabels: {
+          "paseo-bots.room-id": "room-demo",
+          "paseo-bots.room-role": "main",
+          [FORKED_FROM_LABEL]: "should-not-override",
+        },
+      },
+    );
+    expect(f.create).toHaveBeenCalledWith(
+      expect.objectContaining({
+        labels: expect.objectContaining({
+          [BOT_LABEL]: f.bot.id,
+          "paseo-bots.room-id": "room-demo",
+          "paseo-bots.room-role": "main",
+          [FORKED_FROM_LABEL]: "source",
+        }),
+      }),
+    );
+  });
 });

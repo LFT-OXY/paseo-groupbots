@@ -20,7 +20,12 @@ export function chatSelectionKey(hostId: string, selection: { botId: string; cha
 }
 
 /** Persist chat selection at every width; a desktop settings panel can travel with it. */
-export function chatScreen(selection: { botId: string; chatId: string | null; prompt?: string; title?: string }, title: string, panel?: { open: boolean; section: string | null }): PluginOpenScreenInput {
+export function chatScreen(
+  selection: { botId: string; chatId: string | null; prompt?: string; title?: string },
+  title: string,
+  panel?: { open: boolean; section: string | null },
+  returnToGroup?: { roomId: string; roomName: string } | null,
+): PluginOpenScreenInput {
   return {
     screenId: "bot-chat",
     params: {
@@ -29,6 +34,7 @@ export function chatScreen(selection: { botId: string; chatId: string | null; pr
       ...(selection.chatId ? { chatId: selection.chatId } : { draftId: newUuid() }),
       ...(selection.prompt ? { prompt: selection.prompt, chatTitle: selection.title ?? "" } : {}),
       ...(panel?.open ? { panel: "open", ...(panel.section ? { section: panel.section } : {}) } : {}),
+      ...(returnToGroup ? { returnGroupId: returnToGroup.roomId, returnGroupName: returnToGroup.roomName } : {}),
     },
   };
 }

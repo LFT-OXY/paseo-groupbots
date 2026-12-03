@@ -1057,10 +1057,25 @@ export function ensureMarkdownStyle(colors: {
   const css = `
 [data-pbot-md] {
   line-height: 1.6;
+  max-width: 100%;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 [data-pbot-md] p,
-[data-pbot-md] li {
+[data-pbot-md] li,
+[data-pbot-md] a {
   line-height: 1.6;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+[data-pbot-md] code {
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+[data-pbot-md] pre code {
+  overflow-wrap: normal;
+  word-break: normal;
 }
 [data-pbot-md] blockquote {
   border-left: 3px solid ${colors.border};
@@ -1069,12 +1084,14 @@ export function ensureMarkdownStyle(colors: {
   color: ${colors.foregroundMuted};
 }
 [data-pbot-md] table {
+  display: block;
+  max-width: 100%;
+  overflow-x: auto;
   border-collapse: separate;
   border-spacing: 0;
   border: 1px solid ${colors.border};
   border-radius: 8px;
-  overflow: hidden;
-  width: 100%;
+  width: max-content;
   margin: 10px 0;
 }
 [data-pbot-md] th,
@@ -1096,6 +1113,8 @@ export function ensureMarkdownStyle(colors: {
   font-weight: 600;
 }
 [data-pbot-md] pre {
+  max-width: 100%;
+  overflow-x: auto;
   border: 1px solid ${colors.border};
   border-radius: 8px;
   scrollbar-width: thin;

@@ -4,6 +4,7 @@ import { useEffect, useRef } from "react";
 import { Platform, Pressable, Text, View } from "react-native";
 import { Avatar } from "../../Avatar";
 import { useI18n } from "../../i18n";
+import { scrollMenuItemIntoView, type MenuItemLayout, type ScrollableMenuRef } from "../../lib/menu-scroll";
 import { nativeTokens } from "../../native";
 import { ui } from "../../typography";
 import { createPointerHoverGuard, type MentionCandidate, type MentionSection } from "./mention";
@@ -33,10 +34,33 @@ export function MentionMenu({
   const { t } = useI18n();
   const tokens = nativeTokens(colors);
   const hoverGuardRef = useRef(createPointerHoverGuard());
+  const scrollRef = useRef<ScrollableMenuRef | null>(null);
+  const scrollOffsetRef = useRef(0);
+  const viewportHeightRef = useRef(260);
+  const sectionYRef = useRef(new Map<string, number>());
+  const itemLayoutsRef = useRef(new Map<string, { sectionId: string; y: number; height: number }>());
+  const itemRefs = useRef(new Map<string, unknown>());
+  const lastScrolledNonceRef = useRef(0);
 
   useEffect(() => {
     if (keyboardNavNonce > 0) hoverGuardRef.current.lockKeyboard();
   }, [keyboardNavNonce]);
+
+  useEffect(() => {
+    if (keyboardNavNonce <= 0 || keyboardNavNonce === lastScrolledNonceRef.current || !activeBotId) return;
+    lastScrolledNonceRef.current = keyboardNavNonce;
+    const rawLayout = itemLayoutsRef.current.get(activeBotId);
+    const itemLayout: MenuItemLayout | undefined = rawLayout
+      ? { y: (sectionYRef.current.get(rawLayout.sectionId) ?? 0) + rawLayout.y, height: rawLayout.height }
+      : undefined;
+    scrollMenuItemIntoView({
+      itemNodeRef: itemRefs.current.get(activeBotId),
+      scrollViewRef: scrollRef.current,
+      itemLayout,
+      scrollOffset: scrollOffsetRef.current,
+      viewportHeight: viewportHeightRef.current,
+    });
+  }, [keyboardNavNonce, activeBotId]);
 
   const webPointerMove = (botId: string) =>
     Platform.OS === "web"
@@ -79,9 +103,26 @@ export function MentionMenu({
           <Text style={{ color: colors.foregroundMuted, fontSize: ui(14) }}>{t("transfer.mentionEmpty")}</Text>
         </View>
       ) : (
-        <ScrollView keyboardShouldPersistTaps="always" style={{ flexGrow: 0, flexShrink: 1 }} contentContainerStyle={{ paddingVertical: 4 }}>
+        <ScrollView
+          ref={scrollRef as never}
+          keyboardShouldPersistTaps="always"
+          style={{ flexGrow: 0, flexShrink: 1 }}
+          contentContainerStyle={{ paddingVertical: 4 }}
+          scrollEventThrottle={16}
+          onScroll={(event) => {
+            scrollOffsetRef.current = event.nativeEvent.contentOffset.y;
+          }}
+          onLayout={(event) => {
+            viewportHeightRef.current = event.nativeEvent.layout.height;
+          }}
+        >
           {sections.map((section) => (
-            <View key={section.id}>
+            <View
+              key={section.id}
+              onLayout={(event) => {
+                sectionYRef.current.set(section.id, event.nativeEvent.layout.y);
+              }}
+            >
               <View style={{ paddingHorizontal: 12, paddingTop: 6, paddingBottom: 4 }}>
                 <Text numberOfLines={1} style={{ color: colors.foregroundMuted, fontSize: ui(11), fontWeight: "600" }}>
                   {section.isOther ? t("transfer.mentionOtherTeam") : section.title}
@@ -95,6 +136,14 @@ export function MentionMenu({
                 return (
                   <Pressable
                     key={item.bot.id}
+                    ref={(node) => {
+                      if (node) itemRefs.current.set(item.bot.id, node);
+                      else itemRefs.current.delete(item.bot.id);
+                    }}
+                    onLayout={(event) => {
+                      const { y, height } = event.nativeEvent.layout;
+                      itemLayoutsRef.current.set(item.bot.id, { sectionId: section.id, y, height });
+                    }}
                     accessibilityRole="menuitem"
                     accessibilityLabel={item.bot.name}
                     accessibilityState={{ disabled: item.isRemote }}

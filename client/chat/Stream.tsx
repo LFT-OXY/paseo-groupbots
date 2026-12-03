@@ -31,6 +31,7 @@ import { CompletedTurnFooter, RowContent, RowFrame, WorkingIndicator, type RowCo
 import { SelectionMenu } from "./stream/SelectionMenu";
 import { CardButton, SecondaryButton } from "./stream/ui";
 import { tooltip } from "../ui/Tooltip";
+import { directScrollMemoryKey, getScrollMemory, setScrollMemory } from "../lib/scroll-memory";
 import { measureWebRowTop, prefersReducedMotion, scrollWebListToEnd, scrollWebListToOffset, scrollWebRowIntoView, watchWebListSize } from "../web";
 import { useI18n } from "../i18n";
 
@@ -112,7 +113,14 @@ export function ChatStream({ colors, chat, api, agentId, compact, platform, type
   const visibleRef = useRef(visible);
   visibleRef.current = visible;
   const wasVisible = useRef(visible);
-  const savedScrollTop = useRef(0);
+  const scrollMemoryKey = directScrollMemoryKey(hostKey, botId, agentId);
+  const initialMemoryRef = useRef<ReturnType<typeof getScrollMemory> | undefined>(undefined);
+  if (initialMemoryRef.current === undefined) {
+    initialMemoryRef.current = getScrollMemory(scrollMemoryKey);
+  }
+  const initialOffset = initialMemoryRef.current?.mode === "offset" ? initialMemoryRef.current.scrollTop : null;
+  const savedScrollTop = useRef(initialOffset ?? 0);
+  const pendingRestoreRef = useRef<number | null>(initialOffset);
   const scrollRetry = useRef<{ timer: ReturnType<typeof setTimeout> | null; attempts: number }>({ timer: null, attempts: 0 });
   useEffect(() => () => { clearTimeout(scrollRetry.current.timer ?? undefined); }, []);
   const previousLayout = useRef<StreamLayout | null>(null);
@@ -135,13 +143,13 @@ export function ChatStream({ colors, chat, api, agentId, compact, platform, type
 
   // ---------------------------------------------------------------- scrolling
 
-  const [nearBottom, setNearBottom] = useState(true);
-  const nearBottomRef = useRef(true);
+  const [nearBottom, setNearBottom] = useState(initialOffset === null);
+  const nearBottomRef = useRef(initialOffset === null);
   // Web FlatList first measures a partial render window. Its initial
   // scrollToEnd can therefore emit a scroll away from the eventual bottom.
   // Keep following those measurements until the reader deliberately scrolls.
-  const initialFollow = useRef(!inverted);
-  const metrics = useRef({ offset: 0, content: 0, viewport: 0 });
+  const initialFollow = useRef(!inverted && initialOffset === null);
+  const metrics = useRef({ offset: initialOffset ?? 0, content: 0, viewport: 0 });
   /** 记录 Web 端加载更早历史时的顶部锚点行，仅在确认发生前插时按该行实际位移补偿 scrollTop。 */
   const olderAnchor = useRef<{ rowKey: string; beforeTop: number | null; prevHeight: number; tailKey: string | null; prepended: boolean } | null>(null);
   const lastSubmitNonce = useRef(submitNonce);
@@ -151,16 +159,64 @@ export function ChatStream({ colors, chat, api, agentId, compact, platform, type
     setNearBottom((current) => (current === value ? current : value));
   };
 
+  const restoreSettleTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const clearRestoreSettleTimer = useCallback(() => {
+    if (restoreSettleTimerRef.current !== null) {
+      clearTimeout(restoreSettleTimerRef.current);
+      restoreSettleTimerRef.current = null;
+    }
+  }, []);
+  useEffect(() => clearRestoreSettleTimer, [clearRestoreSettleTimer]);
+
+  const tryRestoreSavedScroll = useCallback(() => {
+    const target = pendingRestoreRef.current;
+    if (target === null || chat.loading || layout.items.length === 0) return;
+    if (!inverted && !visibleRef.current) return;
+    if (inverted) {
+      list.current?.scrollToOffset({ offset: target, animated: false });
+      metrics.current.offset = target;
+      savedScrollTop.current = target;
+      clearRestoreSettleTimer();
+      pendingRestoreRef.current = null;
+      return;
+    }
+    scrollWebListToOffset(webList.current, target, false);
+    metrics.current.offset = target;
+    savedScrollTop.current = target;
+    // 必须确认最大可滚偏移（content - viewport）已覆盖 target 才立即结束等待，
+    // 否则内容分步撑高时浏览器会截断 scrollTop；并设置短防抖兜底避免窗口变宽后卡死。
+    const { content, viewport } = metrics.current;
+    if (viewport > 0 && content >= target + viewport) {
+      clearRestoreSettleTimer();
+      pendingRestoreRef.current = null;
+      return;
+    }
+    clearRestoreSettleTimer();
+    restoreSettleTimerRef.current = setTimeout(() => {
+      restoreSettleTimerRef.current = null;
+      if (pendingRestoreRef.current === target) {
+        scrollWebListToOffset(webList.current, target, false);
+        pendingRestoreRef.current = null;
+      }
+    }, 300);
+  }, [chat.loading, inverted, layout.items.length, clearRestoreSettleTimer]);
+
+  useEffect(() => {
+    tryRestoreSavedScroll();
+  }, [tryRestoreSavedScroll, visible]);
+
   const scrollToBottom = useCallback(
     (animated: boolean) => {
       if (!inverted && !visibleRef.current) return;
       const shouldAnimate = animated && !isReducedMotion();
+      pendingRestoreRef.current = null;
       initialFollow.current = !inverted;
       updateNearBottom(true);
+      setScrollMemory(scrollMemoryKey, { mode: "bottom" });
       if (inverted) list.current?.scrollToOffset({ offset: 0, animated: shouldAnimate });
       else scrollWebListToEnd(webList.current, shouldAnimate);
     },
-    [inverted],
+    [inverted, scrollMemoryKey],
   );
 
   const maybeLoadOlder = () => {
@@ -181,10 +237,14 @@ export function ChatStream({ colors, chat, api, agentId, compact, platform, type
     if (!inverted && !visibleRef.current) return;
     const { contentOffset, contentSize, layoutMeasurement } = event.nativeEvent;
     metrics.current = { offset: contentOffset.y, content: contentSize.height, viewport: layoutMeasurement.height };
+    if (pendingRestoreRef.current !== null) return;
     if (!inverted) savedScrollTop.current = contentOffset.y;
+    const threshold = inverted ? NATIVE_NEAR_BOTTOM : WEB_NEAR_BOTTOM;
     const distance = inverted ? contentOffset.y : contentSize.height - (contentOffset.y + layoutMeasurement.height);
-    if (!initialFollow.current || distance <= WEB_NEAR_BOTTOM) {
-      updateNearBottom(distance <= (inverted ? NATIVE_NEAR_BOTTOM : WEB_NEAR_BOTTOM));
+    if (!initialFollow.current || distance <= threshold) {
+      const isNear = distance <= threshold;
+      updateNearBottom(isNear);
+      setScrollMemory(scrollMemoryKey, isNear ? { mode: "bottom" } : { mode: "offset", scrollTop: contentOffset.y });
     }
     if (!initialFollow.current) maybeLoadOlder();
   };
@@ -215,6 +275,10 @@ export function ChatStream({ colors, chat, api, agentId, compact, platform, type
     if (!inverted && !visibleRef.current) return;
     const previous = metrics.current.content;
     metrics.current.content = height;
+    if (pendingRestoreRef.current !== null) {
+      tryRestoreSavedScroll();
+      return;
+    }
     // A short page that doesn't fill the viewport never scrolls, so check the history start here too.
     if (inverted || height <= metrics.current.viewport + HISTORY_START_THRESHOLD) maybeLoadOlder();
     if (inverted) return;
@@ -236,6 +300,7 @@ export function ChatStream({ colors, chat, api, agentId, compact, platform, type
           scrollWebListToOffset(webList.current, offset, false);
           metrics.current.offset = offset;
           savedScrollTop.current = offset;
+          setScrollMemory(scrollMemoryKey, { mode: "offset", scrollTop: offset });
         }
         return;
       }
@@ -251,6 +316,10 @@ export function ChatStream({ colors, chat, api, agentId, compact, platform, type
     const prevViewport = metrics.current.viewport;
     const nextViewport = event.nativeEvent.layout.height;
     metrics.current.viewport = nextViewport;
+    if (pendingRestoreRef.current !== null) {
+      tryRestoreSavedScroll();
+      return;
+    }
     if (!inverted && (initialFollow.current || nearBottomRef.current) && nextViewport !== prevViewport) {
       scheduleWebScrollToEnd();
     }
@@ -260,9 +329,13 @@ export function ChatStream({ colors, chat, api, agentId, compact, platform, type
     if (inverted || chat.loading || !visible) return;
     return watchWebListSize(webList.current, () => {
       if (!visibleRef.current) return;
+      if (pendingRestoreRef.current !== null) {
+        tryRestoreSavedScroll();
+        return;
+      }
       if (initialFollow.current || nearBottomRef.current) scheduleWebScrollToEnd();
     });
-  }, [inverted, chat.loading, visible, scheduleWebScrollToEnd]);
+  }, [inverted, chat.loading, visible, scheduleWebScrollToEnd, tryRestoreSavedScroll]);
 
   // Web 端从隐藏态切回可见态时，按隐藏前的状态恢复贴底或原阅读位置。
   useEffect(() => {
@@ -292,6 +365,7 @@ export function ChatStream({ colors, chat, api, agentId, compact, platform, type
             scrollWebListToOffset(webList.current, offset, false);
             metrics.current.offset = offset;
             savedScrollTop.current = offset;
+            setScrollMemory(scrollMemoryKey, { mode: "offset", scrollTop: offset });
           }
           return;
         }
@@ -341,6 +415,7 @@ export function ChatStream({ colors, chat, api, agentId, compact, platform, type
   const reveal = (itemIndex: number) => {
     const item = layout.items[itemIndex];
     if (!item) return;
+    pendingRestoreRef.current = null;
     initialFollow.current = false;
     updateNearBottom(false);
     olderAnchor.current = null;
@@ -537,11 +612,14 @@ export function ChatStream({ colors, chat, api, agentId, compact, platform, type
       collapsable={false}
       style={{ flex: 1, minHeight: 0, overflow: "hidden", backgroundColor: colors.surface0 }}
       {...(platform === "web" ? {
-        onWheel: () => { initialFollow.current = false; },
-        onTouchStart: () => { initialFollow.current = false; },
-        onPointerDown: () => { initialFollow.current = false; },
+        onWheel: () => { initialFollow.current = false; pendingRestoreRef.current = null; },
+        onTouchStart: () => { initialFollow.current = false; pendingRestoreRef.current = null; },
+        onPointerDown: () => { initialFollow.current = false; pendingRestoreRef.current = null; },
         onKeyDown: (event: { key?: string; nativeEvent?: { key?: string } }) => {
-          if (["ArrowUp", "ArrowDown", "PageUp", "PageDown", "Home", "End", " "].includes(event.key ?? event.nativeEvent?.key ?? "")) initialFollow.current = false;
+          if (["ArrowUp", "ArrowDown", "PageUp", "PageDown", "Home", "End", " "].includes(event.key ?? event.nativeEvent?.key ?? "")) {
+            initialFollow.current = false;
+            pendingRestoreRef.current = null;
+          }
         },
       } : {})}
     >

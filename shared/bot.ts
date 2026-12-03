@@ -207,12 +207,17 @@ export const ChatDensitySchema = z.enum(["compact", "normal", "spacious"]);
 export type ChatDensity = z.infer<typeof ChatDensitySchema>;
 
 /** 单次新会话或续聊的临时模型覆盖配置（不修改 Bot 持久化默认配置）。 */
-export interface ChatModelOverride {
-  provider?: string;
-  model?: string | null;
-  thinkingOptionId?: string | null;
-  modeId?: string | null;
-}
+export const ChatModelOverrideSchema = z.object({
+  provider: z.string().min(1).max(60).optional(),
+  model: z.string().max(200).nullable().optional(),
+  thinkingOptionId: z.string().max(100).nullable().optional(),
+  modeId: z.string().max(100).nullable().optional(),
+});
+export type ChatModelOverride = z.infer<typeof ChatModelOverrideSchema>;
+
+/** 融合会话流左侧边栏筛选 Tab 类型。 */
+export const StreamFilterSchema = z.enum(["all", "needs_you", "groups", "direct"]);
+export type StreamFilter = z.infer<typeof StreamFilterSchema>;
 
 /** 将临时会话模型覆盖应用到 Bot 副本；跨服务商时清空未显式指定的旧模型、思考强度与权限模式。 */
 export function applyModelOverride(bot: Bot, override?: ChatModelOverride | null): Bot {
@@ -260,6 +265,8 @@ export const BotListUiSchema = z.object({
   groupLoopCap: z.number().int().min(1).max(10).default(3),
   /** 会话流模式下置顶的协作群 ID 列表。 */
   pinnedRooms: z.array(z.string()).default([]),
+  /** 融合会话流左侧边栏持久化的筛选 Tab。 */
+  streamFilter: StreamFilterSchema.default("all"),
 });
 export type BotListUi = z.infer<typeof BotListUiSchema>;
 

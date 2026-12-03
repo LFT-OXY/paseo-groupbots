@@ -1,10 +1,13 @@
 import type { PluginTheme } from "@getpaseo/plugin";
 import { ScrollView } from "@getpaseo/plugin/client/ui";
-import { Pressable, Text, View } from "react-native";
+import { useEffect, useRef } from "react";
+import { Platform, Pressable, Text, View } from "react-native";
+import { scrollMenuItemIntoView, type MenuItemLayout, type ScrollableMenuRef } from "../../lib/menu-scroll";
 import { nativeTokens } from "../../native";
 import { ui } from "../../typography";
 import { useI18n } from "../../i18n";
 import type { SlashCommand } from "./logic";
+import { createPointerHoverGuard } from "./mention";
 
 type Colors = PluginTheme["colors"];
 
@@ -17,6 +20,7 @@ export function CommandMenu({
   colors,
   commands,
   activeIndex,
+  keyboardNavNonce = 0,
   loading,
   error,
   onHover,
@@ -25,6 +29,8 @@ export function CommandMenu({
   colors: Colors;
   commands: readonly SlashCommand[];
   activeIndex: number;
+  /** 每次键盘 ArrowUp/ArrowDown 时递增，用于自动滚屏与锁定静止鼠标 hover。 */
+  keyboardNavNonce?: number;
   loading: boolean;
   error: string | null;
   onHover(index: number): void;
@@ -32,6 +38,44 @@ export function CommandMenu({
 }) {
   const { bi } = useI18n();
   const tokens = nativeTokens(colors);
+  const hoverGuardRef = useRef(createPointerHoverGuard());
+  const scrollRef = useRef<ScrollableMenuRef | null>(null);
+  const scrollOffsetRef = useRef(0);
+  const viewportHeightRef = useRef(220);
+  const itemLayoutsRef = useRef(new Map<number, MenuItemLayout>());
+  const itemRefs = useRef(new Map<number, unknown>());
+  const lastScrolledNonceRef = useRef(0);
+
+  useEffect(() => {
+    if (keyboardNavNonce > 0) hoverGuardRef.current.lockKeyboard();
+  }, [keyboardNavNonce]);
+
+  useEffect(() => {
+    if (keyboardNavNonce <= 0 || keyboardNavNonce === lastScrolledNonceRef.current) return;
+    if (activeIndex < 0 || activeIndex >= commands.length) return;
+    lastScrolledNonceRef.current = keyboardNavNonce;
+    scrollMenuItemIntoView({
+      itemNodeRef: itemRefs.current.get(activeIndex),
+      scrollViewRef: scrollRef.current,
+      itemLayout: itemLayoutsRef.current.get(activeIndex),
+      scrollOffset: scrollOffsetRef.current,
+      viewportHeight: viewportHeightRef.current,
+    });
+  }, [keyboardNavNonce, activeIndex, commands.length]);
+
+  const webPointerMove = (index: number) =>
+    Platform.OS === "web"
+      ? ({
+          onPointerMove: (event: { nativeEvent?: { clientX?: number; clientY?: number }; clientX?: number; clientY?: number }) => {
+            const x = event.nativeEvent?.clientX ?? event.clientX;
+            const y = event.nativeEvent?.clientY ?? event.clientY;
+            if (typeof x === "number" && typeof y === "number" && hoverGuardRef.current.onPointerMove(x, y)) {
+              onHover(index);
+            }
+          },
+        } as object)
+      : {};
+
   const empty = loading ? bi("Loading...", "加载中...") : error ?? bi("No results found.", "未找到匹配的命令。");
   return (
     <View
@@ -60,13 +104,36 @@ export function CommandMenu({
           <Text style={{ color: colors.foregroundMuted, fontSize: ui(14) }}>{empty}</Text>
         </View>
       ) : (
-        <ScrollView keyboardShouldPersistTaps="always" style={{ flexGrow: 0, flexShrink: 1 }} contentContainerStyle={{ paddingVertical: 4 }}>
+        <ScrollView
+          ref={scrollRef as never}
+          keyboardShouldPersistTaps="always"
+          style={{ flexGrow: 0, flexShrink: 1 }}
+          contentContainerStyle={{ paddingVertical: 4 }}
+          scrollEventThrottle={16}
+          onScroll={(event) => {
+            scrollOffsetRef.current = event.nativeEvent.contentOffset.y;
+          }}
+          onLayout={(event) => {
+            viewportHeightRef.current = event.nativeEvent.layout.height;
+          }}
+        >
           {commands.map((command, index) => (
             <Pressable
               key={`${command.kind ?? "command"}:${command.name}`}
+              ref={(node) => {
+                if (node) itemRefs.current.set(index, node);
+                else itemRefs.current.delete(index);
+              }}
+              onLayout={(event) => {
+                const { y, height } = event.nativeEvent.layout;
+                itemLayoutsRef.current.set(index, { y, height });
+              }}
               accessibilityRole="menuitem"
               accessibilityLabel={`/${command.name}`}
-              onHoverIn={() => onHover(index)}
+              {...webPointerMove(index)}
+              onHoverIn={() => {
+                if (hoverGuardRef.current.canHover()) onHover(index);
+              }}
               onPress={() => onSelect(command)}
               style={{
                 flexDirection: "row",

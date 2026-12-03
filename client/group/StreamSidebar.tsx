@@ -3,7 +3,7 @@ import { Icon, ScrollView } from "@getpaseo/plugin/client/ui";
 import { useQueries } from "@tanstack/react-query";
 import { useMemo, useRef, useState } from "react";
 import { Pressable, Text, View, type LayoutRectangle } from "react-native";
-import type { Bot, BotListUi } from "../../shared/bot";
+import type { Bot, BotListUi, StreamFilter } from "../../shared/bot";
 import { resolveChatTitle } from "../../shared/chat";
 import type { GroupRoomSummary, NeedsYouReason } from "../../shared/group-room";
 import { chatBucket } from "../../shared/sidebar";
@@ -21,7 +21,7 @@ import { contextMenuProps, measureAnchor, useMenu } from "../ui/Menu";
 
 type Colors = PluginTheme["colors"];
 
-export type StreamFilter = "all" | "needs_you" | "groups" | "direct";
+export type { StreamFilter };
 
 export interface DirectChatRecord {
   bot: Bot;
@@ -174,6 +174,7 @@ export interface StreamSidebarProps {
   bottomInset: number;
   onSelectGroup(roomId: string): void;
   onSelectDirect(selection: Selection): void;
+  onFilterChange?(next: StreamFilter): void;
   onToggleArchived(): void;
   onNewGroup(): void;
   onNewDirect(): void;
@@ -195,6 +196,7 @@ export function StreamSidebar({
   bottomInset,
   onSelectGroup,
   onSelectDirect,
+  onFilterChange,
   onToggleArchived,
   onNewGroup,
   onNewDirect,
@@ -209,7 +211,12 @@ export function StreamSidebar({
   const openLibrary = useOpenLibrary();
   const resolveHost = useHostResolver(localHost);
   const [query, setQuery] = useState("");
-  const [filter, setFilter] = useState<StreamFilter>("all");
+  const [localFilter, setLocalFilter] = useState<StreamFilter>(listUi.streamFilter ?? "all");
+  const filter: StreamFilter = onFilterChange ? (listUi.streamFilter ?? "all") : localFilter;
+  const handleFilterChange = (next: StreamFilter) => {
+    if (onFilterChange) onFilterChange(next);
+    else setLocalFilter(next);
+  };
   const newButtonRef = useRef<View>(null);
 
   const visibleBots = useMemo(() => bots.filter((bot) => !bot.archived), [bots]);
@@ -356,7 +363,7 @@ export function StreamSidebar({
               key={chip.id}
               accessibilityRole="tab"
               accessibilityState={{ selected: active }}
-              onPress={() => setFilter(chip.id)}
+              onPress={() => handleFilterChange(chip.id)}
               style={({ pressed }) => ({
                 flexDirection: "row",
                 alignItems: "center",

@@ -84,6 +84,12 @@ export class InteractionStore {
     return (await this.records()).filter(card => card.status === "pending" && agentIds.has(card.agentId)).map(card => card.id);
   }
 
+  /** 返回指定 Agent 集合中尚待用户作答的卡片所属 agentId 列表。 */
+  async pendingAgentIds(agentIds: ReadonlySet<string>): Promise<string[]> {
+    if (!agentIds.size) return [];
+    return [...new Set((await this.records()).filter(card => card.status === "pending" && agentIds.has(card.agentId)).map(card => card.agentId))];
+  }
+
   /** Deleted bots cannot receive a response; do not let their pending cards exhaust retention. */
   async pruneDeletedBots(botIds: ReadonlySet<string>): Promise<void> {
     await this.exclusive(`create:${this.directory()}`, async () => {

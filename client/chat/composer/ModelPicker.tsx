@@ -446,13 +446,25 @@ export interface ModelPickerProps {
   agent?: PaseoAgent | null;
   compact: boolean;
   disabled?: boolean;
-  /** 新会话临时覆盖（仅 chatId === null 使用）。 */
+  /** 新会话或群成员的临时/局部模型覆盖（chatId === null 时使用）。 */
   modelOverride?: ChatModelOverride | null;
   onModelOverrideChange?(next: ChatModelOverride | null): void;
   onRefreshAgent?(): Promise<RefreshAgentResult>;
   onOpenChatInBots?(chatId: string): void;
   /** 跨服务商续聊成功后的父层导航守卫回调（即使本组件卸载仍能由父层校验当前选中会话与可见性）。 */
   onForkedChat?(sourceAgentId: string, newAgentId: string): void;
+  /** 群成员独立模型切换模式：复用全部 UI 与交互，提交走群成员 RPC 回调。 */
+  overrideMode?: "group_member";
+  /** 群成员在本群是否已有活跃 Agent（决定跨 Provider 时是否需要 Fork 确认）。 */
+  hasActiveAgent?: boolean;
+  /** 群成员模型提交回调，返回服务端提示与部分警告。 */
+  onApplyGroupModelOverride?(
+    next: ChatModelOverride | null,
+  ): Promise<{ notice?: string | null; partialWarning?: string | null }>;
+  /** 成员正在运行中时阻止跨 Provider Fork 的提示文案。 */
+  crossProviderBlockedReason?: string | null;
+  /** 强制使用居中 Modal 展示选择面板（适用于右侧抽屉等窄容器，避免 Popover 被裁切）。 */
+  useModal?: boolean;
 }
 
 /** 输入框底部工具栏左侧的双轨模型与思考强度微胶囊 + 独立弹出面板（桌面 Popover / 移动 Modal）。 */
@@ -469,6 +481,11 @@ export function ModelPicker({
   onRefreshAgent,
   onOpenChatInBots,
   onForkedChat,
+  overrideMode,
+  hasActiveAgent = false,
+  onApplyGroupModelOverride,
+  crossProviderBlockedReason = null,
+  useModal = false,
 }: ModelPickerProps) {
   const { t, bi } = useI18n();
   const toast = useToast();
@@ -477,6 +494,9 @@ export function ModelPicker({
   const setChatModel = useRpc(chatSetModelRpc);
   const setChatThinking = useRpc(chatSetThinkingRpc);
   const forkChatWithModel = useRpc(chatForkWithModelRpc);
+  const isGroupMemberMode = overrideMode === "group_member";
+  const effectiveHasSession = isGroupMemberMode ? hasActiveAgent : chatId !== null;
+  const openAsModal = compact || useModal;
 
   const [activeMenu, setActiveMenu] = useState<ActiveMenu>("none");
   const [switchingTarget, setSwitchingTarget] = useState<"model" | "thinking" | null>(null);
@@ -528,9 +548,9 @@ export function ModelPicker({
   );
 
   useEffect(() => {
-    if (activeMenu === "none" || compact) return;
+    if (activeMenu === "none" || openAsModal) return;
     return listenForOutsideDismiss(wrapperRef.current, () => setActiveMenu("none"));
-  }, [activeMenu, compact]);
+  }, [activeMenu, openAsModal]);
 
   // 切换会话或 Bot 时关闭面板并清空搜索，避免跨会话误操作。
   useEffect(() => {
@@ -538,6 +558,27 @@ export function ModelPicker({
     setOtherExpanded(false);
     setSearchQuery("");
   }, [bot.id, chatId]);
+
+  const applyGroupOverride = async (
+    next: ChatModelOverride | null,
+    targetKind: "model" | "thinking",
+  ) => {
+    if (!onApplyGroupModelOverride) return;
+    setSwitchingTarget(targetKind);
+    setActiveMenu("none");
+    try {
+      const result = await onApplyGroupModelOverride(next);
+      if (result?.partialWarning) {
+        toast.show(t("model.partialWarning", { error: result.partialWarning }), { variant: "warning" });
+      } else {
+        toast.show(result?.notice || t("group.member.modelSwitched"), { variant: "success" });
+      }
+    } catch (error) {
+      toast.error(errorText(error));
+    } finally {
+      setSwitchingTarget(null);
+    }
+  };
 
   const handleSelectSameProviderModel = async (targetModelId: string | null, explicitThinkingOptionId?: string | null) => {
     if (switching || effective.snapshotPending) return;
@@ -551,6 +592,16 @@ export function ModelPicker({
         : keepThinking
           ? effective.thinkingOptionId
           : null;
+
+    if (isGroupMemberMode) {
+      const next = computeNextNewChatOverride(bot, modelOverride, {
+        provider: effective.providerId,
+        model: targetModelId,
+        thinkingOptionId: nextThinking,
+      });
+      await applyGroupOverride(next, "model");
+      return;
+    }
 
     if (chatId === null) {
       const next = computeNextNewChatOverride(bot, modelOverride, {
@@ -600,6 +651,15 @@ export function ModelPicker({
       setActiveMenu("none");
       return;
     }
+    if (isGroupMemberMode) {
+      const next = computeNextNewChatOverride(bot, modelOverride, {
+        provider: effective.providerId,
+        model: effective.modelId,
+        thinkingOptionId,
+      });
+      await applyGroupOverride(next, "thinking");
+      return;
+    }
     if (chatId === null) {
       const next = computeNextNewChatOverride(bot, modelOverride, {
         provider: effective.providerId,
@@ -640,6 +700,36 @@ export function ModelPicker({
   ) => {
     if (switching || effective.snapshotPending) return;
     const resolvedModeId = resolveModeIdForTargetProvider(bot, providerEntry.provider, providerEntry.defaultModeId);
+
+    if (isGroupMemberMode) {
+      const next = computeNextNewChatOverride(bot, modelOverride, {
+        provider: providerEntry.provider,
+        model: modelInfo.id,
+        thinkingOptionId: explicitThinkingOptionId,
+        ...(resolvedModeId !== undefined ? { modeId: resolvedModeId } : {}),
+      });
+      if (hasActiveAgent && effective.providerId !== providerEntry.provider) {
+        setActiveMenu("none");
+        if (crossProviderBlockedReason) {
+          toast.show(crossProviderBlockedReason, { variant: "warning" });
+          return;
+        }
+        const targetProviderLabel = providerEntry.label ?? providerEntry.provider;
+        const confirmed = await confirmDialog({
+          title: t("model.fork.title"),
+          message: t("group.member.modelForkMessage", {
+            oldProvider: effective.providerLabel,
+            newProvider: targetProviderLabel,
+            newModel: modelInfo.label,
+          }),
+          confirmLabel: t("model.fork.confirm"),
+          cancelLabel: t("common.cancel"),
+        });
+        if (!confirmed) return;
+      }
+      await applyGroupOverride(next, "model");
+      return;
+    }
 
     if (!isCrossProviderSwitch({ chatId, currentProvider: effective.providerId, targetProvider: providerEntry.provider })) {
       // 新会话：直接写入临时覆盖，切回 bot.provider 时不覆盖 bot.modeId。
@@ -722,6 +812,36 @@ export function ModelPicker({
   /** 覆盖态一键恢复 Bot 默认：同服务商原地切回；跨服务商沿用既有 Fork 确认流程。 */
   const handleRestoreBotDefault = async () => {
     if (switching || effective.snapshotPending || effective.isBotDefault) return;
+    if (isGroupMemberMode) {
+      if (hasActiveAgent && effective.providerId !== bot.provider) {
+        setActiveMenu("none");
+        if (crossProviderBlockedReason) {
+          toast.show(crossProviderBlockedReason, { variant: "warning" });
+          return;
+        }
+        const botProviderEntry = providers.find((entry) => entry.provider === bot.provider);
+        const targetProviderLabel = botProviderEntry?.label ?? bot.provider;
+        const targetModelLabel =
+          (botDefaultModelId
+            ? botProviderEntry?.models?.find((m) => m.id === botDefaultModelId)?.label
+            : null) ??
+          bot.model ??
+          targetProviderLabel;
+        const confirmed = await confirmDialog({
+          title: t("model.fork.title"),
+          message: t("group.member.modelForkMessage", {
+            oldProvider: effective.providerLabel,
+            newProvider: targetProviderLabel,
+            newModel: targetModelLabel,
+          }),
+          confirmLabel: t("model.fork.confirm"),
+          cancelLabel: t("common.cancel"),
+        });
+        if (!confirmed) return;
+      }
+      await applyGroupOverride(null, "model");
+      return;
+    }
     if (chatId === null) {
       onModelOverrideChange?.(null);
       setActiveMenu("none");
@@ -813,9 +933,11 @@ export function ModelPicker({
           <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flex: 1, minWidth: 0 }}>
             <View style={{ width: 6, height: 6, borderRadius: 3, backgroundColor: colors.accent, flexShrink: 0 }} />
             <Text numberOfLines={1} style={{ fontSize: Math.max(11, ui(11.5)), color: colors.foregroundMuted, flexShrink: 1 }}>
-              {chatId === null
-                ? bi("Temporary override for this new chat", "本次新会话已临时覆盖默认配置")
-                : bi("Temporary override for this chat", "当前会话已临时覆盖默认配置")}
+              {isGroupMemberMode
+                ? t("group.member.modelOverrideHint")
+                : chatId === null
+                  ? bi("Temporary override for this new chat", "本次新会话已临时覆盖默认配置")
+                  : bi("Temporary override for this chat", "当前会话已临时覆盖默认配置")}
             </Text>
           </View>
           <Pressable
@@ -913,7 +1035,11 @@ export function ModelPicker({
                     </Text>
                   </View>
                   <Text style={{ fontSize: Math.max(11, ui(11)), color: tokens.foregroundExtraMuted }}>
-                    {chatId === null ? bi("Applies to new chat", "新会话生效") : bi("Switches in place", "当前会话原地切换")}
+                    {!effectiveHasSession
+                      ? isGroupMemberMode
+                        ? bi("Applies on first reply", "首次发言生效")
+                        : bi("Applies to new chat", "新会话生效")
+                      : bi("Switches in place", "当前会话原地切换")}
                   </Text>
                 </View>
                 {filteredCurrentModels.map((modelInfo) => {
@@ -958,7 +1084,7 @@ export function ModelPicker({
                     {t("model.otherProviders")} ({filteredOtherProviders.length})
                   </Text>
                   <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
-                    {chatId !== null ? (
+                    {effectiveHasSession ? (
                       <Text style={{ fontSize: Math.max(11, ui(11)), color: tokens.foregroundExtraMuted }}>
                         {bi("Fork chat", "Fork 续聊")}
                       </Text>
@@ -969,7 +1095,7 @@ export function ModelPicker({
 
                 {effectiveOtherExpanded ? (
                   <View style={{ gap: 10 }}>
-                    {chatId !== null ? (
+                    {effectiveHasSession ? (
                       <View
                         style={{
                           paddingHorizontal: 10,
@@ -981,10 +1107,11 @@ export function ModelPicker({
                         }}
                       >
                         <Text style={{ fontSize: Math.max(11, ui(11.5)), lineHeight: 16, color: tokens.statusDotWarning }}>
-                          {bi(
-                            "Switching to another provider starts a continuation chat (Fork) with your current context.",
-                            "切换其他服务商将携带上下文新建续聊（Fork），不影响原会话记录。",
-                          )}
+                          {crossProviderBlockedReason ||
+                            bi(
+                              "Switching to another provider starts a continuation chat (Fork) with your current context.",
+                              "切换其他服务商将携带上下文新建续聊（Fork），不影响原会话记录。",
+                            )}
                         </Text>
                       </View>
                     ) : null}
@@ -1192,7 +1319,7 @@ export function ModelPicker({
           </Pressable>
 
           {/* 右轨专属：轻量思考强度直切 Popover（桌面端 208px） */}
-          {activeMenu === "thinking" && !compact ? (
+          {activeMenu === "thinking" && !openAsModal ? (
             <View
               accessibilityRole="menu"
               style={{
@@ -1211,7 +1338,7 @@ export function ModelPicker({
       ) : null}
 
       {/* 左轨专属：模型选择 Popover（桌面端 344px） */}
-      {activeMenu === "model" && !compact ? (
+      {activeMenu === "model" && !openAsModal ? (
         <View
           accessibilityRole="menu"
           style={{
@@ -1228,15 +1355,15 @@ export function ModelPicker({
         </View>
       ) : null}
 
-      {/* 移动端 Modal：左轨模型选择 */}
-      {activeMenu === "model" && compact ? (
+      {/* 移动端 / 窄抽屉 Modal：左轨模型选择 */}
+      {activeMenu === "model" && openAsModal ? (
         <Modal title={t("model.pickerTitle")} open onOpenChange={(value) => !value && setActiveMenu("none")}>
           <Modal.Content contentContainerStyle={{ padding: 0 }}>{modelPanelBody}</Modal.Content>
         </Modal>
       ) : null}
 
-      {/* 移动端 Modal：右轨思考强度 */}
-      {activeMenu === "thinking" && compact ? (
+      {/* 移动端 / 窄抽屉 Modal：右轨思考强度 */}
+      {activeMenu === "thinking" && openAsModal ? (
         <Modal title={t("model.thinking")} open onOpenChange={(value) => !value && setActiveMenu("none")}>
           <Modal.Content contentContainerStyle={{ padding: 8 }}>{thinkingPanelBody}</Modal.Content>
         </Modal>
