@@ -6,6 +6,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { appDomain, appForTool, appSignIns, appsPrompt, appStatus, canonicalSlug, checkAppCall, faviconUrl, isComposioUrl, withAppRule } from "../shared/apps";
 import { buildAgentConfig, EMPTY_LIBRARY, promptSections, type Bot } from "../shared/bot";
 import { fakeHost, makeBot } from "./helpers";
+import { Relay } from "../server/relay";
 
 const NOW = "2026-09-27T00:00:00.000Z";
 
@@ -296,7 +297,10 @@ describe("Composio client and relay", () => {
 
   it("relays a bot's MCP traffic with the key added, and refuses what it may not do", async () => {
     const { Relay } = await import("../server/relay");
-    const relay = new Relay(fakeHost([makeBot({ id: "bot-1", apps: ["gmail"] }), makeBot({ id: "bot-2", apps: [] })]), []);
+    const host = fakeHost([makeBot({ id: "bot-1", apps: ["gmail"] }), makeBot({ id: "bot-2", apps: [] }),
+      makeBot({ id: "local", hostId: "this-host", apps: ["gmail"] }), makeBot({ id: "remote", hostId: "other-host", apps: ["gmail"] })]);
+    host.attach({ agents: { ref: () => ({ address: { serverId: "this-host" } }) } } as never);
+    const relay = new Relay(host, []);
     try {
       const mount = await relay.mountApps("bot-1");
       expect(mount?.type).toBe("http");
@@ -320,10 +324,17 @@ describe("Composio client and relay", () => {
       const other = await relay.mountApps("bot-2");
       const off = await post((other as { url: string }).url, (other as { headers: Record<string, string> }).headers.Authorization!, { jsonrpc: "2.0", id: 5, method: "tools/list" });
       expect(off.status).toBe(403);
+      for (const [id, expected] of [["local", 200], ["remote", 403]] as const) {
+        const mount = (await relay.mountApps(id)) as { url: string; headers: Record<string, string> };
+        const response = await post(mount.url, mount.headers.Authorization!, { jsonrpc: "2.0", id: 6, method: "initialize", params: {} });
+        expect(response.status).toBe(expected);
+        await response.text();
+      }
     } finally {
       relay.stop();
     }
   });
+
 
   it("refuses executing a connected app the bot isn't allowed", async () => {
     accountsList = [...accountsList, { id: "ca_3", status: "ACTIVE", toolkit: { slug: "slack" } }];

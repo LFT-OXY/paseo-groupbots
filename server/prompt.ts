@@ -9,6 +9,7 @@ import { botSkills, composeSystemPrompt, promptSections, type Bot, type BotGroup
 import { teamOf, teamPrompt } from "../shared/groups";
 import { linkBotSkills, skillSha } from "./library";
 import { injectedMemory, MAIN_MEMORY, memoryFolder, recentLogEntries } from "./memory";
+import { localHostId } from "./host";
 
 /**
  * The connected apps a bot may use right now (allowed for it and signed in on
@@ -32,7 +33,8 @@ export interface ChatStart {
   /** The chat's first message, which picks the playbooks. */
   message?: string;
   /** The bot's team and every bot, when it's on one. */
-  team?: { group: BotGroup; bots: Bot[] };
+  team?: { group: BotGroup; bots: Bot[]; groups?: BotGroup[] };
+  localHostId?: string;
 }
 
 /**
@@ -42,7 +44,7 @@ export interface ChatStart {
 export async function promptContext(bot: Bot, local: boolean, library: Library, paseoTools: boolean, start: ChatStart = {}): Promise<PromptContext> {
   // Playbooks and teams live in the settings, so they travel with the bot to any host.
   const playbooks = selectPlaybooks(start.message ?? "", bot.playbooks);
-  const team = start.team ? teamPrompt(start.team.group, bot, start.team.bots) : null;
+  const team = start.team ? teamPrompt(start.team.group, bot, start.team.bots, start.team.groups, start.localHostId) : null;
   // Connected apps go through this host's relay, so bots on other hosts can't reach them.
   if (!local) return { memory: "", memoryPath: null, recentWork: [], playbooks, team, skills: [], paseoTools, botTools: false, apps: [] };
   // Only skills whose SKILL.md is still what the user reviewed.
@@ -81,7 +83,7 @@ async function paseoToolsOn(paseo: PaseoApi | null, provider: string): Promise<b
 /** The system prompt for a new chat; `settings` supplies the bot's team. */
 export async function systemPrompt({ bot, local, message }: { bot: Bot; local: boolean; message?: string }, library: Library, paseo: PaseoApi | null, settings?: BotSettingsValues | null) {
   const group = teamOf(bot.id, settings?.groups ?? []);
-  const start: ChatStart = { ...(message !== undefined ? { message } : {}), ...(group && settings ? { team: { group, bots: settings.bots } } : {}) };
+  const start: ChatStart = { localHostId: localHostId(paseo), ...(message !== undefined ? { message } : {}), ...(group && settings ? { team: { group, bots: settings.bots, groups: settings.groups } } : {}) };
   // Another host's config isn't readable from here; Paseo gives agents its tools by default.
   const context = await promptContext(bot, local, library, local ? await paseoToolsOn(paseo, bot.provider) : true, start);
   return { systemPrompt: composeSystemPrompt(bot, context), sections: promptSections(bot, context) };

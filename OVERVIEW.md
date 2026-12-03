@@ -25,4 +25,8 @@ Remote MCP servers support browser OAuth sign-in, automatic token refresh and op
 
 Bot settings, memory, logs, skills and MCP server definitions are stored on the Paseo host. A bot's instructions, memory, prompts and tool results go to the agent provider it runs on, and app tool calls go to Composio. A bot can create, edit and delete bots, teams, routines, skills and MCP servers once you apply the changes it proposes. Shell commands you have allowed for a bot run again in the same folder without asking.
 
+转交提案的接受与取消决议保存在插件数据目录的 `transfer-proposals/`。卡片更新失败后，重试会恢复原目标，不重复创建或发送；未配置 `PASEO_HOME` 时仅保存在进程内。目标操作与本地落盘不构成事务，操作成功后、决议落盘前进程崩溃仍可能导致重复执行。附带上下文最多回溯 20 页，未找到正文时会在转交内容中明确提示。
+
+委派完成事件读取失败后进入恢复队列，相关新事件恢复前不投递旧答案。已投递回执保留 30 天后清理，未投递回执不因超期删除。
+
 Built-in avatars are generated locally.

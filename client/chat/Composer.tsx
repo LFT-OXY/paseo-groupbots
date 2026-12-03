@@ -1,14 +1,18 @@
 import type { PluginTheme } from "@getpaseo/plugin";
 import type { PaseoAgent, PaseoAgentSendOptions } from "../paseo";
-import { useRpc } from "@getpaseo/plugin/client";
+import { useRpc, useSettings } from "@getpaseo/plugin/client";
 import { Icon, Modal, SettingsAction, SettingsCard, SettingsRow, TextInput, useToast } from "@getpaseo/plugin/client/ui";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from "react";
 import { ActivityIndicator, Platform, Pressable, Text, View, useWindowDimensions, type TextInput as NativeTextInput } from "react-native";
 import { newAttachmentId, normalizeMimeType, preflightFile, toWire, type ComposerAttachment } from "../../shared/attachments";
-import type { Bot } from "../../shared/bot";
-import { uploadRpc } from "../../shared/rpc";
+import { botSettings, type Bot } from "../../shared/bot";
+import { displayTitle } from "../../shared/chat";
+import { chatTransferRpc, uploadRpc } from "../../shared/rpc";
 import { expandLearn, LEARN_COMMAND } from "../../shared/skills";
 import { AttachmentPill, PendingAttachmentPill } from "../AttachmentPill";
+import { Avatar } from "../Avatar";
+import { listBotChats, type BotChat } from "../chat-directory";
 import type { BotHost } from "../data";
 import { homeIndicatorInset } from "../keyboard";
 import { CONTENT_MAX_WIDTH, errorText, nativeTokens, placeholderColor, useHover } from "../native";
@@ -20,6 +24,8 @@ import { content, ui } from "../typography";
 import { useI18n } from "../i18n";
 import type { ChatPaneProps, OutgoingMessage } from "../ChatPane";
 import { CommandMenu } from "./composer/CommandMenu";
+import { MentionMenu } from "./composer/MentionMenu";
+import { filterTransferTargetChats, groupMentionCandidates, parseMentionQuery, stripMentionToken, type MentionCandidate } from "./composer/mention";
 import { ContextMeter } from "./composer/ContextMeter";
 import { queueMessage, requeueFront, takeQueuedMessage, useDraftAttachmentPending, useDraftCreationPending, useDraftStore, useQueue, useQueuePaused } from "./composer/drafts";
 import { listenForDraftMutation, mutateDraft } from "./composer/draft-mutations";
@@ -97,6 +103,8 @@ interface ComposerProps {
   onOpenChatInBots?(chatId: string): void;
   /** 跨服务商续聊创建成功后交由父层做导航守卫。 */
   onForkedChat?(sourceAgentId: string, newAgentId: string): void;
+  /** 转交成功后支持跳转至目标 Bot 会话。 */
+  onOpenBotChat?(botId: string, chatId: string): void;
   /** 本地提交消息成功入队时通知 ChatStream 滚底一次。 */
   onLocalSubmit?(): void;
 }
@@ -116,11 +124,14 @@ const commandCache = new Map<string, Promise<{ commands: SlashCommand[]; error: 
 // send error above a surface1 card with a borderAccent frame, radius 16; attachment tray,
 // auto-growing input, then a toolbar with "Add attachment" on the left and the context
 // meter and send/stop button on the right.
-function ChatComposer({ colors, bot, host, agentId, running, layout, keyboardOpen, draftId, baseMaxSeq = 0, chatEpoch = null, agent, onStart, onSyncNow, onLocalSubmit, modelOverride, onModelOverrideChange, onRefreshAgent, onOpenChatInBots, onForkedChat, draftKey }: ComposerProps & { draftKey: string }) {
+function ChatComposer({ colors, bot, host, agentId, running, layout, keyboardOpen, draftId, baseMaxSeq = 0, chatEpoch = null, agent, onStart, onSyncNow, onLocalSubmit, modelOverride, onModelOverrideChange, onRefreshAgent, onOpenChatInBots, onForkedChat, onOpenBotChat, draftKey }: ComposerProps & { draftKey: string }) {
   const { t, bi } = useI18n();
   const toast = useToast();
   const menu = useMenu();
+  const queryClient = useQueryClient();
+  const settings = useSettings(botSettings);
   const upload = useRpc(uploadRpc);
+  const chatTransfer = useRpc(chatTransferRpc);
   const tokens = nativeTokens(colors);
   const { height: windowHeight } = useWindowDimensions();
   const drafts = useDraftStore();
@@ -131,6 +142,21 @@ function ChatComposer({ colors, bot, host, agentId, running, layout, keyboardOpe
   const [attachments, setAttachments] = useState<ComposerAttachment[]>(initial?.attachments ?? []);
   const [pending, setPending] = useState<{ id: string; name: string }[]>([]);
   const [processing, setProcessing] = useState(false);
+  const [transferring, setTransferring] = useState(false);
+  const [transferTarget, setTransferTarget] = useState<{
+    bot: Bot;
+    targetAgentId: string | null;
+    targetChatTitle: string | null;
+    includeContext: boolean;
+  } | null>(null);
+  const [transferBanner, setTransferBanner] = useState<{
+    targetBotId: string;
+    targetName: string;
+    agentId: string;
+  } | null>(null);
+  const [mentionDismissed, setMentionDismissed] = useState(false);
+  const [activeMentionBotId, setActiveMentionBotId] = useState<string | null>(null);
+  const targetChatButtonRef = useRef<View>(null);
   const [stopping, setStopping] = useState(false);
   const stopLock = useRef(false);
   const [sendError, setSendError] = useState<string | null>(null);
@@ -157,8 +183,8 @@ function ChatComposer({ colors, bot, host, agentId, running, layout, keyboardOpe
   const canQueue = agentId !== null;
   const desktopWeb = layout.platform === "web" && !layout.compact;
   const buttonIconSize = web ? 16 : 20;
-  const hasContent = text.trim().length > 0 || attachments.length > 0;
-  const loading = processing || creationPending || attachmentsPending || pending.length > 0;
+  const hasContent = transferTarget ? text.trim().length > 0 : text.trim().length > 0 || attachments.length > 0;
+  const loading = processing || transferring || creationPending || attachmentsPending || pending.length > 0;
   const canInterrupt = (running || permissions.length > 0) && agentId !== null && !!host.api;
   const canPressLoading = loading && canInterrupt;
   const sendDisabled = !host.api || (!canPressLoading && loading);
@@ -413,7 +439,88 @@ function ChatComposer({ colors, bot, host, agentId, running, layout, keyboardOpe
     updateAttachments(() => []);
   };
 
+  // 转交成功提示条自动在 7 秒后消失
+  useEffect(() => {
+    if (!transferBanner) return;
+    const timer = setTimeout(() => setTransferBanner(null), 7000);
+    return () => clearTimeout(timer);
+  }, [transferBanner]);
+
+  // 选中转交目标时按需读取该目标 Bot 的活跃一级会话
+  const targetChatsQuery = useQuery({
+    queryKey: ["paseo-bots", "chats", host.key, transferTarget?.bot.id ?? ""],
+    enabled: Boolean(transferTarget && host.api),
+    staleTime: 10_000,
+    queryFn: ({ signal }): Promise<BotChat[]> => listBotChats(host.api!, transferTarget!.bot.id, signal, host.key),
+  });
+  const eligibleTargetChats = useMemo(
+    () => filterTransferTargetChats(targetChatsQuery.data ?? []),
+    [targetChatsQuery.data],
+  );
+
+  const openTargetChatMenu = async () => {
+    if (!transferTarget) return;
+    const anchor = await measureAnchor(targetChatButtonRef);
+    if (!anchor) return;
+    const entries: MenuEntry[] = [
+      {
+        label: t("transfer.newChat"),
+        icon: "MessageSquarePlus",
+        trailing: transferTarget.targetAgentId === null ? "✓" : undefined,
+        onSelect: () => setTransferTarget((current) => (current ? { ...current, targetAgentId: null, targetChatTitle: null } : null)),
+      },
+      ...eligibleTargetChats.slice(0, 12).map((entry) => {
+        const chatTitle = entry.title?.trim() ? displayTitle(entry.title) : t("chat.newChat");
+        return {
+          label: chatTitle,
+          icon: "MessageSquare",
+          trailing: transferTarget.targetAgentId === entry.id ? "✓" : undefined,
+          onSelect: () => setTransferTarget((current) => (current ? { ...current, targetAgentId: entry.id, targetChatTitle: chatTitle } : null)),
+        };
+      }),
+    ];
+    menu.open({ anchor, align: "start", width: 260, title: t("transfer.selectTargetChat"), entries });
+  };
+
+  const sendTransfer = async () => {
+    if (!transferTarget || !host.api) return;
+    const trimmed = text.trim();
+    if (!trimmed) return;
+    const target = transferTarget;
+    updateText("");
+    setSendError(null);
+    setTransferring(true);
+    try {
+      const result = await chatTransfer({
+        sourceBotId: bot.id,
+        sourceAgentId: agentId,
+        targetBotId: target.bot.id,
+        targetAgentId: target.targetAgentId,
+        message: trimmed,
+        includeContext: agentId !== null ? target.includeContext : false,
+      });
+      if (mounted.current) {
+        setTransferTarget(null);
+        setTransferBanner({ targetBotId: result.targetBotId, targetName: target.bot.name, agentId: result.agentId });
+      }
+      void queryClient.invalidateQueries({ queryKey: ["paseo-bots", "chats", host.key, result.targetBotId] });
+      onSyncNow?.();
+      if (!onOpenBotChat) toast.show(t("transfer.sentToast", { name: target.bot.name }), { variant: "success" });
+    } catch (error) {
+      try { await mutateDraft(drafts, draftKey, (current) => restoreFailedSend({ text: trimmed, attachments: [] }, current)); }
+      catch (recoveryError) { toast.error(errorText(recoveryError)); }
+      if (mounted.current && surfaceIsVisible(outerRef.current)) setSendError(errorMessage(error));
+      else toast.error(errorMessage(error));
+    } finally {
+      if (mounted.current) setTransferring(false);
+    }
+  };
+
   const run = (action: SendAction) => {
+    if (transferTarget) {
+      void sendTransfer();
+      return;
+    }
     if (action === "queue") enqueue();
     else if (action === "send") void send();
   };
@@ -530,6 +637,58 @@ function ChatComposer({ colors, bot, host, agentId, running, layout, keyboardOpe
     focusInput();
   };
 
+  // ------------------------------------------------------------ @mentions
+
+  const mentionMatch = useMemo(() => {
+    if (commandsVisible || transferTarget || !host.isLocal) return null;
+    return parseMentionQuery(text);
+  }, [commandsVisible, transferTarget, host.isLocal, text]);
+
+  const mentionSections = useMemo(() => {
+    if (!mentionMatch || settings.status !== "ready") return [];
+    return groupMentionCandidates({
+      bots: settings.values.bots,
+      groups: settings.values.groups ?? [],
+      currentBotId: bot.id,
+      localHostId: host.key,
+      query: mentionMatch.query,
+    });
+  }, [mentionMatch, settings, bot.id, host.key]);
+
+  const selectableMentions = useMemo(
+    () => mentionSections.flatMap((section) => section.items).filter((item) => !item.isRemote),
+    [mentionSections],
+  );
+
+  const mentionsVisible = mentionMatch !== null && !mentionDismissed;
+
+  useEffect(() => {
+    if (mentionMatch === null) setMentionDismissed(false);
+  }, [mentionMatch?.start]);
+
+  useEffect(() => {
+    if (!mentionsVisible || selectableMentions.length === 0) {
+      setActiveMentionBotId(null);
+      return;
+    }
+    if (!activeMentionBotId || !selectableMentions.some((item) => item.bot.id === activeMentionBotId)) {
+      setActiveMentionBotId(selectableMentions[0]!.bot.id);
+    }
+  }, [mentionsVisible, selectableMentions, activeMentionBotId]);
+
+  const selectMention = (candidate: MentionCandidate) => {
+    if (candidate.isRemote || !mentionMatch) return;
+    updateText(stripMentionToken(text, mentionMatch));
+    setTransferTarget({
+      bot: candidate.bot,
+      targetAgentId: null,
+      targetChatTitle: null,
+      includeContext: agentId !== null,
+    });
+    setMentionDismissed(true);
+    focusInput();
+  };
+
   // ------------------------------------------------------------ keys
 
   const onKeyPress = (event: { nativeEvent: unknown; preventDefault?: () => void }) => {
@@ -547,6 +706,19 @@ function ChatComposer({ colors, bot, host, agentId, running, layout, keyboardOpe
       if ((key.key === "Enter" && !key.shiftKey) || key.key === "Tab") return consume(() => selectCommand(commandList[Math.min(activeCommand, count - 1)]!));
     }
     if (commandsVisible && key.key === "Escape") return consume(() => setCommandsDismissed(true));
+    if (mentionsVisible && selectableMentions.length > 0) {
+      const currentIdx = Math.max(0, selectableMentions.findIndex((item) => item.bot.id === activeMentionBotId));
+      if (key.key === "ArrowDown") {
+        return consume(() => setActiveMentionBotId(selectableMentions[(currentIdx + 1) % selectableMentions.length]!.bot.id));
+      }
+      if (key.key === "ArrowUp") {
+        return consume(() => setActiveMentionBotId(selectableMentions[(currentIdx - 1 + selectableMentions.length) % selectableMentions.length]!.bot.id));
+      }
+      if ((key.key === "Enter" && !key.shiftKey) || key.key === "Tab") {
+        return consume(() => selectMention(selectableMentions[currentIdx]!));
+      }
+    }
+    if (mentionsVisible && key.key === "Escape") return consume(() => setMentionDismissed(true));
     // Paseo's Escape shortcut interrupts the agent.
     if (key.key === "Escape" && canInterrupt) return consume(() => void stop());
     const action = resolveEnterKey(key, { submitOnEnter: desktopWeb, running, canQueue });
@@ -580,6 +752,61 @@ function ChatComposer({ colors, bot, host, agentId, running, layout, keyboardOpe
             {sendError}
           </Text>
         ) : null}
+        {transferBanner ? (
+          <View
+            style={{
+              flexDirection: "row",
+              alignItems: "center",
+              justifyContent: "space-between",
+              gap: 10,
+              paddingHorizontal: 12,
+              paddingVertical: 8,
+              borderRadius: 10,
+              borderWidth: 1,
+              borderColor: tokens.borderAccent,
+              backgroundColor: colors.surface1,
+            }}
+          >
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 8, flex: 1, minWidth: 0 }}>
+              <Icon name="CheckCircle2" size={15} color={colors.accent} />
+              <Text numberOfLines={1} style={{ color: colors.foreground, fontSize: ui(13), flexShrink: 1 }}>
+                {t("transfer.sentToast", { name: transferBanner.targetName })}
+              </Text>
+            </View>
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+              {onOpenBotChat ? (
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel={t("transfer.viewNow")}
+                  onPress={() => {
+                    const current = transferBanner;
+                    setTransferBanner(null);
+                    onOpenBotChat(current.targetBotId, current.agentId);
+                  }}
+                  style={({ pressed }) => ({
+                    paddingHorizontal: 10,
+                    paddingVertical: 4,
+                    borderRadius: 8,
+                    backgroundColor: colors.accent,
+                    opacity: pressed ? 0.85 : 1,
+                  })}
+                >
+                  <Text style={{ color: colors.accentForeground, fontSize: ui(12), fontWeight: "500" }}>
+                    {t("transfer.viewNow")}
+                  </Text>
+                </Pressable>
+              ) : null}
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel={t("common.close")}
+                onPress={() => setTransferBanner(null)}
+                style={{ padding: 4 }}
+              >
+                <Icon name="X" size={14} color={colors.foregroundMuted} />
+              </Pressable>
+            </View>
+          </View>
+        ) : null}
         <View style={{ position: "relative", width: "100%", flexShrink: 1 }}>
           {commandsVisible ? (
             <CommandMenu
@@ -591,6 +818,105 @@ function ChatComposer({ colors, bot, host, agentId, running, layout, keyboardOpe
               onHover={setActiveCommand}
               onSelect={selectCommand}
             />
+          ) : null}
+          {mentionsVisible ? (
+            <MentionMenu
+              colors={colors}
+              sections={mentionSections}
+              activeBotId={activeMentionBotId}
+              onHover={setActiveMentionBotId}
+              onSelect={selectMention}
+            />
+          ) : null}
+          {transferTarget ? (
+            <View
+              style={{
+                flexDirection: "row",
+                flexWrap: "wrap",
+                alignItems: "center",
+                gap: 8,
+                marginBottom: 8,
+                paddingHorizontal: 12,
+                paddingVertical: 8,
+                borderRadius: 12,
+                borderWidth: 1,
+                borderColor: tokens.borderAccent,
+                backgroundColor: colors.surface1,
+              }}
+            >
+              <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+                <Text style={{ color: colors.foregroundMuted, fontSize: ui(12) }}>{t("transfer.chipPrefix")}</Text>
+                <Avatar avatar={transferTarget.bot.avatar} size={18} dark={tokens.dark} />
+                <Text numberOfLines={1} style={{ color: colors.foreground, fontSize: ui(13), fontWeight: "500" }}>
+                  {transferTarget.bot.name}
+                </Text>
+              </View>
+              <View ref={targetChatButtonRef} collapsable={false}>
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel={t("transfer.selectTargetChat")}
+                  disabled={transferring}
+                  onPress={() => void openTargetChatMenu()}
+                  style={({ pressed }) => ({
+                    flexDirection: "row",
+                    alignItems: "center",
+                    gap: 4,
+                    paddingHorizontal: 8,
+                    paddingVertical: 4,
+                    borderRadius: 8,
+                    borderWidth: 1,
+                    borderColor: colors.border,
+                    backgroundColor: pressed ? colors.surface2 : colors.surface0,
+                    maxWidth: 200,
+                  })}
+                >
+                  <Text numberOfLines={1} style={{ color: colors.foreground, fontSize: ui(12), flexShrink: 1 }}>
+                    {transferTarget.targetChatTitle ?? t("transfer.newChat")}
+                  </Text>
+                  <Icon name="ChevronDown" size={12} color={colors.foregroundMuted} />
+                </Pressable>
+              </View>
+              {agentId !== null ? (
+                <Pressable
+                  accessibilityRole="checkbox"
+                  accessibilityState={{ checked: transferTarget.includeContext, disabled: transferring }}
+                  disabled={transferring}
+                  onPress={() =>
+                    setTransferTarget((current) =>
+                      current ? { ...current, includeContext: !current.includeContext } : null,
+                    )
+                  }
+                  style={({ pressed }) => ({
+                    flexDirection: "row",
+                    alignItems: "center",
+                    gap: 5,
+                    paddingHorizontal: 8,
+                    paddingVertical: 4,
+                    borderRadius: 8,
+                    borderWidth: 1,
+                    borderColor: transferTarget.includeContext ? colors.accent : colors.border,
+                    backgroundColor: pressed ? colors.surface2 : colors.surface0,
+                  })}
+                >
+                  <Icon
+                    name={transferTarget.includeContext ? "Check" : "Square"}
+                    size={12}
+                    color={transferTarget.includeContext ? colors.accent : colors.foregroundMuted}
+                  />
+                  <Text style={{ color: colors.foreground, fontSize: ui(12) }}>{t("transfer.includeContext")}</Text>
+                </Pressable>
+              ) : null}
+              <View style={{ flex: 1 }} />
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel={t("common.cancel")}
+                disabled={transferring}
+                onPress={() => setTransferTarget(null)}
+                style={{ width: 24, height: 24, borderRadius: 12, alignItems: "center", justifyContent: "center" }}
+              >
+                <Icon name="X" size={14} color={colors.foregroundMuted} />
+              </Pressable>
+            </View>
           ) : null}
           <View
             style={{

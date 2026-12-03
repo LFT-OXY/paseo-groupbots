@@ -3,6 +3,7 @@ import { promptSections, type BotGroup } from "../shared/bot";
 import { groupBots, OTHER_BOTS_TAB, saveTeam, tabOf, teamLogoOf, teamOf, teamPrompt, teamTabs, withoutBot } from "../shared/groups";
 import { LOGO_SIZE, MOTIF_NAMES, teamLogo, type TeamLogoImage } from "../shared/team-logo";
 import { makeBot } from "./helpers";
+import { systemPrompt } from "../server/prompt";
 
 const NOW = "2026-09-27T00:00:00.000Z";
 const team = (patch: Partial<BotGroup> = {}): BotGroup => ({ id: "t1", name: "Ops", logo: null, leadId: "chief", memberIds: ["chief", "scout", "inbox"], instructions: "", createdAt: NOW, updatedAt: NOW, ...patch });
@@ -27,6 +28,38 @@ describe("teams", () => {
     expect(scout).toMatch(/^You're on the "Ops" team\. Chief leads it\./);
     expect(scout).toContain("- Chief (Chief of Staff): Runs the house");
     expect(promptSections(bots[1]!, { memory: "", memoryPath: null, recentWork: [], playbooks: [], team: scout, skills: [], paseoTools: false, botTools: false, apps: [] }).map((section) => section.title)).toEqual(["Persona", "Team"]);
+  });
+
+  it("仅向组长注入本机其他团队的有效组长", () => {
+    const remote = makeBot({ id: "remote", name: "远程总管", hostId: "remote-host" });
+    const local = makeBot({ id: "local", name: "研发总管", title: "研发实施" });
+    const allBots = [...bots, remote, local];
+    const groups = [team(), team({ id: "dev", name: "研发", leadId: "local", memberIds: ["local"] }), team({ id: "remote-team", name: "异地", leadId: "remote", memberIds: ["remote"] }), team({ id: "archived-team", name: "归档", leadId: "inbox", memberIds: ["inbox"] }), team({ id: "missing-team", leadId: "missing", memberIds: [] })];
+    const prompt = teamPrompt(groups[0]!, bots[0]!, allBots, groups);
+    expect(prompt).toContain("Other team leads");
+    expect(prompt).toContain("研发 · 研发总管: 研发实施");
+    expect(prompt).not.toContain("远程总管");
+    expect(prompt).not.toContain("归档 ·");
+    expect(prompt).not.toContain("Ops · Chief");
+    expect(teamPrompt(groups[0]!, bots[1]!, allBots, groups)).not.toContain("Other team leads");
+  });
+
+  it("显式本机组长可见，未知宿主时仍保守过滤", async () => {
+    const local = makeBot({ id: "local", name: "本机总管", hostId: "this-host" });
+    const remote = makeBot({ id: "remote", name: "远程总管", hostId: "other-host" });
+    const allBots = [...bots, local, remote];
+    const groups = [team(), team({ id: "local-team", name: "本机", leadId: local.id, memberIds: [local.id] }), team({ id: "remote-team", name: "异地", leadId: remote.id, memberIds: [remote.id] })];
+    expect(teamPrompt(groups[0]!, bots[0]!, allBots, groups, "this-host")).toContain("本机 · 本机总管");
+    expect(teamPrompt(groups[0]!, bots[0]!, allBots, groups, "this-host")).not.toContain("远程总管");
+    expect(teamPrompt(groups[0]!, bots[0]!, allBots, groups)).not.toContain("本机总管");
+
+    // 从真实入口传递 API 标识，不读取本机记忆或技能目录。
+    const settings = { bots: allBots, groups, history: [], library: { skills: [], mcpServers: [] } };
+    for (const api of [{ serverId: "this-host" }, { agents: { ref: () => ({ address: { serverId: "this-host" } }) } }]) {
+      const result = await systemPrompt({ bot: bots[0]!, local: false }, settings.library, api as never, settings);
+      expect(result.systemPrompt).toContain("本机 · 本机总管");
+      expect(result.systemPrompt).not.toContain("远程总管");
+    }
   });
 
   it("keeps a bot on one team and drops leads that aren't members", () => {

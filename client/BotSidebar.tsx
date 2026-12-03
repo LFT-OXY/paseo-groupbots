@@ -8,7 +8,8 @@ import { displayTitle } from "../shared/chat";
 import type { TeamTab } from "../shared/groups";
 import { aggregateBuckets, BUCKET_LABELS, chatBucket, orderChats, SIDEBAR_GROUP_LIMIT, type ChatBucket } from "../shared/sidebar";
 import { Avatar } from "./Avatar";
-import { useBotChats, useBotHost, type LocalHost } from "./data";
+import { useArchivedBotChats, useBotChats, useBotHost, type LocalHost } from "./data";
+import type { BotChat } from "./chat-directory";
 import { useOpenLibrary } from "./navigation";
 import { nativeTokens, useHover, type NativeTokens } from "./native";
 import { Splash } from "./Splash";
@@ -335,7 +336,9 @@ function BotGroup(props: GroupProps) {
   const host = useBotHost(bot.hostId, localHost);
   const chats = useBotChats(host, bot.id);
   const [expanded, setExpanded] = useState(false);
+  const [archivedOpen, setArchivedOpen] = useState(false);
   const isOpen = !listUi.collapsed.includes(bot.id);
+  const archivedChats = useArchivedBotChats(host, bot.id, isOpen && archivedOpen);
   const botSelected = selection?.botId === bot.id;
   const draftSelected = botSelected && selection?.chatId === null;
 
@@ -369,10 +372,42 @@ function BotGroup(props: GroupProps) {
           ))}
           {ordered.length > SIDEBAR_GROUP_LIMIT ? <ShowMoreRow colors={colors} expanded={expanded} onPress={() => setExpanded(!expanded)} /> : null}
           {ordered.length === 0 ? <NewChatGhostRow colors={colors} tokens={tokens} selected onPress={() => onSelect({ botId: bot.id, chatId: null })} /> : null}
+          {host.api ? (
+            <ArchivedChatsSection
+              colors={colors}
+              tokens={tokens}
+              bot={bot}
+              touch={touch}
+              selection={selection}
+              expanded={archivedOpen}
+              loading={archivedChats.isLoading}
+              chats={archivedChats.data ?? null}
+              onToggle={() => setArchivedOpen((open) => !open)}
+              onSelect={onSelect}
+              onChatMenu={onChatMenu}
+            />
+          ) : null}
         </>
       );
     } else if (host.api) {
-      children = <NewChatGhostRow colors={colors} tokens={tokens} selected={false} onPress={() => onSelect({ botId: bot.id, chatId: null })} />;
+      children = (
+        <>
+          <NewChatGhostRow colors={colors} tokens={tokens} selected={false} onPress={() => onSelect({ botId: bot.id, chatId: null })} />
+          <ArchivedChatsSection
+            colors={colors}
+            tokens={tokens}
+            bot={bot}
+            touch={touch}
+            selection={selection}
+            expanded={archivedOpen}
+            loading={archivedChats.isLoading}
+            chats={archivedChats.data ?? null}
+            onToggle={() => setArchivedOpen((open) => !open)}
+            onSelect={onSelect}
+            onChatMenu={onChatMenu}
+          />
+        </>
+      );
     }
   }
 
@@ -647,6 +682,100 @@ function ShowMoreRow({ colors, expanded, onPress }: { colors: Colors; expanded: 
         </>
       )}
     </Pressable>
+  );
+}
+
+/** 按需展开的「已归档」折叠分组：未展开时不发请求，展开后支持只读打开与菜单恢复。 */
+function ArchivedChatsSection({
+  colors,
+  tokens,
+  bot,
+  touch,
+  selection,
+  expanded,
+  loading,
+  chats,
+  onToggle,
+  onSelect,
+  onChatMenu,
+}: {
+  colors: Colors;
+  tokens: NativeTokens;
+  bot: Bot;
+  touch: boolean;
+  selection: Selection | null;
+  expanded: boolean;
+  loading: boolean;
+  chats: readonly BotChat[] | null;
+  onToggle(): void;
+  onSelect(selection: Selection): void;
+  onChatMenu(bot: Bot, chat: PaseoAgent, anchor: LayoutRectangle, source: MenuSource, context: ChatMenuContext): void;
+}) {
+  const { t } = useI18n();
+  const { hovered, hoverProps } = useHover();
+  const label = expanded && chats !== null ? t("archive.sectionCount", { count: chats.length }) : t("archive.sectionLabel");
+  return (
+    <View style={{ marginTop: 2 }}>
+      <Pressable
+        accessibilityRole="button"
+        accessibilityLabel={label}
+        accessibilityState={{ expanded }}
+        onPress={onToggle}
+        {...hoverProps}
+        style={({ pressed }) => [
+          {
+            minHeight: 32,
+            marginBottom: 2,
+            paddingVertical: 6,
+            paddingLeft: 8,
+            paddingRight: 12,
+            borderRadius: 8,
+            flexDirection: "row",
+            alignItems: "center",
+            gap: 8,
+            backgroundColor: pressed ? colors.surface2 : hovered ? colors.surface1 : "transparent",
+          },
+          noSelect,
+        ]}
+      >
+        {({ pressed }) => (
+          <>
+            <View style={{ width: 16, height: 16, alignItems: "center", justifyContent: "center", flexShrink: 0 }}>
+              <Icon name={expanded ? "ChevronDown" : "ChevronRight"} size={13} color={hovered || pressed ? colors.foreground : colors.foregroundMuted} />
+            </View>
+            <Icon name="Archive" size={13} color={hovered || pressed ? colors.foreground : colors.foregroundMuted} />
+            <Text numberOfLines={1} style={{ minWidth: 0, flexShrink: 1, fontSize: ui(12), color: hovered || pressed ? colors.foreground : colors.foregroundMuted }}>
+              {label}
+            </Text>
+          </>
+        )}
+      </Pressable>
+      {expanded ? (
+        loading ? (
+          <SkeletonRows colors={colors} />
+        ) : !chats || chats.length === 0 ? (
+          <View style={{ paddingLeft: 32, paddingVertical: 6 }}>
+            <Text style={{ fontSize: ui(12), color: colors.foregroundMuted }}>{t("archive.empty")}</Text>
+          </View>
+        ) : (
+          <View style={{ opacity: 0.82 }}>
+            {chats.map((chat) => (
+              <ChatRow
+                key={chat.id}
+                colors={colors}
+                tokens={tokens}
+                chat={chat}
+                bot={bot}
+                touch={touch}
+                selected={selection?.botId === bot.id && selection?.chatId === chat.id}
+                onPress={() => onSelect({ botId: bot.id, chatId: chat.id })}
+                onMenu={(anchor, source) => onChatMenu(bot, chat, anchor, source, { siblings: [], pinned: false })}
+              />
+            ))}
+          </View>
+        )
+      ) : null}
+    </View>
   );
 }
 

@@ -1,12 +1,22 @@
 import type { PluginTheme } from "@getpaseo/plugin";
+import { useSettings } from "@getpaseo/plugin/client";
 import { Icon, useToast } from "@getpaseo/plugin/client/ui";
+import { useQuery } from "@tanstack/react-query";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Pressable, Text, View, type LayoutRectangle } from "react-native";
 import type { toWire } from "../shared/attachments";
-import type { Bot, ChatDensity, ChatModelOverride } from "../shared/bot";
+import { BOT_LABEL, botSettings, type Bot, type ChatDensity, type ChatModelOverride } from "../shared/bot";
 import { displayTitle } from "../shared/chat";
 import { quoteMessage, type MessageBookmark } from "../shared/bookmarks";
+import {
+  ASKED_BY_LABEL,
+  ASKED_IN_LABEL,
+  TRANSFERRED_FROM_BOT_LABEL,
+  TRANSFERRED_FROM_CHAT_LABEL,
+  TRANSFERRED_FROM_TITLE_LABEL,
+} from "../shared/handoff";
 import { Avatar } from "./Avatar";
+import { delegationState, type DelegationVisualState } from "./chat-directory";
 import { Composer } from "./chat/Composer";
 import { ChatStream } from "./chat/Stream";
 import { BookmarksSheet, useMessageBookmarks } from "./chat/Bookmarks";
@@ -26,9 +36,9 @@ import {
   useOptimisticMessages,
 } from "./chat/optimistic";
 import type { StreamEntry } from "./chat/stream/model";
-import type { PaseoAgentSendOptions } from "./paseo";
+import type { PaseoAgent, PaseoAgentSendOptions } from "./paseo";
 import { forgetSent, newMessageId, rememberSent } from "./sent-attachments";
-import type { BotHost } from "./data";
+import { useDelegations, type BotHost } from "./data";
 import { errorText, nativeTokens } from "./native";
 import { ui } from "./typography";
 import { measureAnchor } from "./ui/Menu";
@@ -73,6 +83,51 @@ export interface ChatPaneProps {
   /** 跨服务商续聊创建成功后由父层校验当前选中会话与可见性再决定是否导航。 */
   onForkedChat?(sourceAgentId: string, newAgentId: string): void;
   onOpenBotChat?(botId: string, chatId: string): void;
+  /** 已归档会话一键真恢复（reload）。 */
+  onRestoreArchived?(): Promise<void>;
+  /** 已归档会话携带上下文继续新聊（fork 兜底）。 */
+  onContinueArchived?(): Promise<void>;
+}
+
+export interface SourceBreadcrumbInfo {
+  kind: "delegated" | "transferred";
+  botId: string;
+  botName: string;
+  chatId: string;
+  title: string | null;
+}
+
+/** 从会话 labels 解析来源面包屑（优先委派来源，其次跨组转交来源）。 */
+export function resolveSourceBreadcrumb(
+  labels: Record<string, string> | undefined,
+  bots: readonly Pick<Bot, "id" | "name">[],
+): SourceBreadcrumbInfo | null {
+  if (!labels) return null;
+  const findBotName = (id: string) => bots.find((entry) => entry.id === id)?.name ?? id;
+  const askedBy = labels[ASKED_BY_LABEL];
+  const askedIn = labels[ASKED_IN_LABEL];
+  if (askedBy && askedIn) {
+    return {
+      kind: "delegated",
+      botId: askedBy,
+      botName: findBotName(askedBy),
+      chatId: askedIn,
+      title: null,
+    };
+  }
+  const transferredBot = labels[TRANSFERRED_FROM_BOT_LABEL];
+  const transferredChat = labels[TRANSFERRED_FROM_CHAT_LABEL];
+  if (transferredBot && transferredChat) {
+    const rawTitle = labels[TRANSFERRED_FROM_TITLE_LABEL]?.trim() || null;
+    return {
+      kind: "transferred",
+      botId: transferredBot,
+      botName: findBotName(transferredBot),
+      chatId: transferredChat,
+      title: rawTitle ? displayTitle(rawTitle) : null,
+    };
+  }
+  return null;
 }
 
 export interface OutgoingMessage {
@@ -83,13 +138,42 @@ export interface OutgoingMessage {
   modelOverride?: ChatModelOverride | null;
 }
 
-export function ChatPane({ colors, bot, host, chat, chatId, panelOpen, layout, keyboardOpen, typeVersion, visible = true, hostHeader = false, draftId = null, density = "normal", enableGenUi = false, onOpenInPaseo, onBack, onBotMenu, onTogglePanel, onStart, onOpenChat, onOpenChatInBots, onForkedChat, onOpenBotChat }: ChatPaneProps) {
+export function ChatPane({ colors, bot, host, chat, chatId, panelOpen, layout, keyboardOpen, typeVersion, visible = true, hostHeader = false, draftId = null, density = "normal", enableGenUi = false, onOpenInPaseo, onBack, onBotMenu, onTogglePanel, onStart, onOpenChat, onOpenChatInBots, onForkedChat, onOpenBotChat, onRestoreArchived, onContinueArchived }: ChatPaneProps) {
   const { t } = useI18n();
+  const settings = useSettings(botSettings);
+  const allBots = settings.status === "ready" ? settings.values.bots : [];
   const [modelOverride, setModelOverride] = useState<ChatModelOverride | null>(null);
   const [submitNonce, setSubmitNonce] = useState(0);
+  const [delegationsOpen, setDelegationsOpen] = useState(false);
   useEffect(() => {
     setModelOverride(null);
+    setDelegationsOpen(false);
   }, [bot.id, chatId]);
+
+  const sourceBreadcrumb = useMemo(
+    () => resolveSourceBreadcrumb(chat.agent?.labels, allBots),
+    [chat.agent?.labels, allBots],
+  );
+  const sourceChatTitleQuery = useQuery({
+    queryKey: ["paseo-bots", "source-chat-title", host.key, sourceBreadcrumb?.chatId ?? ""],
+    enabled: Boolean(host.api && sourceBreadcrumb && !sourceBreadcrumb.title),
+    staleTime: 60_000,
+    queryFn: async () => {
+      if (!host.api || !sourceBreadcrumb) return null;
+      const handle = host.api.agents.ref(sourceBreadcrumb.chatId);
+      const cached = handle.current();
+      if (cached?.title?.trim()) return displayTitle(cached.title);
+      try {
+        const refreshed = await handle.refresh();
+        const title = refreshed?.agent?.title?.trim();
+        return title ? displayTitle(title) : null;
+      } catch {
+        return null;
+      }
+    },
+  });
+  const delegationsQuery = useDelegations(host, bot.id, chatId);
+  const delegations = delegationsQuery.data ?? [];
 
   const optKey = optimisticChatKey(host.key, bot.id, chatId, draftId);
   const pendingOptimistic = useOptimisticMessages(optKey);
@@ -190,6 +274,24 @@ export function ChatPane({ colors, bot, host, chat, chatId, panelOpen, layout, k
         onFind={canFind ? () => setFindOpen((open) => !open) : undefined}
         onBookmarks={() => setBookmarksOpen(true)}
       />
+      {sourceBreadcrumb ? (
+        <SourceBreadcrumbBar
+          colors={colors}
+          source={sourceBreadcrumb}
+          resolvedTitle={sourceBreadcrumb.title ?? sourceChatTitleQuery.data ?? sourceBreadcrumb.chatId.slice(0, 8)}
+          onPress={onOpenBotChat ? () => onOpenBotChat(sourceBreadcrumb.botId, sourceBreadcrumb.chatId) : undefined}
+        />
+      ) : null}
+      {delegations.length > 0 ? (
+        <DelegationsBar
+          colors={colors}
+          delegations={delegations}
+          bots={allBots}
+          expanded={delegationsOpen}
+          onToggle={() => setDelegationsOpen((open) => !open)}
+          onOpenBotChat={onOpenBotChat}
+        />
+      ) : null}
       {showEmpty ? (
         <View style={{ flex: 1, alignItems: "center", justifyContent: "center", gap: 12, padding: 24 }}>
           <Avatar avatar={bot.avatar} size={56} />
@@ -199,7 +301,7 @@ export function ChatPane({ colors, bot, host, chat, chatId, panelOpen, layout, k
           ) : null}
         </View>
       ) : (
-        <ChatStream key={chatId ?? "new"} colors={colors} chat={effectiveChat} api={host.api} agentId={chatId} compact={layout.compact} platform={layout.platform} typeVersion={typeVersion} visible={visible} density={density} enableGenUi={enableGenUi} starting={starting} hostKey={host.key} attachmentScopeKey={optKey} matchedMessageIds={paneReconciled.matchedByRowKey} submitNonce={submitNonce} onSendPrompt={sendPrompt} onOpenInPaseo={onOpenInPaseo} onOpenChat={onOpenChat} onOpenBotChat={onOpenBotChat} voice={bot.voice} findOpen={findOpen} onCloseFind={() => setFindOpen(false)} onUseDraft={(text) => void useDraft(text)}
+        <ChatStream key={chatId ?? "new"} colors={colors} chat={effectiveChat} api={host.api} agentId={chatId} compact={layout.compact} platform={layout.platform} typeVersion={typeVersion} visible={visible} density={density} enableGenUi={enableGenUi} starting={starting} hostKey={host.key} attachmentScopeKey={optKey} matchedMessageIds={paneReconciled.matchedByRowKey} submitNonce={submitNonce} onSendPrompt={sendPrompt} onOpenInPaseo={onOpenInPaseo} onOpenChat={onOpenChat} onOpenBotChat={onOpenBotChat} onRestoreArchived={onRestoreArchived} onContinueArchived={onContinueArchived} voice={bot.voice} findOpen={findOpen} onCloseFind={() => setFindOpen(false)} onUseDraft={(text) => void useDraft(text)}
           onQuote={(row) => {
             const fullText = row.kind === "user" ? row.text : (row.sourceText ?? (row.kind === "assistant" ? row.text : `\`\`\`${row.language}\n${row.code}\n\`\`\``));
             const role = row.kind === "user" ? "user" : "assistant";
@@ -234,6 +336,7 @@ export function ChatPane({ colors, bot, host, chat, chatId, panelOpen, layout, k
         onRefreshAgent={chat.refreshAgent}
         onOpenChatInBots={onOpenChatInBots ?? onOpenChat}
         onForkedChat={onForkedChat}
+        onOpenBotChat={onOpenBotChat}
       />
       {bookmarksOpen ? (
         <BookmarksSheet
@@ -330,6 +433,171 @@ function Header({ colors, title, subtitle, hostBadge, compact, panelOpen, onBack
       {/* On desktop the open panel owns its close button, so the toggle hides (workspace-explorer-toggle.tsx). */}
       {compact || !panelOpen ? (
         <HeaderButton colors={colors} compact={compact} icon="PanelRight" label={t("chat.showBotSettings")} expanded={panelOpen} onPress={onTogglePanel} />
+      ) : null}
+    </View>
+  );
+}
+
+// ---------------------------------------------------------------- source breadcrumb & delegations
+
+function SourceBreadcrumbBar({
+  colors,
+  source,
+  resolvedTitle,
+  onPress,
+}: {
+  colors: Colors;
+  source: SourceBreadcrumbInfo;
+  resolvedTitle: string;
+  onPress?: () => void;
+}) {
+  const { t } = useI18n();
+  const label =
+    source.kind === "delegated"
+      ? t("transfer.breadcrumbDelegated", { bot: source.botName, title: resolvedTitle })
+      : t("transfer.breadcrumbTransferred", { bot: source.botName, title: resolvedTitle });
+  return (
+    <View style={{ paddingHorizontal: 12, paddingVertical: 6, borderBottomWidth: 1, borderBottomColor: colors.border, backgroundColor: colors.surface0 }}>
+      <Pressable
+        accessibilityRole="button"
+        accessibilityLabel={label}
+        disabled={!onPress}
+        onPress={onPress}
+        style={({ pressed }) => ({
+          flexDirection: "row",
+          alignItems: "center",
+          gap: 6,
+          alignSelf: "flex-start",
+          paddingHorizontal: 8,
+          paddingVertical: 3,
+          borderRadius: 6,
+          backgroundColor: pressed ? colors.surface2 : colors.surface1,
+        })}
+      >
+        <Icon name={source.kind === "delegated" ? "CornerUpLeft" : "Forward"} size={12} color={colors.foregroundMuted} />
+        <Text numberOfLines={1} style={{ color: colors.foregroundMuted, fontSize: ui(12), flexShrink: 1 }}>
+          {label}
+        </Text>
+      </Pressable>
+    </View>
+  );
+}
+
+function DelegationsBar({
+  colors,
+  delegations,
+  bots,
+  expanded,
+  onToggle,
+  onOpenBotChat,
+}: {
+  colors: Colors;
+  delegations: readonly PaseoAgent[];
+  bots: readonly Bot[];
+  expanded: boolean;
+  onToggle(): void;
+  onOpenBotChat?(botId: string, chatId: string): void;
+}) {
+  const { t } = useI18n();
+  const tokens = nativeTokens(colors);
+  const runningCount = delegations.filter((agent) => delegationState(agent) === "running").length;
+  const attentionCount = delegations.filter((agent) => {
+    const state = delegationState(agent);
+    return state === "permission" || state === "error";
+  }).length;
+  const hasAttention = attentionCount > 0;
+
+  const statusMeta = (state: DelegationVisualState): { label: string; color: string } => {
+    switch (state) {
+      case "permission":
+        return { label: t("delegations.status.permission"), color: colors.statusWarning ?? colors.statusDanger };
+      case "error":
+        return { label: t("delegations.status.error"), color: colors.statusDanger };
+      case "running":
+        return { label: t("delegations.status.running"), color: colors.accent };
+      case "archived":
+        return { label: t("delegations.status.archived"), color: colors.foregroundMuted };
+      default:
+        return { label: t("delegations.status.idle"), color: colors.foregroundMuted };
+    }
+  };
+
+  return (
+    <View style={{ paddingHorizontal: 12, paddingVertical: 6, borderBottomWidth: 1, borderBottomColor: colors.border, backgroundColor: colors.surface0, gap: 6 }}>
+      <Pressable
+        accessibilityRole="button"
+        accessibilityState={{ expanded }}
+        onPress={onToggle}
+        style={({ pressed }) => ({
+          flexDirection: "row",
+          alignItems: "center",
+          gap: 8,
+          alignSelf: "flex-start",
+          paddingHorizontal: 10,
+          paddingVertical: 4,
+          borderRadius: 999,
+          borderWidth: 1,
+          borderColor: hasAttention ? colors.statusDanger : colors.border,
+          backgroundColor: pressed ? colors.surface2 : colors.surface1,
+        })}
+      >
+        <Icon name={hasAttention ? "AlertCircle" : "GitBranch"} size={13} color={hasAttention ? colors.statusDanger : colors.foregroundMuted} />
+        <Text style={{ color: colors.foreground, fontSize: ui(12), fontWeight: "500" }}>
+          {t("delegations.title", { count: delegations.length })}
+        </Text>
+        {runningCount > 0 ? (
+          <Text style={{ color: colors.accent, fontSize: ui(12) }}>
+            {`· ${t("delegations.running", { count: runningCount })}`}
+          </Text>
+        ) : null}
+        {hasAttention ? (
+          <Text style={{ color: colors.statusDanger, fontSize: ui(12), fontWeight: "500" }}>
+            {`· ${t("delegations.attention", { count: attentionCount })}`}
+          </Text>
+        ) : null}
+        <Icon name={expanded ? "ChevronUp" : "ChevronDown"} size={12} color={colors.foregroundMuted} />
+      </Pressable>
+
+      {expanded ? (
+        <View style={{ borderRadius: 10, borderWidth: 1, borderColor: colors.border, backgroundColor: colors.surface1, overflow: "hidden" }}>
+          {delegations.map((subChat, index) => {
+            const targetBotId = subChat.labels?.[BOT_LABEL] ?? "";
+            const targetBot = bots.find((entry) => entry.id === targetBotId);
+            const state = delegationState(subChat);
+            const badge = statusMeta(state);
+            const chatTitle = subChat.title?.trim() ? displayTitle(subChat.title) : t("chat.newChat");
+            return (
+              <Pressable
+                key={subChat.id}
+                accessibilityRole="button"
+                accessibilityLabel={`${targetBot?.name ?? targetBotId} ${chatTitle}`}
+                disabled={!onOpenBotChat || !targetBotId}
+                onPress={() => targetBotId && onOpenBotChat?.(targetBotId, subChat.id)}
+                style={({ pressed }) => ({
+                  flexDirection: "row",
+                  alignItems: "center",
+                  gap: 8,
+                  paddingHorizontal: 10,
+                  paddingVertical: 7,
+                  borderTopWidth: index === 0 ? 0 : 1,
+                  borderTopColor: colors.border,
+                  backgroundColor: pressed ? colors.surface2 : "transparent",
+                })}
+              >
+                {targetBot ? <Avatar avatar={targetBot.avatar} size={20} dark={tokens.dark} /> : null}
+                <Text numberOfLines={1} style={{ color: colors.foreground, fontSize: ui(12), fontWeight: "500", flexShrink: 0, maxWidth: "35%" }}>
+                  {targetBot?.name ?? targetBotId}
+                </Text>
+                <Text numberOfLines={1} style={{ flex: 1, color: colors.foregroundMuted, fontSize: ui(12) }}>
+                  {chatTitle}
+                </Text>
+                <View style={{ paddingHorizontal: 6, paddingVertical: 2, borderRadius: 999, backgroundColor: colors.surface0, borderWidth: 1, borderColor: colors.border }}>
+                  <Text style={{ color: badge.color, fontSize: ui(11), fontWeight: "500" }}>{badge.label}</Text>
+                </View>
+              </Pressable>
+            );
+          })}
+        </View>
       ) : null}
     </View>
   );

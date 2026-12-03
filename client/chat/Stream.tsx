@@ -19,7 +19,7 @@ import {
 import type { ComposerAttachment } from "../../shared/attachments";
 import type { BotVoice, ChatDensity } from "../../shared/bot";
 import { bookmarkMatchesRow, type MessageBookmark } from "../../shared/bookmarks";
-import { CONTENT_MAX_WIDTH, nativeTokens } from "../native";
+import { CONTENT_MAX_WIDTH, errorText, nativeTokens } from "../native";
 import { sentAttachments } from "../sent-attachments";
 import { canSpeak, speak, stopSpeaking } from "../speech";
 import { ui } from "../typography";
@@ -29,7 +29,7 @@ import { FindBar } from "./FindBar";
 import { buildRows, chatKeyboardDismissMode, findRows, groupToolRows, isBookmarkHiddenByGenUi, layoutStream, resolveFindMatch, retainLayout, type FindMatchMeta, type StreamEntry, type StreamLayout, type StreamLayoutItem, type StreamRow } from "./stream/model";
 import { CompletedTurnFooter, RowContent, RowFrame, WorkingIndicator, type RowContext } from "./stream/rows";
 import { SelectionMenu } from "./stream/SelectionMenu";
-import { SecondaryButton } from "./stream/ui";
+import { CardButton, SecondaryButton } from "./stream/ui";
 import { tooltip } from "../ui/Tooltip";
 import { measureWebRowTop, prefersReducedMotion, scrollWebListToEnd, scrollWebListToOffset, scrollWebRowIntoView, watchWebListSize } from "../web";
 import { useI18n } from "../i18n";
@@ -90,6 +90,10 @@ export interface ChatStreamProps {
   onOpenInPaseo?(): void;
   /** 本地用户主动提交消息的自增计数器；每次递增触发一次滚底，避免用尾行形态猜测提交。 */
   submitNonce?: number;
+  /** 已归档会话一键真恢复（reload）。 */
+  onRestoreArchived?(): Promise<void>;
+  /** 已归档会话携带上下文继续新聊（fork 兜底）。 */
+  onContinueArchived?(): Promise<void>;
 }
 
 /** Whether a turn is running, as the stream shows it. */
@@ -97,7 +101,7 @@ function isTurnRunning(chat: ChatState): boolean {
   return chat.agent?.status === "running" || chat.agent?.status === "initializing";
 }
 
-export function ChatStream({ colors, chat, api, agentId, compact, platform, typeVersion, onOpenChat, onOpenBotChat, botId, voice, findOpen = false, onCloseFind, onUseDraft, onQuote, onBookmark, bookmarkedRows, revealBookmark, onRevealComplete, visible = true, density = "normal", enableGenUi = false, starting = false, hostKey, attachmentScopeKey, matchedMessageIds, onSendPrompt, onOpenInPaseo, submitNonce = 0 }: ChatStreamProps) {
+export function ChatStream({ colors, chat, api, agentId, compact, platform, typeVersion, onOpenChat, onOpenBotChat, botId, voice, findOpen = false, onCloseFind, onUseDraft, onQuote, onBookmark, bookmarkedRows, revealBookmark, onRevealComplete, visible = true, density = "normal", enableGenUi = false, starting = false, hostKey, attachmentScopeKey, matchedMessageIds, onSendPrompt, onOpenInPaseo, submitNonce = 0, onRestoreArchived, onContinueArchived }: ChatStreamProps) {
   const toast = useToast();
   const { t } = useI18n();
   const running = isTurnRunning(chat);
@@ -600,7 +604,14 @@ export function ChatStream({ colors, chat, api, agentId, compact, platform, type
       {platform === "web" ? <SelectionMenu colors={colors} containerRef={containerRef} markdownByRowKey={markdownByRowKey} onQuoteDraft={onUseDraft} /> : null}
       <ScrollToBottomButton colors={colors} visible={!nearBottom && data.length > 0} onPress={() => scrollToBottom(true)} />
       {chat.error && !chat.loading ? <SyncErrorCallout colors={colors} retrying={chat.retrying} onRetry={chat.retry} /> : null}
-      {chat.agent?.archivedAt ? <ArchivedCallout colors={colors} compact={compact} /> : null}
+      {chat.agent?.archivedAt ? (
+        <ArchivedCallout
+          colors={colors}
+          compact={compact}
+          onRestore={onRestoreArchived}
+          onContinueNewChat={onContinueArchived}
+        />
+      ) : null}
       {chat.loading && layout.items.length === 0 ? (
         <View style={{ position: "absolute", top: 0, right: 0, bottom: 0, left: 0, backgroundColor: colors.surface0, alignItems: "center", justifyContent: "center", zIndex: 40 }}>
           <ActivityIndicator size="large" color={colors.foregroundMuted} />
@@ -713,29 +724,105 @@ function SyncErrorCallout({ colors, retrying, onRetry }: { colors: Colors; retry
 }
 
 /**
- * archived-agent-callout.tsx. Paseo pairs it with an Unarchive button; the
- * plugin API can't unarchive an agent, so the callout only says so.
+ * 已归档会话提示条：通过官方 SDK `paseo.agents.ref(id).reload()` 真·取消归档恢复会话；
+ * 若底层 Provider 会话已失效导致 `reload()` 失败，则引导降级为「携带上下文继续新聊」。
  */
-function ArchivedCallout({ colors, compact }: { colors: Colors; compact: boolean }) {
+function ArchivedCallout({
+  colors,
+  compact,
+  onRestore,
+  onContinueNewChat,
+}: {
+  colors: Colors;
+  compact: boolean;
+  onRestore?: () => Promise<void>;
+  onContinueNewChat?: () => Promise<void>;
+}) {
   const { t } = useI18n();
+  const [restoring, setRestoring] = useState(false);
+  const [continuing, setContinuing] = useState(false);
+  const [restoreError, setRestoreError] = useState<string | null>(null);
+
+  const handleRestore = async () => {
+    if (!onRestore || restoring || continuing) return;
+    setRestoring(true);
+    setRestoreError(null);
+    try {
+      await onRestore();
+    } catch (error) {
+      setRestoreError(errorText(error));
+    } finally {
+      setRestoring(false);
+    }
+  };
+
+  const handleContinue = async () => {
+    if (!onContinueNewChat || restoring || continuing) return;
+    setContinuing(true);
+    try {
+      await onContinueNewChat();
+    } catch {
+      // 错误提示交由上层 toast 处理
+    } finally {
+      setContinuing(false);
+    }
+  };
+
   return (
-    <View style={{ width: "100%", alignItems: "center", paddingHorizontal: 16, paddingTop: 16 }}>
+    <View style={{ width: "100%", alignItems: "center", paddingHorizontal: 16, paddingTop: 12 }}>
       <View style={{ width: "100%", maxWidth: CONTENT_MAX_WIDTH }}>
         <View
           style={{
-            flexDirection: "row",
-            alignItems: "center",
-            justifyContent: "center",
-            gap: 12,
+            gap: 10,
             backgroundColor: colors.surface1,
             borderWidth: 1,
-            borderColor: nativeTokens(colors).borderAccent,
+            borderColor: restoreError ? colors.statusDanger : nativeTokens(colors).borderAccent,
             borderRadius: 16,
-            paddingVertical: compact ? 12 : 16,
-            paddingHorizontal: compact ? 16 : 24,
+            paddingVertical: compact ? 12 : 14,
+            paddingHorizontal: compact ? 14 : 18,
           }}
         >
-          <Text style={{ color: colors.foregroundMuted, fontSize: ui(14) }}>{t("chat.archived")}</Text>
+          <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", justifyContent: "space-between", gap: 10 }}>
+            <Text style={{ color: colors.foregroundMuted, fontSize: ui(14), flexShrink: 1 }}>{t("chat.archived")}</Text>
+            <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 8 }}>
+              {onRestore ? (
+                <CardButton
+                  colors={colors}
+                  primary={!restoreError}
+                  icon="ArchiveRestore"
+                  label={restoring ? t("archive.restoring") : t("archive.restore")}
+                  busy={restoring || continuing}
+                  spinning={restoring}
+                  onPress={() => void handleRestore()}
+                />
+              ) : null}
+              {onContinueNewChat ? (
+                restoreError ? (
+                  <CardButton
+                    colors={colors}
+                    primary
+                    icon="MessageSquarePlus"
+                    label={continuing ? t("archive.continuing") : t("archive.continueNewChat")}
+                    busy={restoring || continuing}
+                    spinning={continuing}
+                    onPress={() => void handleContinue()}
+                  />
+                ) : (
+                  <SecondaryButton
+                    colors={colors}
+                    label={continuing ? t("archive.continuing") : t("archive.continueNewChat")}
+                    disabled={restoring || continuing}
+                    onPress={() => void handleContinue()}
+                  />
+                )
+              ) : null}
+            </View>
+          </View>
+          {restoreError ? (
+            <Text accessibilityRole="alert" style={{ color: colors.statusDanger, fontSize: ui(12) }}>
+              {t("archive.restoreFailed", { error: restoreError })}
+            </Text>
+          ) : null}
         </View>
       </View>
     </View>

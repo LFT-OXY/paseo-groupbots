@@ -2,6 +2,9 @@ import { describe, expect, it, vi } from "vitest";
 import { buildAgentConfig, EMPTY_LIBRARY } from "../shared/bot";
 import { fakeHost, makeBot } from "./helpers";
 import { ASKED_BY_LABEL, ASKED_IN_LABEL, HANDOFF_REQUEST_METADATA } from "../shared/handoff";
+import { askBot, checkChat, listDelegations, proposeTransfer } from "../server/tools/bots";
+import { BOT_TOOLS } from "../server/tools";
+import { botToolName, botToolsPrompt } from "../shared/bot-tools";
 
 const started: { botId: string; prompt: string; title: string; labels: Record<string, string> }[] = [];
 vi.mock("../server/chats", () => ({
@@ -16,9 +19,11 @@ interface FakeChat {
   labels: Record<string, string>;
   title?: string;
   reply?: string;
+  turnId?: string;
   pendingPermissions?: unknown[];
   archivedAt?: string;
   metadata?: Record<string, unknown>;
+  timelineError?: string;
 }
 
 function fakePaseo(chats: Record<string, FakeChat>, append = vi.fn(async (_input: unknown) => {}), send = vi.fn(async (_id: string, _text: string, _options: unknown) => {})) {
@@ -42,9 +47,10 @@ function fakePaseo(chats: Record<string, FakeChat>, append = vi.fn(async (_input
         timeline: {
           append,
           refetch: async () => ({
+            error: chats[id]?.timelineError,
             entries: [
               { item: { type: "user_message", text: "question" } },
-              ...(chats[id]?.reply ? [{ item: { type: "assistant_message", text: chats[id]!.reply } }] : []),
+              ...(chats[id]?.reply ? [{ turnId: chats[id]!.turnId, item: { type: "assistant_message", text: chats[id]!.reply } }] : []),
             ],
           }),
         },
@@ -94,8 +100,8 @@ describe("asking other bots", () => {
       }),
     );
     const caller = { bot: scout, agentId: "x", host, relay: null as never };
-    expect(await checkChat.run({ chat_id: "asked" }, caller)).toBe('"Scout: count": Inbox is still working in chat asked. Use check_chat with that id for the answer.');
-    expect(await checkChat.run({ chat_id: "asked", wait: true }, caller)).toBe('"Scout: count": Inbox answered (chat asked):\n\nDone.');
+    expect(await checkChat.run({ chat_id: "asked" }, caller)).toBe('"Scout: count": Inbox is still working in chat asked. Use check_chat with that id for the answer.\nparent_chat_id: null');
+    expect(await checkChat.run({ chat_id: "asked", wait: true }, caller)).toBe('"Scout: count": Inbox answered (chat asked):\n\nDone.\nparent_chat_id: null');
     expect(await checkChat.run({ chat_id: "waiting" }, caller)).toContain("waiting for the user to approve something");
     expect(await checkChat.run({ chat_id: "mine" }, caller)).toBe('"Invoices": You answered (chat mine):\n\nSent.');
     await expect(checkChat.run({ chat_id: "theirs" }, caller)).rejects.toThrow("only check your own chats");
@@ -108,6 +114,7 @@ describe("asking other bots", () => {
     expect(granted("allow")).toContain("ask_bot");
     expect(granted("ask")).not.toContain("ask_bot");
     expect(granted("ask")).toContain("check_chat");
+    expect(granted("ask")).toContain("list_delegations");
   });
 
   it("returns the accepted chat when card publication or subsequent status reads fail", async () => {
@@ -147,13 +154,14 @@ describe("continuing a delegated conversation", () => {
     const lead = makeBot({ id: "lead", name: "Lead" });
     const host = fakeHost([lead, makeBot({ id: "worker", name: "Worker" }), makeBot({ id: "other", name: "Other" })]);
     const chats: Record<string, FakeChat> = { delegated: {
-      status: "idle", labels: { "paseo-bots.bot": "worker", [ASKED_BY_LABEL]: "lead", [ASKED_IN_LABEL]: "original-requester" },
+      status: "idle", labels: { "paseo-bots.bot": "worker", [ASKED_BY_LABEL]: "lead", [ASKED_IN_LABEL]: "requester" },
       reply: "I remember the previous task.", metadata: { unrelated: "preserved" }, ...chat,
     } };
     const append = vi.fn(async (_input: unknown) => {});
+    const acknowledge = vi.spyOn(host, "acknowledgeHandoff").mockResolvedValue();
     host.attach(fakePaseo(chats, append, send));
     const caller = { bot: lead, agentId: "requester", host, relay: null as never };
-    return { host, caller, chats, send, append };
+    return { host, caller, chats, send, append, acknowledge };
   }
 
   it("sends to the existing worker session without creating a new chat", async () => {
@@ -167,11 +175,13 @@ describe("continuing a delegated conversation", () => {
     });
     expect(f.chats.delegated!.metadata).toEqual({ unrelated: "preserved", [HANDOFF_REQUEST_METADATA]: { requesterBotId: "lead", requesterAgentId: "requester", notify: true } });
     expect(f.append).toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({ requesterAgentId: "requester", targetAgentId: "delegated" }) }));
+    expect(f.acknowledge).toHaveBeenCalledWith("delegated", { upTo: expect.any(Number), requesterId: "requester" });
+    expect(f.acknowledge.mock.invocationCallOrder[0]).toBeLessThan(f.send.mock.invocationCallOrder[0]!);
   });
 
-  it("allows a new chat of the same asking bot and honors notify:false per follow-up", async () => {
+  it("allows historical delegations without a parent label and honors notify:false", async () => {
     const { askBot } = await import("../server/tools/bots");
-    const f = setup();
+    const f = setup({ labels: { "paseo-bots.bot": "worker", [ASKED_BY_LABEL]: "lead" } });
     await askBot.run({ bot: "worker", chat_id: "delegated", message: "Check again", wait: false, notify: false }, f.caller);
     expect(f.chats.delegated!.metadata?.[HANDOFF_REQUEST_METADATA]).toEqual({ requesterBotId: "lead", requesterAgentId: "requester", notify: false });
   });
@@ -181,12 +191,15 @@ describe("continuing a delegated conversation", () => {
     const f = setup();
     f.send.mockImplementation(async () => { f.chats.delegated!.reply = "Revised answer, with context retained."; });
     expect(await askBot.run({ bot: "worker", chat_id: "delegated", message: "Revise" }, f.caller)).toContain("Revised answer, with context retained.");
+    expect(f.acknowledge).toHaveBeenCalledTimes(2);
+    expect(f.acknowledge).toHaveBeenLastCalledWith("delegated", { turnId: null, upTo: expect.any(Number), requesterId: "requester" });
   });
 
   it.each([
     ["foreign", { labels: { "paseo-bots.bot": "worker", [ASKED_BY_LABEL]: "somebody-else" } }, "only continue"],
     ["ordinary worker chat", { labels: { "paseo-bots.bot": "worker" } }, "only continue"],
     ["wrong target", { labels: { "paseo-bots.bot": "other", [ASKED_BY_LABEL]: "lead" } }, "only continue"],
+    ["another parent", { labels: { "paseo-bots.bot": "worker", [ASKED_BY_LABEL]: "lead", [ASKED_IN_LABEL]: "original-requester" } }, "该委派会话属于你的另一个对话，请勿跨会话续聊；请为当前任务省略 chat_id 新建委派。"],
     ["archived", { archivedAt: "2026-01-01" }, "archived"],
     ["busy", { status: "running" }, "still working"],
     ["initializing", { status: "initializing" }, "still working"],
@@ -197,6 +210,7 @@ describe("continuing a delegated conversation", () => {
     const before = started.length;
     await expect(askBot.run({ bot: "worker", chat_id: "delegated", message: "Revise", wait: false }, f.caller)).rejects.toThrow(error);
     expect(f.send).not.toHaveBeenCalled();
+    expect(f.acknowledge).not.toHaveBeenCalled();
     expect(f.chats.delegated!.metadata).toEqual({ unrelated: "preserved" });
     expect(started.length).toBe(before);
   });
@@ -233,5 +247,176 @@ describe("continuing a delegated conversation", () => {
     await first;
     await askBot.run({ bot: "worker", chat_id: "delegated", message: "Third", wait: false }, f.caller);
     expect(f.send).toHaveBeenCalledTimes(2);
+  });
+
+  it("返回父会话归属，且仅核销当前父会话的已结束委派", async () => {
+    const f = setup({ turnId: "turn-latest" });
+    expect(await checkChat.run({ chat_id: "delegated" }, f.caller)).toContain("parent_chat_id: requester");
+    expect(f.acknowledge).toHaveBeenLastCalledWith("delegated", { turnId: "turn-latest", upTo: expect.any(Number), requesterId: "requester" });
+    f.acknowledge.mockClear();
+    f.chats.delegated!.status = "running";
+    await checkChat.run({ chat_id: "delegated" }, f.caller);
+    expect(f.acknowledge).not.toHaveBeenCalled();
+    f.chats.delegated!.status = "idle";
+    f.chats.delegated!.labels[ASKED_IN_LABEL] = "another-parent";
+    const response = await checkChat.run({ chat_id: "delegated" }, f.caller);
+    expect(response).toContain("parent_chat_id: another-parent");
+    expect(response).toContain("请勿跨会话续聊");
+    expect(f.acknowledge).not.toHaveBeenCalled();
+    f.acknowledge.mockClear();
+    f.chats.delegated!.labels = { "paseo-bots.bot": "lead" };
+    await checkChat.run({ chat_id: "delegated" }, f.caller);
+    expect(f.acknowledge).not.toHaveBeenCalled();
+    f.chats.delegated!.labels = { "paseo-bots.bot": "lead", [ASKED_BY_LABEL]: "another-bot", [ASKED_IN_LABEL]: "worker-parent" };
+    const ownDelegation = await checkChat.run({ chat_id: "delegated" }, f.caller);
+    expect(ownDelegation).toContain("parent_chat_id: worker-parent");
+    expect(ownDelegation).toContain("请勿跨会话续聊");
+    expect(f.acknowledge).not.toHaveBeenCalled();
+  });
+
+  it.each(["idle", "error"])("核销无父标签的 %s 委派，但不核销权限等待", async (status) => {
+    const f = setup({ status, labels: { "paseo-bots.bot": "worker", [ASKED_BY_LABEL]: "lead" } });
+    await checkChat.run({ chat_id: "delegated" }, f.caller);
+    expect(f.acknowledge).toHaveBeenCalledOnce();
+    f.acknowledge.mockClear();
+    f.chats.delegated!.pendingPermissions = [{}];
+    await checkChat.run({ chat_id: "delegated" }, f.caller);
+    expect(f.acknowledge).not.toHaveBeenCalled();
+  });
+
+  it("不核销 ask_bot 返回的权限等待", async () => {
+    const f = setup();
+    f.send.mockImplementation(async () => { f.chats.delegated!.pendingPermissions = [{}]; });
+    expect(await askBot.run({ bot: "worker", chat_id: "delegated", message: "Revise" }, f.caller)).toContain("waiting for the user");
+    // 仅在发送追问前核销上一轮答案。
+    expect(f.acknowledge).toHaveBeenCalledOnce();
+    expect(f.acknowledge).toHaveBeenCalledWith("delegated", { upTo: expect.any(Number), requesterId: "requester" });
+  });
+
+  it("时间线读取失败时 check_chat 不核销通知", async () => {
+    const f = setup({ timelineError: "时间线离线" });
+    await expect(checkChat.run({ chat_id: "delegated" }, f.caller)).rejects.toThrow("时间线离线");
+    expect(f.acknowledge).not.toHaveBeenCalled();
+  });
+
+  it("时间线读取失败时 ask_bot 不核销最终通知", async () => {
+    const f = setup();
+    f.chats["chat-new"] = { status: "idle", labels: {}, timelineError: "时间线离线" };
+    expect(await askBot.run({ bot: "worker", message: "请处理" }, f.caller)).toContain("chat-new");
+    expect(f.acknowledge).not.toHaveBeenCalled();
+  });
+
+  it("允许向显式本机宿主上的成员提问和提议转交", async () => {
+    const f = setup();
+    f.host.attach(Object.assign(fakePaseo(f.chats), { serverId: "local" }));
+    (await f.host.bot("worker"))!.hostId = "local";
+    expect(await askBot.run({ bot: "worker", chat_id: "delegated", message: "Revise", wait: false }, f.caller)).toContain("Asked Worker");
+    expect(await proposeTransfer.run({ target_bot: "worker", title: "Task", summary: "Continue", include_context: false }, f.caller)).toContain("确认卡片");
+  });
+
+  it("仅为查询确认归属的普通会话开放转交提议", async () => {
+    const f = setup();
+    f.chats.requester = { status: "idle", labels: { "paseo-bots.bot": "lead" } };
+    expect(await proposeTransfer.available!(f.caller)).toBe(true);
+    f.chats.requester!.labels[ASKED_BY_LABEL] = "worker";
+    expect(await proposeTransfer.available!(f.caller)).toBe(false);
+    f.chats.requester!.labels = { "paseo-bots.bot": "worker" };
+    expect(await proposeTransfer.available!(f.caller)).toBe(false);
+    delete f.chats.requester;
+    expect(await proposeTransfer.available!(f.caller)).toBe(false);
+    f.host.attach({ agents: { ref: () => ({ refresh: async () => { throw new Error("offline"); } }) } } as never);
+    expect(await proposeTransfer.available!(f.caller)).toBe(false);
+  });
+
+  it("无需网络查询即可通过 SDK 标识判断宿主归属", () => {
+    const host = fakeHost([]);
+    expect(host.isRemoteHost(undefined)).toBe(false);
+    expect(host.isRemoteHost(null)).toBe(false);
+    expect(host.isRemoteHost("")).toBe(false);
+    expect(host.isRemoteHost("unknown")).toBe(true);
+    const refresh = vi.fn();
+    host.attach({ agents: { ref: () => ({ address: { serverId: "local" }, refresh }) } } as never);
+    expect(host.isRemoteHost("local")).toBe(false);
+    expect(host.isRemoteHost("remote")).toBe(true);
+    expect(refresh).not.toHaveBeenCalled();
+    host.attach({ serverId: "direct", agents: { ref: () => { throw new Error("not needed"); } } } as never);
+    expect(host.isRemoteHost("direct")).toBe(false);
+    expect(host.isRemoteHost("remote")).toBe(true);
+  });
+
+  it("keeps the read watermark when publishing a handoff delays acknowledgement", async () => {
+    const f = setup({ turnId: "turn-one" });
+    let now = 1_000;
+    let publications = 0;
+    const clock = vi.spyOn(Date, "now").mockImplementation(() => now);
+    f.append.mockImplementation(async () => {
+      if (++publications === 2) {
+        await Promise.resolve();
+        now = 2_000;
+        f.chats.delegated!.turnId = "turn-two";
+      }
+    });
+    try {
+      await askBot.run({ bot: "worker", chat_id: "delegated", message: "Revise" }, f.caller);
+      expect(f.acknowledge).toHaveBeenLastCalledWith("delegated", { turnId: "turn-one", upTo: 1_000, requesterId: "requester" });
+      expect(now).toBe(2_000);
+    } finally { clock.mockRestore(); }
+  });
+
+  it("keeps the read watermark when resolving the bot name delays acknowledgement", async () => {
+    const f = setup({ turnId: "turn-one" });
+    const worker = await f.host.bot("worker");
+    let now = 3_000;
+    const clock = vi.spyOn(Date, "now").mockImplementation(() => now);
+    const lookup = vi.spyOn(f.host, "bot").mockImplementation(async () => {
+      await Promise.resolve();
+      now = 4_000;
+      f.chats.delegated!.turnId = "turn-two";
+      return worker;
+    });
+    try {
+      await checkChat.run({ chat_id: "delegated" }, f.caller);
+      expect(f.acknowledge).toHaveBeenCalledWith("delegated", { turnId: "turn-one", upTo: 3_000, requesterId: "requester" });
+      expect(now).toBe(4_000);
+    } finally { lookup.mockRestore(); clock.mockRestore(); }
+  });
+});
+
+describe("listing current conversation delegations", () => {
+  it("filters every page by bot and parent, and includes archives only on request", async () => {
+    const lead = makeBot({ id: "lead", name: "Lead" });
+    const host = fakeHost([lead, makeBot({ id: "worker", name: "Worker" })]);
+    const entry = (id: string, extra: Record<string, unknown> = {}) => ({ agent: {
+      id, labels: { "paseo-bots.bot": "worker", [ASKED_BY_LABEL]: "lead", [ASKED_IN_LABEL]: "parent" },
+      status: "idle", title: `Title ${id}`, updatedAt: "2026-12-01T00:00:00Z", ...extra,
+    } });
+    const list = vi.fn(async (options: { page: { cursor?: string } }) => options.page.cursor ? {
+      entries: [entry("second", { pendingPermissions: [{}] }), entry("archived", { archivedAt: "2026-12-02" })],
+      pageInfo: { hasMore: false, nextCursor: null },
+    } : {
+      entries: [entry("first", { status: "running" }), entry("other-parent", { labels: { [ASKED_BY_LABEL]: "lead", [ASKED_IN_LABEL]: "elsewhere" } }), entry("other-bot", { labels: { [ASKED_BY_LABEL]: "someone", [ASKED_IN_LABEL]: "parent" } }), entry("legacy", { labels: { [ASKED_BY_LABEL]: "lead" } })],
+      pageInfo: { hasMore: true, nextCursor: "page-two" },
+    });
+    host.attach({ agents: { list } } as never);
+    const caller = { bot: lead, agentId: "parent", host, relay: null as never };
+    const rows = (await listDelegations.run({}, caller)).split("\n").map((line) => JSON.parse(line));
+    expect(rows).toEqual([
+      { chat_id: "first", bot: "Worker", title: "Title first", status: "running", updated_at: "2026-12-01T00:00:00Z" },
+      { chat_id: "second", bot: "Worker", title: "Title second", status: "permission", updated_at: "2026-12-01T00:00:00Z" },
+    ]);
+    expect(list).toHaveBeenNthCalledWith(1, expect.objectContaining({ filter: { labels: { [ASKED_BY_LABEL]: "lead", [ASKED_IN_LABEL]: "parent" }, includeBackground: true, includeArchived: false } }));
+    expect(list).toHaveBeenNthCalledWith(2, expect.objectContaining({ page: { limit: 100, cursor: "page-two" } }));
+    list.mockClear();
+    const archived = await listDelegations.run({ include_archived: true }, caller);
+    expect(archived).toContain('"chat_id":"archived"');
+    expect(archived).toContain('"status":"archived"');
+    expect(list).toHaveBeenNthCalledWith(1, expect.objectContaining({ filter: expect.objectContaining({ includeArchived: true }) }));
+    expect(await listDelegations.run({}, { ...caller, agentId: "empty" })).toBe("当前会话没有委派任务。");
+  });
+
+  it("registers the tool for invocation and name recognition", () => {
+    expect(BOT_TOOLS).toContain(listDelegations);
+    expect(botToolName("bots.list_delegations")).toBe("list_delegations");
+    expect(botToolsPrompt(true)).toContain("list_delegations");
   });
 });

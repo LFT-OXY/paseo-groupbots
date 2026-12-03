@@ -20,6 +20,7 @@ import { registerInteractions } from "./server/interactions";
 import { registerHandoffs } from "./server/handoffs";
 import { connectSchedulerHost, createLocalDaemonBridge } from "./server/connection";
 import { forkChatWithModel, setChatModel, setChatThinking } from "./server/session-model";
+import { dismissTransferProposal, transferChat } from "./server/transfer";
 import { Relay } from "./server/relay";
 import { acceptProposal, dismissProposal, getProposal, prepareProposal, registerProposalNotifications } from "./server/proposals";
 import { BOT_TOOLS } from "./server/tools";
@@ -27,6 +28,8 @@ import { saveUpload } from "./server/uploads";
 import { botSettings, EMPTY_LIBRARY } from "./shared/bot";
 import { shellCommand } from "./shared/commands";
 import {
+  chatTransferRpc,
+  transferProposalDismissRpc,
   chatSetModelRpc,
   chatSetThinkingRpc,
   chatForkWithModelRpc,
@@ -128,6 +131,14 @@ export default function contribute(server: PluginServerContext) {
   server.handle(chatForkWithModelRpc, (input, context) => {
     attach(context);
     return forkChatWithModel(host, relay, localDaemonBridge, input);
+  });
+  server.handle(chatTransferRpc, (input, context) => {
+    attach(context);
+    return transferChat(host, relay, input);
+  });
+  server.handle(transferProposalDismissRpc, (input, context) => {
+    attach(context);
+    return dismissTransferProposal(host, input);
   });
   server.handle(ensureBotHomeRpc, (input, context) => {
     attach(context);

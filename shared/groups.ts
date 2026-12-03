@@ -30,16 +30,32 @@ function rosterLine(bot: Bot, lead: boolean): string {
 }
 
 /** A team member's prompt section: its teammates, the shared instructions and, for the lead, how to lead. */
-export function teamPrompt(group: BotGroup, bot: Bot, bots: readonly Bot[]): string {
+export function teamPrompt(group: BotGroup, bot: Bot, bots: readonly Bot[], allGroups?: readonly BotGroup[], localHostId?: string): string {
   const { lead, members } = groupBots(group, bots);
   const isLead = lead?.id === bot.id;
   const others = [...(lead && !isLead ? [lead] : []), ...members.filter((member) => member.id !== bot.id)].slice(0, ROSTER_MAX);
   const name = group.name.trim() || "Untitled";
+  const otherLeads = isLead && allGroups
+    ? allGroups
+        .filter((otherGroup) => otherGroup.id !== group.id)
+        .map((otherGroup) => {
+          const otherLead = groupBots(otherGroup, bots).lead;
+          if (!otherLead || otherLead.id === bot.id || (otherLead.hostId && otherLead.hostId !== localHostId)) return null;
+          const teamName = otherGroup.name.trim() || "Untitled";
+          const about = [otherLead.title, otherLead.description].filter((part) => part.trim()).join(" — ");
+          return `- ${teamName} · ${otherLead.name}${about ? `: ${about}` : ""}`;
+        })
+        .filter((line): line is string => line !== null)
+        .slice(0, ROSTER_MAX)
+    : [];
   const parts = [
     isLead
       ? `You are the Chief of Staff of the "${name}" team and the user's main contact for it. Own the outcome: understand the request, decide what to handle yourself, hand parts to the teammates who fit them with ask_bot when that helps, and return one concise answer. Don't delegate trivial work to look busy, and never invent a teammate's progress or result.`
       : `You're on the "${name}" team.${lead ? ` ${lead.name} leads it.` : ""}`,
     others.length ? `Teammates:\n${others.map((other) => rosterLine(other, other.id === lead?.id)).join("\n")}` : "",
+    otherLeads.length
+      ? `Other team leads on this Paseo (use propose_transfer to hand off work to them as a normal top-level chat after user confirmation):\n${otherLeads.join("\n")}`
+      : "",
     group.instructions.trim() ? `Shared instructions for the team. The user manages them for every bot on the team; you can't edit them.\n${group.instructions.trim()}` : "",
   ];
   return parts.filter(Boolean).join("\n\n");

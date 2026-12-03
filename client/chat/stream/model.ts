@@ -20,7 +20,20 @@ import { ROUTINE_RUN_CARD, RoutineRunCardSchema, type RoutineRunCard } from "../
 import { PLUGIN_ID } from "../../../shared/version";
 import { botToolName } from "../../../shared/bot-tools";
 import { INTERACTION_CARD, InteractionSchema, interactionIdOf, interactionReplySummary, interactionSearchText, type Interaction } from "../../../shared/interaction";
-import { HANDOFF_CARD, HandoffCardSchema, handoffSearchText, type HandoffCard } from "../../../shared/handoff";
+import {
+  HANDOFF_CARD,
+  HandoffCardSchema,
+  handoffSearchText,
+  TRANSFER_CARD,
+  TransferCardSchema,
+  transferSearchText,
+  TRANSFER_PROPOSAL_CARD,
+  TransferProposalCardSchema,
+  transferProposalSearchText,
+  type HandoffCard,
+  type TransferCard,
+  type TransferProposalCard,
+} from "../../../shared/handoff";
 import { appSignIns } from "../../../shared/apps";
 import { proposalIdOf } from "../../../shared/proposals";
 import { extractToolSources } from "../../../shared/tool-results";
@@ -106,7 +119,9 @@ export type StreamRow =
   | (RowBase & { kind: "compaction"; status: "loading" | "completed"; trigger?: "auto" | "manual"; preTokens?: number })
   | (RowBase & { kind: "routine-run"; card: RoutineRunCard })
   | (RowBase & { kind: "interaction"; card: Interaction })
-  | (RowBase & { kind: "handoff"; card: HandoffCard });
+  | (RowBase & { kind: "handoff"; card: HandoffCard })
+  | (RowBase & { kind: "transfer"; card: TransferCard })
+  | (RowBase & { kind: "transfer-proposal"; card: TransferProposalCard });
 export interface TurnFooterInfo {
   /** Key of the assistant row the footer belongs to. */
   key: string;
@@ -397,6 +412,18 @@ export function buildRows(entries: readonly StreamEntry[], running: boolean, opt
           if (card.success) rows.push({ ...base, key: `handoff:${card.data.targetAgentId}`, kind: "handoff", card: card.data });
           break;
         }
+        if (item.kind === TRANSFER_CARD.kind) {
+          if (item.version !== TRANSFER_CARD.version) break;
+          const card = TransferCardSchema.safeParse(item.data);
+          if (card.success) rows.push({ ...base, key: `transfer:${card.data.targetAgentId}`, kind: "transfer", card: card.data });
+          break;
+        }
+        if (item.kind === TRANSFER_PROPOSAL_CARD.kind) {
+          if (item.version !== TRANSFER_PROPOSAL_CARD.version) break;
+          const card = TransferProposalCardSchema.safeParse(item.data);
+          if (card.success) rows.push({ ...base, key: `transfer-proposal:${card.data.proposalId}`, kind: "transfer-proposal", card: card.data });
+          break;
+        }
         if (item.kind === INTERACTION_CARD.kind) {
           if (item.version !== INTERACTION_CARD.version) break;
           const card = InteractionSchema.safeParse(item.data);
@@ -499,7 +526,12 @@ function category(row: StreamRow | null | undefined): Category | null {
 
 /** turn-membership.ts continuesTurn: canonical turn ids first, else a user message starts a turn. */
 /** Routine result cards arrive between turns and belong to none. */
-const standsAlone = (row: StreamRow) => row.kind === "routine-run" || row.kind === "interaction" || row.kind === "handoff";
+const standsAlone = (row: StreamRow) =>
+  row.kind === "routine-run" ||
+  row.kind === "interaction" ||
+  row.kind === "handoff" ||
+  row.kind === "transfer" ||
+  row.kind === "transfer-proposal";
 
 function continuesTurn(previous: StreamRow | null, next: StreamRow | null): boolean {
   if (!previous || !next || standsAlone(previous) || standsAlone(next)) return false;
@@ -729,7 +761,11 @@ export function findRows(items: readonly StreamLayoutItem[], needle: string): nu
               ? interactionSearchText(row.card)
               : row.kind === "handoff"
                 ? handoffSearchText(row.card)
-                : "";
+                : row.kind === "transfer"
+                  ? transferSearchText(row.card)
+                  : row.kind === "transfer-proposal"
+                    ? transferProposalSearchText(row.card)
+                    : "";
     return text.toLowerCase().includes(needle) ? [index] : [];
   });
 }

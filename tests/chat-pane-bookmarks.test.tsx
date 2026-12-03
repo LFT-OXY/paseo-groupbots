@@ -40,6 +40,18 @@ vi.mock("@getpaseo/plugin/client/ui", async () => {
   };
 });
 
+vi.mock("@getpaseo/plugin/client", () => ({
+  useSettings: () => ({ status: "ready", values: { bots: [], groups: [] } }),
+  usePaseo: () => ({ agents: { subscribe: () => () => {}, list: vi.fn() } }),
+  useHosts: () => [],
+  getPaseoClient: () => null,
+}));
+
+vi.mock("@tanstack/react-query", () => ({
+  useQuery: () => ({ data: undefined, isLoading: false, isError: false }),
+  useQueryClient: () => ({ invalidateQueries: vi.fn() }),
+}));
+
 vi.mock("../client/chat/Stream", async () => {
   const React = await import("react");
   return { ChatStream: () => React.createElement("MockStream") };

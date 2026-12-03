@@ -22,6 +22,8 @@ import { ProposalCard } from "./ProposalCard";
 import { RoutineRunCard } from "./RoutineRunCard";
 import { InteractionCard } from "./InteractionCard";
 import { HandoffCard } from "./HandoffCard";
+import { TransferCard } from "./TransferCard";
+import { TransferProposalCard } from "./TransferProposalCard";
 import { extractToolSources } from "../../../shared/tool-results";
 import { SourceCards } from "./SourceCards";
 import { GenUiBlock } from "../../genui";
@@ -153,6 +155,10 @@ export function RowContent({ row, context, compactBottom }: { row: StreamRow; co
       return <InteractionCard colors={colors} compact={context.compact} initial={row.card} onUseDraft={context.useDraft} />;
     case "handoff":
       return <HandoffCard colors={colors} compact={context.compact} card={row.card} onOpenChat={context.openBotChat} />;
+    case "transfer":
+      return <TransferCard colors={colors} card={row.card} onOpenChat={context.openBotChat} />;
+    case "transfer-proposal":
+      return <TransferProposalCard colors={colors} compact={context.compact} card={row.card} onOpenChat={context.openBotChat} />;
   }
 }
 

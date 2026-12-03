@@ -13,13 +13,13 @@ import { addImportedBots } from "../shared/library";
 import { displayTitle, startBotChat, syncBotWorkspaceTitle } from "../shared/chat";
 import { moveKey } from "../shared/sidebar";
 import { chatTranscript } from "../shared/transcript";
-import { ensureBotHomeRpc, mountRpc, exportBotRpc, importBotRpc, importTeamRpc, systemPromptRpc } from "../shared/rpc";
+import { chatForkWithModelRpc, ensureBotHomeRpc, mountRpc, exportBotRpc, importBotRpc, importTeamRpc, systemPromptRpc } from "../shared/rpc";
 import { botFromPreset, newBot } from "../shared/templates";
 import { AvatarTheme } from "./Avatar";
 import { botMenuEntries, chatMenuEntries, ExportDialog, NewBotDialog, RenameDialog } from "./BotDialogs";
 import { BotSidebar, type ChatMenuContext, type MenuSource, type Selection } from "./BotSidebar";
 import { ChatPane, type OutgoingMessage } from "./ChatPane";
-import { useBotHost, useChatInvalidation, useHostResolver, useProviders, type LocalHost } from "./data";
+import { invalidateBotChatQueries, restoreArchivedAgent, useBotHost, useChatInvalidation, useHostResolver, useProviders, type BotHost, type LocalHost } from "./data";
 import { takeIntent } from "./intent";
 import { LibraryView } from "./library/LibraryView";
 import { LibraryNavigation, type LibraryTarget } from "./navigation";
@@ -93,6 +93,15 @@ function BotsSurfaceContent({ theme, layout, host, navigation, params, screen = 
   const exportBot = useRpc(exportBotRpc);
   const importBot = useRpc(importBotRpc);
   const importTeam = useRpc(importTeamRpc);
+  const forkWithModel = useRpc(chatForkWithModelRpc);
+  const [archiveUndo, setArchiveUndo] = useState<{ bot: Bot; host: BotHost; chatId: string; title: string } | null>(null);
+  const [undoingArchive, setUndoingArchive] = useState(false);
+
+  useEffect(() => {
+    if (!archiveUndo) return;
+    const timer = setTimeout(() => setArchiveUndo(null), 5000);
+    return () => clearTimeout(timer);
+  }, [archiveUndo]);
 
   const routed = layout.compact && !!openScreen;
   const initialSelection = (): Selection | null => params.botId ? { botId: params.botId, chatId: params.chatId || startedChat(host.id, params.draftId), ...(params.prompt ? { prompt: params.prompt, title: params.chatTitle } : {}) } : null;
@@ -536,8 +545,48 @@ function BotsSurfaceContent({ theme, layout, host, navigation, params, screen = 
       ],
     });
 
+  const restoreArchivedChat = async (bot: Bot, botHost: BotHost, chatId: string, refreshChat?: () => Promise<unknown> | void) => {
+    if (!botHost.api) {
+      toast.error(t("common.hostNotConnected"));
+      throw new Error(t("common.hostNotConnected"));
+    }
+    await restoreArchivedAgent({
+      api: botHost.api,
+      queryClient,
+      hostKey: botHost.key,
+      botId: bot.id,
+      chatId,
+      refreshChat,
+    });
+    toast.show(t("archive.restored"), { variant: "success" });
+  };
+
+  const continueArchivedChat = async (bot: Bot, botHost: BotHost, chatId: string) => {
+    if (!botHost.isLocal) {
+      toast.error(t("model.remoteUnsupported"));
+      throw new Error(t("model.remoteUnsupported"));
+    }
+    try {
+      const result = await forkWithModel({
+        botId: bot.id,
+        sourceAgentId: chatId,
+        provider: bot.provider,
+        model: bot.model ?? null,
+        thinkingOptionId: bot.thinkingOptionId ?? null,
+        modeId: bot.modeId ?? null,
+      });
+      await invalidateBotChatQueries(queryClient, botHost.key, bot.id);
+      toast.show(t("archive.continued"), { variant: "success" });
+      select({ botId: bot.id, chatId: result.agentId }, panel, { forceEmbedded: true });
+    } catch (error) {
+      toast.error(errorText(error));
+      throw error;
+    }
+  };
+
   const openChatMenu = (bot: Bot, chat: PaseoAgent, anchor: LayoutRectangle, source: MenuSource, context: ChatMenuContext) => {
     const botHost = resolveHost(bot.hostId);
+    const archived = Boolean(chat.archivedAt);
     const move = (delta: -1 | 1) => {
       const order = moveKey(context.siblings, chat.id, delta);
       return order ? () => updateUi((current) => ({ ...current, chatOrder: { ...current.chatOrder, [bot.id]: order } })) : undefined;
@@ -551,6 +600,7 @@ function BotsSurfaceContent({ theme, layout, host, navigation, params, screen = 
       title: t("sidebar.chatActions"),
       entries: chatMenuEntries({
         pinned: context.pinned,
+        archived,
         onCopyPath: () => (chat.cwd ? copy(chat.cwd, t("chat.pathCopied")) : toast.error(t("chat.pathUnavailable"))),
         onCopyId: () => copy(chat.id, t("chat.chatIdCopied")),
         onCopyTranscript: async () => {
@@ -582,11 +632,27 @@ function BotsSurfaceContent({ theme, layout, host, navigation, params, screen = 
             await botHost.api.agents.ref(chat.id).archive();
             if (selection?.chatId === chat.id && selectionRef.current === selectionKey) setSelection({ botId: bot.id, chatId: null });
             if (context.pinned) updateUi(unpin);
-            await queryClient.invalidateQueries({ queryKey: ["paseo-bots", "chats", botHost.key, bot.id] });
+            await invalidateBotChatQueries(queryClient, botHost.key, bot.id);
+            setArchiveUndo({
+              bot,
+              host: botHost,
+              chatId: chat.id,
+              title: chat.title?.trim() ? displayTitle(chat.title) : t("chat.newChat"),
+            });
           } catch (error) {
             toast.error(t("chat.archiveError", { error: errorText(error) }));
           }
         },
+        onRestore: archived
+          ? async () => {
+              try {
+                await restoreArchivedChat(bot, botHost, chat.id);
+              } catch (error) {
+                toast.error(t("archive.restoreFailed", { error: errorText(error) }));
+              }
+            }
+          : undefined,
+        onContinueNewChat: archived && botHost.isLocal ? () => continueArchivedChat(bot, botHost, chat.id) : undefined,
       }),
     });
   };
@@ -701,6 +767,7 @@ function BotsSurfaceContent({ theme, layout, host, navigation, params, screen = 
         select({ botId: selectedBot.id, chatId: newAgentId }, panel, { forceEmbedded: true });
       }}
       onOpenBotChat={(botId, chatId) => select({ botId, chatId })}
+      onContinueArchived={(bot, botHost, chatId) => continueArchivedChat(bot, botHost, chatId)}
     />
   ) : null;
 
@@ -900,6 +967,81 @@ function BotsSurfaceContent({ theme, layout, host, navigation, params, screen = 
       ) : null}
 
       {exporting ? <ExportDialog colors={colors} bot={exporting} onClose={() => setExporting(null)} /> : null}
+
+      {archiveUndo ? (
+        <View
+          pointerEvents="box-none"
+          style={{
+            position: "absolute",
+            left: 16,
+            right: 16,
+            bottom: 20 + bottomInset,
+            alignItems: "center",
+            zIndex: 60,
+          }}
+        >
+          <View
+            style={{
+              flexDirection: "row",
+              alignItems: "center",
+              gap: 12,
+              paddingHorizontal: 14,
+              paddingVertical: 10,
+              borderRadius: 12,
+              borderWidth: 1,
+              borderColor: nativeTokens(colors).borderAccent,
+              backgroundColor: colors.surface1,
+              shadowColor: nativeTokens(colors).dark ? "rgba(0, 0, 0, 0.35)" : "rgba(0, 0, 0, 0.10)",
+              shadowOffset: { width: 0, height: 4 },
+              shadowRadius: 12,
+              elevation: 6,
+              maxWidth: 420,
+            }}
+          >
+            <Icon name="Archive" size={15} color={colors.foregroundMuted} />
+            <Text numberOfLines={1} style={{ color: colors.foreground, fontSize: ui(13), flexShrink: 1 }}>
+              {`${t("archive.toastArchived")} · ${archiveUndo.title}`}
+            </Text>
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={t("archive.undo")}
+              disabled={undoingArchive}
+              onPress={() => {
+                const pending = archiveUndo;
+                if (!pending || undoingArchive) return;
+                setUndoingArchive(true);
+                void restoreArchivedChat(pending.bot, pending.host, pending.chatId)
+                  .then(() => {
+                    setArchiveUndo(null);
+                  })
+                  .catch((error: unknown) => {
+                    toast.error(t("archive.restoreFailed", { error: errorText(error) }));
+                  })
+                  .finally(() => setUndoingArchive(false));
+              }}
+              style={({ pressed }) => ({
+                paddingHorizontal: 10,
+                paddingVertical: 4,
+                borderRadius: 8,
+                backgroundColor: colors.accent,
+                opacity: undoingArchive ? 0.5 : pressed ? 0.85 : 1,
+              })}
+            >
+              <Text style={{ color: colors.accentForeground, fontSize: ui(12), fontWeight: "600" }}>
+                {undoingArchive ? t("archive.restoring") : t("archive.undo")}
+              </Text>
+            </Pressable>
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={t("common.close")}
+              onPress={() => setArchiveUndo(null)}
+              style={{ padding: 2 }}
+            >
+              <Icon name="X" size={14} color={colors.foregroundMuted} />
+            </Pressable>
+          </View>
+        </View>
+      ) : null}
     </View>
     </LibraryNavigation.Provider>
   );
@@ -956,9 +1098,11 @@ interface SelectedChatProps {
   onOpenChatInBots(chatId: string): void;
   onForkedChat?(sourceAgentId: string, newAgentId: string): void;
   onOpenBotChat?(botId: string, chatId: string): void;
+  onContinueArchived?(bot: Bot, botHost: BotHost, chatId: string): Promise<void>;
 }
 
-function SelectedChat({ colors, bot, library, selection, selectionIdentity, localHost, panelOpen, hostHeader, layout, keyboardOpen, typeVersion, visible, density, enableGenUi, onOpenInPaseo, onBack, onBotMenu, onTogglePanel, onStarted, onOpenChat, onOpenChatInBots, onForkedChat, onOpenBotChat }: SelectedChatProps) {
+function SelectedChat({ colors, bot, library, selection, selectionIdentity, localHost, panelOpen, hostHeader, layout, keyboardOpen, typeVersion, visible, density, enableGenUi, onOpenInPaseo, onBack, onBotMenu, onTogglePanel, onStarted, onOpenChat, onOpenChatInBots, onForkedChat, onOpenBotChat, onContinueArchived }: SelectedChatProps) {
+  const { t } = useI18n();
   const host = useBotHost(bot.hostId, localHost);
   const chat = useChat(host.api, selection.chatId, host.isLocal);
   const ensureHome = useRpc(ensureBotHomeRpc);
@@ -1073,6 +1217,29 @@ function SelectedChat({ colors, bot, library, selection, selectionIdentity, loca
       onOpenChatInBots={onOpenChatInBots}
       onForkedChat={onForkedChat}
       onOpenBotChat={onOpenBotChat}
+      onRestoreArchived={
+        selection.chatId && host.api
+          ? async () => {
+              await restoreArchivedAgent({
+                api: host.api!,
+                queryClient,
+                hostKey: host.key,
+                botId: bot.id,
+                chatId: selection.chatId!,
+                refreshChat: async () => {
+                  await chat.refreshAgent?.();
+                  chat.retry();
+                },
+              });
+              toast.show(t("archive.restored"), { variant: "success" });
+            }
+          : undefined
+      }
+      onContinueArchived={
+        selection.chatId && host.isLocal && onContinueArchived
+          ? () => onContinueArchived(bot, host, selection.chatId!)
+          : undefined
+      }
     />
   );
 }

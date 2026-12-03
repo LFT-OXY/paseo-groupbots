@@ -3,6 +3,7 @@ import type { PluginSettings } from "@getpaseo/plugin/server";
 import { BOT_LABEL, EMPTY_LIBRARY, type Bot, type BotSettingsValues, type botSettings, type Library } from "../shared/bot";
 import { ROUTINE_LABEL } from "../shared/chat";
 import type { RoutineService } from "./routine-service";
+import type { HandoffNotifications } from "./handoff-notifications";
 
 // What every server feature needs: the saved settings (read-only on the
 // server), and the plugin's Paseo API. The SDK only hands the API out inside
@@ -11,12 +12,33 @@ import type { RoutineService } from "./routine-service";
 
 type Listener = (paseo: PaseoApi) => void;
 
+/** SDK 的本机标识；旧版 API 从 agent 引用读取，未知时保持保守。 */
+export function localHostId(paseo: PaseoApi | null): string | undefined {
+  const serverId = (paseo as (PaseoApi & { readonly serverId?: string }) | null)?.serverId;
+  if (serverId) return serverId;
+  try {
+    return paseo?.agents.ref("bots-host-identity").address.serverId;
+  } catch {
+    return undefined;
+  }
+}
+
 export class BotsHost {
   private api: PaseoApi | null = null;
   private readonly listeners = new Set<Listener>();
   private borrowed = false;
   bootstrapError: string | null = null;
   private routineService: RoutineService | null = null;
+  private handoffNotifications: HandoffNotifications | null = null;
+
+  attachHandoffNotifications(service: HandoffNotifications): () => void {
+    this.handoffNotifications = service;
+    return () => { if (this.handoffNotifications === service) this.handoffNotifications = null; };
+  }
+
+  async acknowledgeHandoff(targetId: string, opts?: { turnId?: string | null; upTo?: number; requesterId?: string }): Promise<void> {
+    await this.handoffNotifications?.acknowledge(targetId, opts);
+  }
 
   constructor(readonly settings: PluginSettings<typeof botSettings.schema>) {}
 
@@ -49,6 +71,11 @@ export class BotsHost {
 
   get paseo(): PaseoApi | null {
     return this.api;
+  }
+
+  /** 显式本机 ID 与未指定宿主等价；无法确认的 ID 按远程宿主处理。 */
+  isRemoteHost(hostId: string | null | undefined): boolean {
+    return Boolean(hostId && hostId !== localHostId(this.paseo));
   }
 
   /** The Paseo API, or an error a tool can show the agent. */

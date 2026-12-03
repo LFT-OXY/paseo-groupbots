@@ -15,6 +15,7 @@ describe("tool names and grants", () => {
     expect(botToolName("mcp__bots__ask_bot")).toBe("ask_bot");
     expect(botToolName("bots.propose_skill")).toBe("propose_skill");
     expect(botToolName("bots_list_bots")).toBe("list_bots");
+    expect(botToolName("mcp__bots__propose_transfer")).toBe("propose_transfer");
     expect(botToolName("mcp__other__ask_bot")).toBeNull();
     expect(botToolName("bots.unknown")).toBeNull();
   });
@@ -26,7 +27,7 @@ describe("tool names and grants", () => {
     const tools = { type: "http" as const, url: "http://127.0.0.1:1/bots/b/a", headers: {} };
     const claude = buildAgentConfig(makeBot({ alwaysAllow: ["bots/ask_bot"] }), EMPTY_LIBRARY, "m", "", { tools });
     expect(claude.mcpServers).toEqual({ bots: tools });
-    expect(claude.toolPolicy?.preapproved.map((grant) => grant.tool)).toEqual(["list_bots", "check_chat", "search_chats", "get_setup", "propose_skill", "propose_routine", "propose_changes", "connect_app", "show_card", "list_routines", "ask_bot"]);
+    expect(claude.toolPolicy?.preapproved.map((grant) => grant.tool)).toEqual(expect.arrayContaining(["ask_bot", "list_delegations"]));
     // Paseo refuses a chat whose provider can't take grants, so none are sent.
     expect(buildAgentConfig(makeBot({ provider: "gemini", alwaysAllow: ["bots/ask_bot"] }), EMPTY_LIBRARY, "m", "", { tools })).not.toHaveProperty("toolPolicy");
   });

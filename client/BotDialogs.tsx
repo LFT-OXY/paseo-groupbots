@@ -344,6 +344,8 @@ export function botMenuEntries(actions: BotMenuActions): MenuEntry[] {
 
 export interface ChatMenuActions {
   pinned: boolean;
+  /** 已归档会话提供「恢复会话」与「携带上下文继续新聊」，隐藏置顶/排序/归档。 */
+  archived?: boolean;
   onCopyPath(): void;
   onCopyId(): void;
   onCopyTranscript(): Promise<void>;
@@ -353,6 +355,8 @@ export interface ChatMenuActions {
   onOpenInPaseo?: () => void;
   onOpenInBots?: () => void;
   onArchive(): Promise<void>;
+  onRestore?: () => Promise<void>;
+  onContinueNewChat?: () => Promise<void>;
 }
 
 /** The chat menu, after Paseo's workspace menu (sidebar/sidebar-workspace-menu.tsx). */
@@ -361,15 +365,29 @@ export function chatMenuEntries(actions: ChatMenuActions): MenuEntry[] {
     { label: t("menu.copyPath"), icon: "Copy", onSelect: actions.onCopyPath },
     { label: t("menu.copyChatId"), icon: "Copy", onSelect: actions.onCopyId },
     { label: t("menu.copyTranscript"), icon: "FileText", pendingLabel: t("menu.copying"), onSelect: actions.onCopyTranscript },
-    { label: actions.pinned ? t("common.unpin") : t("common.pin"), icon: actions.pinned ? "PinOff" : "Pin", onSelect: actions.onTogglePin },
   ];
-  if (actions.move) {
-    entries.push({ label: t("common.moveUp"), icon: "ArrowUp", disabled: !actions.move.up, onSelect: () => actions.move?.up?.() });
-    entries.push({ label: t("common.moveDown"), icon: "ArrowDown", disabled: !actions.move.down, onSelect: () => actions.move?.down?.() });
+  if (!actions.archived) {
+    entries.push({ label: actions.pinned ? t("common.unpin") : t("common.pin"), icon: actions.pinned ? "PinOff" : "Pin", onSelect: actions.onTogglePin });
+    if (actions.move) {
+      entries.push({ label: t("common.moveUp"), icon: "ArrowUp", disabled: !actions.move.up, onSelect: () => actions.move?.up?.() });
+      entries.push({ label: t("common.moveDown"), icon: "ArrowDown", disabled: !actions.move.down, onSelect: () => actions.move?.down?.() });
+    }
   }
   if (actions.onOpenInPaseo) entries.push({ label: t("common.openInPaseo"), icon: "ExternalLink", onSelect: actions.onOpenInPaseo });
   if (actions.onOpenInBots) entries.push({ label: t("common.openInBots"), icon: "MessageSquare", onSelect: actions.onOpenInBots });
-  entries.push({ label: t("common.archive"), icon: "Archive", pendingLabel: t("common.archiving"), onSelect: actions.onArchive });
+  if (actions.archived) {
+    if (actions.onRestore || actions.onContinueNewChat) {
+      entries.push({ kind: "separator" });
+      if (actions.onRestore) {
+        entries.push({ label: t("archive.restore"), icon: "ArchiveRestore", pendingLabel: t("archive.restoring"), onSelect: actions.onRestore });
+      }
+      if (actions.onContinueNewChat) {
+        entries.push({ label: t("archive.continueNewChat"), icon: "MessageSquarePlus", pendingLabel: t("archive.continuing"), onSelect: actions.onContinueNewChat });
+      }
+    }
+  } else {
+    entries.push({ label: t("common.archive"), icon: "Archive", pendingLabel: t("common.archiving"), onSelect: actions.onArchive });
+  }
   return entries;
 }
 

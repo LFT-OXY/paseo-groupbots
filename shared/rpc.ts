@@ -479,3 +479,38 @@ export const chatForkWithModelRpc = defineRpc({
     itemCount: z.number().int().nonnegative(),
   }),
 });
+
+// ---------------------------------------------------------------- cross-team transfer
+
+/** 将当前会话交接或转发到目标 Bot 的正常一级会话（不带 asked-by 标签），可选附带最近上下文。 */
+export const chatTransferRpc = defineRpc({
+  name: "bots.chat.transfer",
+  input: z.object({
+    sourceBotId: BotId,
+    sourceAgentId: z.string().min(1).nullable(),
+    targetBotId: BotId,
+    targetAgentId: z.string().min(1).nullable().optional(),
+    title: z.string().max(200).optional(),
+    message: z.string().min(1).max(20_000),
+    includeContext: z.boolean().default(false),
+    proposalId: z.string().min(1).max(100).optional(),
+  }),
+  output: z.object({
+    targetBotId: BotId,
+    agentId: z.string(),
+    title: z.string(),
+  }),
+});
+
+/** 取消 Bot 发起的一键转交提案卡片，持久化卡片状态为 dismissed。 */
+export const transferProposalDismissRpc = defineRpc({
+  name: "bots.chat.transfer-dismiss",
+  input: z.object({
+    sourceBotId: BotId,
+    sourceAgentId: z.string().min(1),
+    proposalId: z.string().min(1).max(100),
+  }),
+  output: z.object({
+    ok: z.literal(true),
+  }),
+});

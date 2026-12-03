@@ -1,10 +1,10 @@
 import { getPaseoClient, usePaseo, useHosts } from "@getpaseo/plugin/client";
 import type { PaseoAgent, PaseoApi } from "./paseo";
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
 import { useEffect, useMemo } from "react";
-import { BOT_LABEL, extractProviderEntries, type ProviderSnapshotLike } from "../shared/bot";
+import { extractProviderEntries, type ProviderSnapshotLike } from "../shared/bot";
 import { paseoToolsState, type PaseoToolsConfig } from "../shared/paseo-tools";
-import { listBotChats, type BotChat } from "./chat-directory";
+import { listArchivedBotChats, listBotChats, listChatDelegations, type BotChat } from "./chat-directory";
 import { observeChatActivity } from "./chat-activity";
 
 export interface LocalHost {
@@ -106,6 +106,61 @@ export function useBotChats(host: BotHost, botId: string) {
   });
 }
 
+/** 按需加载某 Bot 的已归档会话；默认 `enabled: false` 避免首屏性能损耗。 */
+export function useArchivedBotChats(host: BotHost, botId: string, enabled = false) {
+  return useQuery({
+    queryKey: ["paseo-bots", "archived-chats", host.key, botId],
+    enabled: enabled && !!host.api,
+    staleTime: 15_000,
+    queryFn: ({ signal }): Promise<BotChat[]> => listArchivedBotChats(host.api!, botId, signal),
+  });
+}
+
+/** 查询当前父会话派出的关联子会话，随 `useChatInvalidation` 自动刷新。 */
+export function useDelegations(host: BotHost, botId: string, chatId: string | null) {
+  return useQuery({
+    queryKey: ["paseo-bots", "delegations", host.key, botId, chatId ?? ""],
+    enabled: !!host.api && !!chatId,
+    refetchInterval: host.isLocal ? false : 15_000,
+    queryFn: ({ signal }): Promise<PaseoAgent[]> => listChatDelegations(host.api!, botId, chatId!, signal),
+  });
+}
+
+/** 主动刷新某 Bot 的活跃与已归档会话缓存，规避上游 #7231 状态广播遗漏。 */
+export async function invalidateBotChatQueries(
+  queryClient: Pick<QueryClient, "invalidateQueries">,
+  hostKey: string,
+  botId: string,
+): Promise<void> {
+  await Promise.all([
+    queryClient.invalidateQueries({ queryKey: ["paseo-bots", "chats", hostKey, botId] }),
+    queryClient.invalidateQueries({ queryKey: ["paseo-bots", "archived-chats", hostKey, botId] }),
+    queryClient.invalidateQueries({ queryKey: ["paseo-bots", "delegations", hostKey] }),
+  ]);
+}
+
+/** 通过官方 SDK `agents.ref(id).reload()` 真·取消归档，校验结果已解除归档后再刷新活跃/归档列表缓存。 */
+export async function restoreArchivedAgent(input: {
+  api: PaseoApi;
+  queryClient: Pick<QueryClient, "invalidateQueries">;
+  hostKey: string;
+  botId: string;
+  chatId: string;
+  refreshChat?: () => Promise<unknown> | void;
+}): Promise<void> {
+  const ref = input.api.agents.ref(input.chatId);
+  let snapshot = await ref.reload();
+  if (!snapshot && typeof ref.refresh === "function") {
+    snapshot = await ref.refresh();
+  }
+  const agent = snapshot?.agent ?? null;
+  if (!agent || agent.archivedAt != null) {
+    throw new Error("会话未能成功恢复，请稍后重试或携带上下文继续新聊。");
+  }
+  await invalidateBotChatQueries(input.queryClient, input.hostKey, input.botId);
+  if (input.refreshChat) await input.refreshChat();
+}
+
 /** Refetches chat lists shortly after any agent update, so chats routines start show up too. */
 export function useChatInvalidation() {
   const paseo = usePaseo();
@@ -115,11 +170,15 @@ export function useChatInvalidation() {
     let closed = false;
     let subscription: { release(): Promise<void> } | null = null;
     const unsubscribe = paseo.agents.subscribe((update) => {
-      if (update.kind === "upsert") observeChatActivity(paseo.agents.ref(update.agent).address.serverId, update.agent);
+      if (update.kind === "upsert" && !update.agent.archivedAt) {
+        observeChatActivity(paseo.agents.ref(update.agent).address.serverId, update.agent);
+      }
       if (timer) return;
       timer = setTimeout(() => {
         timer = null;
         void queryClient.invalidateQueries({ queryKey: ["paseo-bots", "chats"] });
+        void queryClient.invalidateQueries({ queryKey: ["paseo-bots", "archived-chats"] });
+        void queryClient.invalidateQueries({ queryKey: ["paseo-bots", "delegations"] });
       }, 500);
     });
     // The daemon only sends agent updates to sessions that subscribed through a list request.
