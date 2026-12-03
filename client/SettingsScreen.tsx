@@ -2,7 +2,7 @@ import type { PluginSurfaceProps } from "@getpaseo/plugin/client";
 import { Icon, ScrollView, SettingsCard, SettingsRow, SettingsSection, SettingsSwitch, useToast } from "@getpaseo/plugin/client/ui";
 import { useEffect, useRef, useState } from "react";
 import { ActivityIndicator, Pressable, Text, View } from "react-native";
-import { DEFAULT_BOT_LIST_UI, type BotListUi } from "../shared/bot";
+import { DEFAULT_BOT_LIST_UI, type BotListUi, type ChatDensity } from "../shared/bot";
 import type { LanguagePreference } from "../shared/i18n";
 import { setLanguagePreference, syncLanguagePreference, useHostI18nScope, useI18n } from "./i18n";
 import { ui, useTypeScale } from "./typography";
@@ -13,6 +13,12 @@ const LANGUAGE_OPTIONS: readonly { value: LanguagePreference; labelKey: "setting
   { value: "auto", labelKey: "settings.language.auto" },
   { value: "zh-CN", labelKey: "settings.language.zhCN" },
   { value: "en", labelKey: "settings.language.en" },
+];
+
+const DENSITY_OPTIONS: readonly { value: ChatDensity; labelKey: "settings.density.compact" | "settings.density.normal" | "settings.density.spacious" }[] = [
+  { value: "compact", labelKey: "settings.density.compact" },
+  { value: "normal", labelKey: "settings.density.normal" },
+  { value: "spacious", labelKey: "settings.density.spacious" },
 ];
 
 /** 插件全局设置页：承载界面语言与默认会话渲染方式。 */
@@ -131,6 +137,52 @@ export function BotsSettingsScreen({ theme, host }: PluginSurfaceProps) {
             value={savedUi.openChatsInPaseo}
             onValueChange={(value) => {
               void updateUi({ openChatsInPaseo: value }).then((ok) => {
+                if (!ok) toast.error(bi("Couldn't save setting", "保存设置失败"));
+              });
+            }}
+          />
+          <SettingsRow label={t("settings.density.label")} hint={t("settings.density.hint")}>
+            <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8, marginTop: 8 }}>
+              {DENSITY_OPTIONS.map((option) => {
+                const selected = savedUi.density === option.value;
+                return (
+                  <Pressable
+                    key={option.value}
+                    accessibilityRole="radio"
+                    accessibilityState={{ selected }}
+                    onPress={() => {
+                      if (selected) return;
+                      void updateUi({ density: option.value }).then((ok) => {
+                        if (!ok) toast.error(bi("Couldn't save setting", "保存设置失败"));
+                      });
+                    }}
+                    style={({ pressed }) => ({
+                      flexDirection: "row",
+                      alignItems: "center",
+                      gap: 6,
+                      paddingVertical: 8,
+                      paddingHorizontal: 12,
+                      borderRadius: 8,
+                      borderWidth: 1,
+                      borderColor: selected ? colors.accent : colors.border,
+                      backgroundColor: pressed ? colors.surface2 : selected ? colors.surface1 : "transparent",
+                    })}
+                  >
+                    <Text style={{ fontSize: ui(13), color: colors.foreground, fontWeight: selected ? "500" : "400" }}>
+                      {t(option.labelKey)}
+                    </Text>
+                    {selected ? <Icon name="Check" size={14} color={colors.accent} /> : null}
+                  </Pressable>
+                );
+              })}
+            </View>
+          </SettingsRow>
+          <SettingsSwitch
+            label={t("settings.enableGenUi.label")}
+            hint={t("settings.enableGenUi.hint")}
+            value={savedUi.enableGenUi}
+            onValueChange={(value) => {
+              void updateUi({ enableGenUi: value }).then((ok) => {
                 if (!ok) toast.error(bi("Couldn't save setting", "保存设置失败"));
               });
             }}

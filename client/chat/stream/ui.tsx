@@ -6,7 +6,7 @@ import { nativeTokens, useHover } from "../../native";
 import { speak, stopSpeaking, useSpeaking } from "../../speech";
 import { ui } from "../../typography";
 import { tooltip } from "../../ui/Tooltip";
-import { ensureStyle } from "../../web";
+import { ensureStyle, prefersReducedMotion } from "../../web";
 
 type Colors = PluginTheme["colors"];
 
@@ -41,7 +41,7 @@ const SHIMMER_CSS = `
 }`;
 
 /** message.tsx computeShimmerMetrics: a sweep slower for longer labels. */
-function shimmerDuration(label: string, secondary?: string): number {
+export function shimmerDuration(label: string, secondary?: string): number {
   const chars = label.trim().length + (secondary?.trim().length ?? 0);
   const adjust = chars <= 12 ? 0.25 : 0;
   return Math.max(1, Math.min(2.3, 1.25 + chars * 0.008 - adjust));
@@ -52,10 +52,11 @@ function shimmerDuration(label: string, secondary?: string): number {
  * (a clipped gradient); phones pulse its opacity instead, since plugins have no
  * masked views.
  */
-function useShimmer(active: boolean, duration: number): { textProps: object; style: StyleProp<TextStyle> } {
+export function useShimmer(active: boolean, duration: number): { textProps: object; style: StyleProp<TextStyle> } {
+  const reduced = typeof prefersReducedMotion === "function" && prefersReducedMotion();
   const opacity = useRef(new Animated.Value(1)).current;
   useEffect(() => {
-    if (!active) return;
+    if (!active || reduced) return;
     if (isWeb) {
       ensureStyle("pbot-toolcall-shimmer", SHIMMER_CSS);
       return;
@@ -71,8 +72,8 @@ function useShimmer(active: boolean, duration: number): { textProps: object; sty
       loop.stop();
       opacity.setValue(1);
     };
-  }, [active, duration, opacity]);
-  if (!active) return { textProps: {}, style: null };
+  }, [active, duration, opacity, reduced]);
+  if (!active || reduced) return { textProps: {}, style: null };
   if (isWeb) {
     return { textProps: { dataSet: { pbotShimmer: "" } }, style: { animationDuration: `${duration.toFixed(2)}s` } as TextStyle };
   }
@@ -263,7 +264,8 @@ export const ExpandableBadge = memo(function ExpandableBadge({ colors, label, se
           paddingHorizontal: 8,
           paddingVertical: 4,
           overflow: "hidden",
-          opacity: pressed && interactive ? 0.9 : 1,
+          // 已完成的工具行采用柔和降噪透明度，在 hover / 展开 / 运行中 / 报错时恢复 1.0。
+          opacity: pressed && interactive ? 0.9 : isLoading || isError || active ? 1 : 0.62,
           ...(isExpanded ? { backgroundColor: colors.surface1, borderBottomLeftRadius: 0, borderBottomRightRadius: 0 } : {}),
         })}
       >

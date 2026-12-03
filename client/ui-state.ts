@@ -1,12 +1,14 @@
 import type { BotListUi } from "../shared/bot";
 import type { LanguagePreference } from "../shared/i18n";
 
-/** 合并侧栏本地 UI 变更到最新持久化 ui，绝不覆盖全局设置字段（language / openChatsInPaseo）。 */
+/** 合并侧栏本地 UI 变更到最新持久化 ui，绝不覆盖全局设置字段（language / openChatsInPaseo / density / enableGenUi）。 */
 export function mergeSidebarUi(persisted: BotListUi, sidebarNext: BotListUi): BotListUi {
   return {
     ...sidebarNext,
     language: persisted.language,
     openChatsInPaseo: persisted.openChatsInPaseo,
+    density: persisted.density,
+    enableGenUi: persisted.enableGenUi,
   };
 }
 

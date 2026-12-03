@@ -55,7 +55,7 @@ export function rejectReason(kind: AttachmentKind, size: number, canUpload: bool
 
 type WireImage = { data: string; mimeType: string };
 export type WireAttachment =
-  | { type: "text"; mimeType: "text/plain"; title: string; text: string }
+  | { type: "text"; mimeType: "text/plain"; contextKind?: "chat_history"; title?: string | null; text: string }
   | { type: "uploaded_file"; id: string; fileName: string; mimeType: string; size: number; path: string };
 
 export function toWire(attachments: readonly ComposerAttachment[]): { images: WireImage[]; attachments: WireAttachment[] } {

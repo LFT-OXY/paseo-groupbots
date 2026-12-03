@@ -1,0 +1,18 @@
+paseo-groupbots embedded GenUI rendering engine
+==============================================
+
+This directory includes source code derived from `paseo-plugin-genui` (v0.3.3)
+Copyright anh-chu (https://github.com/anh-chu/paseo-plugin-genui)
+Licensed under the Apache License, Version 2.0 (see ./LICENSE).
+
+Adaptations made for paseo-groupbots:
+- Retained the pure TypeScript streaming DSL compiler, evaluator, diagram/chart
+  logic, and pure React Native UI components without server RPC dependencies.
+- Replaced `@getpaseo/plugin/client/react-native` imports with
+  `@getpaseo/plugin/client/ui`.
+- Routed persistent storage and sandboxed `app` iframe mounting through
+  `client/web.ts` to preserve cross-platform DOM isolation.
+- Added graceful degradation cards with raw DSL source inspection and one-click
+  hand-off to Paseo's native agent view for server-RPC components (`Changes`,
+  `Commits`, `PullRequest`, `Threads`, `Environments`, `ImageSearch`, `Map`)
+  and `Load()` data requests.

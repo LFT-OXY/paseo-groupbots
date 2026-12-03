@@ -7,7 +7,7 @@ import { useQueryClient } from "@tanstack/react-query";
 import { useEffect, useRef, useState } from "react";
 import { ActivityIndicator, BackHandler, type LayoutRectangle, Platform, Pressable, Text, View } from "react-native";
 import { randomSeed } from "../shared/avatar";
-import { applyDefaults, DEFAULT_BOT_DEFAULTS, DEFAULT_BOT_LIST_UI, EMPTY_LIBRARY, newBotId, newGroupId, presetFromBot, pushHistory, type Bot, type BotGroup, type BotListUi, type Library } from "../shared/bot";
+import { applyDefaults, applyModelOverride, DEFAULT_BOT_DEFAULTS, DEFAULT_BOT_LIST_UI, EMPTY_LIBRARY, newBotId, newGroupId, presetFromBot, pushHistory, type Bot, type BotGroup, type BotListUi, type ChatDensity, type Library } from "../shared/bot";
 import { saveTeam, tabOf, teamTabs, withoutBot } from "../shared/groups";
 import { addImportedBots } from "../shared/library";
 import { displayTitle, startBotChat, syncBotWorkspaceTitle } from "../shared/chat";
@@ -36,7 +36,7 @@ import { confirmDialog, errorText, nativeTokens } from "./native";
 import { measureAnchor, MenuProvider, useMenu } from "./ui/Menu";
 import { useTooltipTheme } from "./ui/Tooltip";
 import { homeIndicatorInset, useKeyboardHeight } from "./keyboard";
-import { newMessageId } from "./sent-attachments";
+import { handoffSentAttachments, newMessageId } from "./sent-attachments";
 import { BotPanel, botSectionTitle, type SectionId } from "./panel/BotPanel";
 import { useBotSettings } from "./useBotSettings";
 import { fullTimeline, useChat } from "./useChat";
@@ -47,6 +47,7 @@ import { useSurfaceVisibility } from "./useSurfaceVisibility";
 import { useDraftStore } from "./chat/composer/drafts";
 import { composerDraftKey } from "./chat/composer/logic";
 import { beginDraftCreation } from "./chat/composer/draft-creation";
+import { copyOptimisticTo, enqueueOptimistic, optimisticChatKey, recordDraftStarted, removeOptimistic, useDraftStartedChatId } from "./chat/optimistic";
 import { setI18nHostScope, syncLanguagePreference, useI18n } from "./i18n";
 import { mergeSidebarUi } from "./ui-state";
 
@@ -674,6 +675,9 @@ function BotsSurfaceContent({ theme, layout, host, navigation, params, screen = 
       keyboardOpen={keyboardHeight > 0}
       typeVersion={typeVersion}
       visible={surfaceVisibility.visible}
+      density={persistedUi.density}
+      enableGenUi={persistedUi.enableGenUi}
+      onOpenInPaseo={selection.chatId && navigation?.openAgent ? () => { openChatInPaseo(selectedBot, selection.chatId!); } : undefined}
       onBack={layout.compact && !routed ? () => setSelection(null) : undefined}
       onBotMenu={(anchor) => (anchor ? openBotMenu(selectedBot, anchor, "kebab") : openBotMenuFromPane(selectedBot))}
       onTogglePanel={() => routed ? openPanel(selectedBot, null) : setPanel({ open: !panel.open, section: panel.section })}
@@ -691,6 +695,11 @@ function BotsSurfaceContent({ theme, layout, host, navigation, params, screen = 
       }}
       onOpenChat={(chatId) => select({ botId: selectedBot.id, chatId })}
       onOpenChatInBots={(chatId) => select({ botId: selectedBot.id, chatId }, panel, { forceEmbedded: true })}
+      onForkedChat={(sourceAgentId, newAgentId) => {
+        const expectedKey = chatSelectionKey(host.id, { botId: selectedBot.id, chatId: sourceAgentId }, params.draftId);
+        if (selectionRef.current !== expectedKey || !surfaceVisibility.isVisible()) return;
+        select({ botId: selectedBot.id, chatId: newAgentId }, panel, { forceEmbedded: true });
+      }}
       onOpenBotChat={(botId, chatId) => select({ botId, chatId })}
     />
   ) : null;
@@ -936,16 +945,20 @@ interface SelectedChatProps {
   keyboardOpen: boolean;
   typeVersion: number;
   visible: boolean;
+  density: ChatDensity;
+  enableGenUi: boolean;
+  onOpenInPaseo?(): void;
   onBack?(): void;
   onBotMenu(anchor: LayoutRectangle | null): void;
   onTogglePanel(): void;
   onStarted(chatId: string): void;
   onOpenChat(chatId: string): void;
   onOpenChatInBots(chatId: string): void;
+  onForkedChat?(sourceAgentId: string, newAgentId: string): void;
   onOpenBotChat?(botId: string, chatId: string): void;
 }
 
-function SelectedChat({ colors, bot, library, selection, selectionIdentity, localHost, panelOpen, hostHeader, layout, keyboardOpen, typeVersion, visible, onBack, onBotMenu, onTogglePanel, onStarted, onOpenChat, onOpenChatInBots, onOpenBotChat }: SelectedChatProps) {
+function SelectedChat({ colors, bot, library, selection, selectionIdentity, localHost, panelOpen, hostHeader, layout, keyboardOpen, typeVersion, visible, density, enableGenUi, onOpenInPaseo, onBack, onBotMenu, onTogglePanel, onStarted, onOpenChat, onOpenChatInBots, onForkedChat, onOpenBotChat }: SelectedChatProps) {
   const host = useBotHost(bot.hostId, localHost);
   const chat = useChat(host.api, selection.chatId, host.isLocal);
   const ensureHome = useRpc(ensureBotHomeRpc);
@@ -962,7 +975,9 @@ function SelectedChat({ colors, bot, library, selection, selectionIdentity, loca
       // The bot's folder holds its memory and skills even when it works elsewhere.
       const home = await ensureHome({ botId: bot.id });
       const placement = bot.cwd ? { path: bot.cwd, projectRoot: null } : { path: home.path, projectRoot: home.root };
-      const { systemPrompt } = await compose({ bot, local: host.isLocal, message: message.text });
+      // 使用生效后的 effectiveBot 生成系统提示词，确保与新会话覆盖后的 Provider 一致。
+      const effectiveBot = applyModelOverride(bot, message.modelOverride);
+      const { systemPrompt } = await compose({ bot: effectiveBot, local: host.isLocal, message: message.text });
       // The plugin's tools and connected apps go through this host's relay, so only bots here get them.
       const agentId = newUuid();
       const plugin = host.isLocal ? await mountServers({ botId: bot.id, agentId }) : {};
@@ -978,9 +993,19 @@ function SelectedChat({ colors, bot, library, selection, selectionIdentity, loca
         images: message.images,
         attachments: message.attachments,
         clientMessageId: message.messageId,
+        ...(message.modelOverride ? { modelOverride: message.modelOverride } : {}),
       });
-      await queryClient.invalidateQueries({ queryKey: ["paseo-bots", "chats", host.key, bot.id] });
+      // H1 & H3 两阶段安全交接：先复制乐观条目并迁移首发附件作用域，广播给同草稿其他副本，后台失效列表缓存不阻塞跳转，完成路由切换后再清理源键。
+      const fromKey = optimisticChatKey(host.key, bot.id, null, selectionIdentity);
+      const toKey = optimisticChatKey(host.key, bot.id, id);
+      copyOptimisticTo(fromKey, toKey, message.messageId);
+      handoffSentAttachments(fromKey, toKey, message.messageId);
+      recordDraftStarted(fromKey, id);
+      void queryClient.invalidateQueries({ queryKey: ["paseo-bots", "chats", host.key, bot.id] });
       onStarted(id);
+      // 延迟清理源草稿键，确保同草稿其他已挂载副本在完成 siblingStartedChatId 导航切换前零空帧。
+      const cleanupTimer = setTimeout(() => removeOptimistic(fromKey, message.messageId), 200);
+      (cleanupTimer as { unref?: () => void }).unref?.();
     } finally {
       release();
     }
@@ -998,6 +1023,14 @@ function SelectedChat({ colors, bot, library, selection, selectionIdentity, loca
     return () => clearTimeout(timer);
     // Only the name matters here.
   }, [bot.name, host.api]);
+  // H1 多副本草稿同步：同一草稿若由另一已挂载副本完成创建，自动承接其新 chatId 避免停留在过期空白页。
+  const draftOptKey = selection.chatId === null ? optimisticChatKey(host.key, bot.id, null, selectionIdentity) : null;
+  const siblingStartedChatId = useDraftStartedChatId(draftOptKey);
+  useEffect(() => {
+    if (selection.chatId === null && siblingStartedChatId) {
+      onStarted(siblingStartedChatId);
+    }
+  }, [selection.chatId, siblingStartedChatId]);
 
   // "Set up with the bot" opens a new chat that sends its first message straight away.
   const autoStartedSelection = useRef<string | null>(null);
@@ -1005,7 +1038,11 @@ function SelectedChat({ colors, bot, library, selection, selectionIdentity, loca
     if (selection.chatId !== null || !selection.prompt || autoStartedSelection.current === selectionIdentity || !host.api) return;
     autoStartedSelection.current = selectionIdentity;
     if (!claimAutomaticChat(selectionIdentity)) return;
-    start({ text: selection.prompt, messageId: newMessageId(), images: [], attachments: [] }, selection.title).catch((error: unknown) => {
+    const autoMessageId = newMessageId();
+    const autoOptKey = optimisticChatKey(host.key, bot.id, null, selectionIdentity);
+    enqueueOptimistic(autoOptKey, { messageId: autoMessageId, text: selection.prompt, attachments: [], createdAt: Date.now(), status: "starting", baseMaxSeq: 0 });
+    start({ text: selection.prompt, messageId: autoMessageId, images: [], attachments: [] }, selection.title).catch((error: unknown) => {
+      removeOptimistic(autoOptKey, autoMessageId);
       retryAutomaticChat(selectionIdentity);
       toast.error(`Couldn't start: ${errorText(error)}`);
     });
@@ -1024,12 +1061,17 @@ function SelectedChat({ colors, bot, library, selection, selectionIdentity, loca
       keyboardOpen={keyboardOpen}
       typeVersion={typeVersion}
       visible={visible}
+      draftId={selection.chatId === null ? selectionIdentity : null}
+      density={density}
+      enableGenUi={enableGenUi}
+      onOpenInPaseo={onOpenInPaseo}
       onBack={onBack}
       onBotMenu={onBotMenu}
       onTogglePanel={onTogglePanel}
       onStart={start}
       onOpenChat={onOpenChat}
       onOpenChatInBots={onOpenChatInBots}
+      onForkedChat={onForkedChat}
       onOpenBotChat={onOpenBotChat}
     />
   );

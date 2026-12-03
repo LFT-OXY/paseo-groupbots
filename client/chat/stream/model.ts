@@ -14,6 +14,8 @@ import {
   type ToolCallDetail,
   type ToolCallStatus,
 } from "../../../shared/tools";
+import type { ComposerAttachment } from "../../../shared/attachments";
+import type { ChatDensity } from "../../../shared/bot";
 import { ROUTINE_RUN_CARD, RoutineRunCardSchema, type RoutineRunCard } from "../../../shared/rpc";
 import { PLUGIN_ID } from "../../../shared/version";
 import { botToolName } from "../../../shared/bot-tools";
@@ -22,6 +24,7 @@ import { HANDOFF_CARD, HandoffCardSchema, handoffSearchText, type HandoffCard } 
 import { appSignIns } from "../../../shared/apps";
 import { proposalIdOf } from "../../../shared/proposals";
 import { extractToolSources } from "../../../shared/tool-results";
+import { segmentGenUiMessage } from "../../genui/inspect";
 
 /** The fields of a projected timeline entry the stream reads. */
 export interface StreamEntry {
@@ -36,9 +39,14 @@ export interface StreamEntry {
 interface RowBase {
   /** Stable across streaming: the entry's first seq, or the tool call id. */
   key: string;
+  seqStart?: number;
   turnId?: string;
   timestamp: number;
 }
+
+export type ThoughtStreamRow = RowBase & { kind: "thought"; text: string; loading: boolean };
+
+export type TodoStreamRow = RowBase & { kind: "todo"; items: TaskEntry[]; activity: TaskActivity };
 
 export type ToolStreamRow = RowBase & {
   kind: "tool";
@@ -49,20 +57,56 @@ export type ToolStreamRow = RowBase & {
   metadata?: Record<string, unknown>;
 };
 
+export type StepStreamRow = ThoughtStreamRow | ToolStreamRow | TodoStreamRow;
+
+export type GenUiStreamRow = RowBase & {
+  kind: "genui";
+  language: "ui" | "app";
+  code: string;
+  complete: boolean;
+  /** 所属助手消息是否已完成流式输出（区分流中未闭合与终态未闭合）。 */
+  messageComplete: boolean;
+  fenceIndex: number;
+  /** 源助手消息的规范行键（e{seqStart}），供书签与整轮页脚复用。 */
+  sourceRowKey?: string;
+  /** 源助手消息完整原始文本，供整轮复制与整条引用还原。 */
+  sourceText?: string;
+  /** 属于拆分消息的首段（唯一承载书签/搜索滚动锚点）。 */
+  isFirstSegment?: boolean;
+  /** 属于拆分消息的末段（唯一承载整条消息操作栏）。 */
+  isLastSegment?: boolean;
+};
+
 export type StreamRow =
-  | (RowBase & { kind: "user"; text: string; messageId?: string; clientMessageId?: string; cardReply?: string })
-  | (RowBase & { kind: "assistant"; text: string; phase: "streaming" | "complete" })
-  | (RowBase & { kind: "thought"; text: string; loading: boolean })
+  | (RowBase & {
+      kind: "user";
+      text: string;
+      messageId?: string;
+      clientMessageId?: string;
+      cardReply?: string;
+      optimisticStatus?: "sending" | "starting";
+      optimisticAttachments?: ComposerAttachment[];
+    })
+  | (RowBase & {
+      kind: "assistant";
+      text: string;
+      phase: "streaming" | "complete";
+      sourceRowKey?: string;
+      sourceText?: string;
+      isFirstSegment?: boolean;
+      isLastSegment?: boolean;
+    })
+  | GenUiStreamRow
+  | ThoughtStreamRow
   | ToolStreamRow
-  | (RowBase & { kind: "tool-group"; tools: ToolStreamRow[] })
+  | (RowBase & { kind: "tool-group"; tools: ToolStreamRow[]; steps?: StepStreamRow[] })
   | (RowBase & { kind: "speak"; text: string })
-  | (RowBase & { kind: "todo"; items: TaskEntry[]; activity: TaskActivity })
+  | TodoStreamRow
   | (RowBase & { kind: "notification"; level: "info" | "warning" | "error"; message: string })
   | (RowBase & { kind: "compaction"; status: "loading" | "completed"; trigger?: "auto" | "manual"; preTokens?: number })
   | (RowBase & { kind: "routine-run"; card: RoutineRunCard })
   | (RowBase & { kind: "interaction"; card: Interaction })
   | (RowBase & { kind: "handoff"; card: HandoffCard });
-
 export interface TurnFooterInfo {
   /** Key of the assistant row the footer belongs to. */
   key: string;
@@ -103,7 +147,8 @@ function toolStatus(value: unknown): ToolCallStatus {
  * One row per visible timeline item. Tool calls hidden by Paseo (plan approval,
  * Claude's task tools) are dropped; task lists become per-change rows.
  */
-export function buildRows(entries: readonly StreamEntry[], running: boolean): StreamRow[] {
+export function buildRows(entries: readonly StreamEntry[], running: boolean, options?: { enableGenUi?: boolean }): StreamRow[] {
+  const enableGenUi = Boolean(options?.enableGenUi);
   const rows: StreamRow[] = [];
   let lastTodo: Extract<StreamRow, { kind: "todo" }> | null = null;
   // Only our validated native records can provide a readable rendering of a
@@ -148,7 +193,7 @@ export function buildRows(entries: readonly StreamEntry[], running: boolean): St
 
   entries.forEach((entry, index) => {
     const item = entry.item;
-    const base = { key: `e${entry.seqStart}`, turnId: entry.turnId, timestamp: toTime(entry.timestamp) };
+    const base = { key: `e${entry.seqStart}`, seqStart: entry.seqStart, turnId: entry.turnId, timestamp: toTime(entry.timestamp) };
     const isLast = index === entries.length - 1;
     switch (item.type) {
       case "user_message": {
@@ -156,19 +201,74 @@ export function buildRows(entries: readonly StreamEntry[], running: boolean): St
         const messageIds = [item.messageId, item.clientMessageId].filter((id): id is string => typeof id === "string");
         const card = messageIds[0] ? interactions.get(messageIds[0]) : undefined;
         const cardReply = card ? interactionReplySummary(card, text, messageIds) : null;
+        const optimisticStatus = item.optimisticStatus === "sending" || item.optimisticStatus === "starting" ? item.optimisticStatus : undefined;
+        const optimisticAttachments =
+          optimisticStatus && Array.isArray(item.optimisticAttachments)
+            ? (item.optimisticAttachments as ComposerAttachment[])
+            : undefined;
+        const key = optimisticStatus && typeof item.messageId === "string" ? `optimistic:${item.messageId}` : base.key;
         rows.push({
           ...base,
+          key,
           kind: "user",
           text,
           ...(cardReply === null ? {} : { cardReply }),
           ...(typeof item.messageId === "string" ? { messageId: item.messageId } : {}),
           ...(typeof item.clientMessageId === "string" ? { clientMessageId: item.clientMessageId } : {}),
+          ...(optimisticStatus ? { optimisticStatus } : {}),
+          ...(optimisticAttachments !== undefined ? { optimisticAttachments } : {}),
         });
         break;
       }
-      case "assistant_message":
-        rows.push({ ...base, kind: "assistant", text: String(item.text ?? ""), phase: running && isLast ? "streaming" : "complete" });
+      case "assistant_message": {
+        const text = String(item.text ?? "");
+        const phase: "streaming" | "complete" = running && isLast ? "streaming" : "complete";
+        const messageComplete = phase === "complete";
+        if (!enableGenUi) {
+          rows.push({ ...base, kind: "assistant", text, phase });
+          break;
+        }
+        const segments = segmentGenUiMessage(text, phase);
+        if (segments.length === 0 || (segments.length === 1 && segments[0]!.kind === "text")) {
+          rows.push({ ...base, kind: "assistant", text, phase });
+          break;
+        }
+        let textIndex = 0;
+        const emitted: (Extract<StreamRow, { kind: "assistant" }> | GenUiStreamRow)[] = [];
+        for (const segment of segments) {
+          if (segment.kind === "text") {
+            if (!segment.text.trim()) continue;
+            emitted.push({
+              ...base,
+              key: `${base.key}:t${textIndex++}`,
+              kind: "assistant",
+              text: segment.text,
+              phase,
+              sourceRowKey: base.key,
+              sourceText: text,
+            });
+          } else {
+            emitted.push({
+              ...base,
+              key: `${base.key}:g${segment.fenceIndex}`,
+              kind: "genui",
+              language: segment.language,
+              code: segment.code,
+              complete: segment.complete,
+              messageComplete,
+              fenceIndex: segment.fenceIndex,
+              sourceRowKey: base.key,
+              sourceText: text,
+            });
+          }
+        }
+        emitted.forEach((segRow, segIdx) => {
+          segRow.isFirstSegment = segIdx === 0;
+          segRow.isLastSegment = segIdx === emitted.length - 1;
+          rows.push(segRow);
+        });
         break;
+      }
       case "reasoning": {
         const text = String(item.text ?? "");
         rows.push({ ...base, kind: "thought", text, loading: running && isLast });
@@ -182,11 +282,16 @@ export function buildRows(entries: readonly StreamEntry[], running: boolean): St
         const cardId = interactionIdOf({ name, status, detail: item.detail, error: item.error });
         if (cardId && interactions.has(`bots-card-${cardId}`)) break;
         const detail = (item.detail ?? { type: "unknown", input: null, output: null }) as ToolCallDetail;
-        if (isHiddenToolCall(name, status) || isHiddenTaskTool(name, entry.provider)) break;
-        const tasks = extractTaskEntriesFromToolCall(name, detail.type === "unknown" ? detail.input : null);
-        if (tasks) {
-          appendTodo(entry, tasks);
-          break;
+        if (isHiddenToolCall(name, status)) break;
+        // H4：失败/进行中/含错误的隐藏任务工具（如 TaskCreate/TaskUpdate 失败）绝不静默丢弃，回退为常规 tool 行可见。
+        if (isHiddenTaskTool(name, entry.provider) && status === "completed" && !item.error) break;
+        // H4：仅已成功且无错误的任务工具转换为 todo 行；running/failed/canceled/含错的一律走常规 tool 行，绝不被吞入完成步骤组。
+        if (status === "completed" && !item.error) {
+          const tasks = extractTaskEntriesFromToolCall(name, detail.type === "unknown" ? detail.input : null);
+          if (tasks) {
+            appendTodo(entry, tasks);
+            break;
+          }
         }
         const key = typeof item.callId === "string" && item.callId ? `tool:${item.callId}` : base.key;
         if (name === "speak" && detail.type === "unknown" && typeof detail.input === "string" && detail.input.trim()) {
@@ -228,6 +333,63 @@ export function buildRows(entries: readonly StreamEntry[], running: boolean): St
         });
         break;
       case "plugin": {
+        if (enableGenUi && item.pluginId === "genui") {
+          // 路径 B 严格 v1 Schema 校验：仅放行 version === 1 且载荷结构完全合法的条目。
+          if (item.version !== 1) break;
+          if (!item.data || typeof item.data !== "object" || Array.isArray(item.data)) break;
+          const raw = item.data as Record<string, unknown>;
+          if (item.kind === "genui-text") {
+            if (typeof raw.text !== "string") break;
+            if (raw.phase !== undefined && raw.phase !== "streaming" && raw.phase !== "complete") break;
+            if (raw.text.trim()) {
+              const phase: "streaming" | "complete" =
+                raw.phase === "streaming" || raw.phase === "complete"
+                  ? raw.phase
+                  : running && isLast
+                    ? "streaming"
+                    : "complete";
+              rows.push({
+                ...base,
+                key: `genui-text:${String(item.id ?? entry.seqStart)}`,
+                kind: "assistant",
+                text: raw.text,
+                phase,
+                sourceRowKey: base.key,
+                sourceText: raw.text,
+                isFirstSegment: true,
+                isLastSegment: true,
+              });
+            }
+            break;
+          }
+          if (item.kind === "genui-block") {
+            const language = raw.language === "ui" || raw.language === "app" ? raw.language : null;
+            const code = typeof raw.code === "string" ? raw.code : null;
+            const complete = typeof raw.complete === "boolean" ? raw.complete : null;
+            const fenceIndex =
+              typeof raw.fenceIndex === "number" && Number.isInteger(raw.fenceIndex) && raw.fenceIndex >= 0
+                ? raw.fenceIndex
+                : null;
+            if (language && code !== null && complete !== null && fenceIndex !== null) {
+              rows.push({
+                ...base,
+                key: `genui-block:${String(item.id ?? `${entry.seqStart}:${fenceIndex}`)}`,
+                kind: "genui",
+                language,
+                code,
+                complete,
+                messageComplete: !(running && isLast),
+                fenceIndex,
+                sourceRowKey: base.key,
+                sourceText: complete ? `\`\`\`${language}\n${code}\n\`\`\`` : `\`\`\`${language}\n${code}`,
+                isFirstSegment: true,
+                isLastSegment: true,
+              });
+            }
+            break;
+          }
+          break;
+        }
         if (item.pluginId !== PLUGIN_ID) break;
         if (item.kind === HANDOFF_CARD.kind) {
           if (item.version !== HANDOFF_CARD.version) break;
@@ -261,18 +423,50 @@ export function buildRows(entries: readonly StreamEntry[], running: boolean): St
   return rows;
 }
 
-/** Fold only successful, consecutive background steps. Requests, sources and errors stay visible. */
+/** 仅在纯函数内将同一轮连续的已完成思考、成功普通工具及任务更新合并为摘要行；特殊卡片、进行中及失败项严格豁免。 */
+function isGroupableStep(row: StreamRow): row is StepStreamRow {
+  if (row.kind === "thought") return !row.loading;
+  if (row.kind === "todo") return true;
+  if (row.kind === "tool") {
+    return (
+      row.status === "completed" &&
+      !row.error &&
+      row.detail.type !== "plan" &&
+      !proposalIdOf(row) &&
+      !appSignIns(row).length &&
+      !extractToolSources(row.detail, row.name).length
+    );
+  }
+  return false;
+}
+
 export function groupToolRows(rows: readonly StreamRow[]): StreamRow[] {
   const grouped: StreamRow[] = [];
-  let pending: ToolStreamRow[] = [];
+  let pending: StepStreamRow[] = [];
   const flush = () => {
-    if (pending.length >= 3) grouped.push({ key: `steps:${pending[0]!.key}`, turnId: pending[0]!.turnId, timestamp: pending[pending.length - 1]!.timestamp, kind: "tool-group", tools: pending });
-    else grouped.push(...pending);
+    const tools = pending.filter((step): step is ToolStreamRow => step.kind === "tool");
+    const hasNonTool = tools.length < pending.length;
+    // 连续 >= 3 个步骤，或包含思考/任务与工具混合的 >= 2 个步骤时折叠；纯 2 个普通工具保持展开以兼容既有行为。
+    if (pending.length >= 3 || (hasNonTool && pending.length >= 2 && tools.length >= 1)) {
+      grouped.push({
+        key: `steps:${pending[0]!.key}`,
+        turnId: pending[0]!.turnId,
+        timestamp: pending[pending.length - 1]!.timestamp,
+        kind: "tool-group",
+        tools,
+        ...(hasNonTool ? { steps: pending } : {}),
+      });
+    } else {
+      grouped.push(...pending);
+    }
     pending = [];
   };
   for (const row of rows) {
-    const eligible = row.kind === "tool" && row.status === "completed" && !row.error && row.detail.type !== "plan" && !proposalIdOf(row) && !appSignIns(row).length && !extractToolSources(row.detail, row.name).length;
-    if (!eligible) { flush(); grouped.push(row); continue; }
+    if (!isGroupableStep(row)) {
+      flush();
+      grouped.push(row);
+      continue;
+    }
     if (pending.length && pending[0]!.turnId !== row.turnId) flush();
     pending.push(row);
   }
@@ -290,6 +484,7 @@ function category(row: StreamRow | null | undefined): Category | null {
     case "user":
       return "user";
     case "assistant":
+    case "genui":
       return "assistant";
     case "tool":
     case "tool-group":
@@ -321,18 +516,25 @@ function isResponseBoundary(previous: StreamRow | null, next: StreamRow | null):
   return previous !== null && next !== null && !continuesResponse(previous, next);
 }
 
-/** spacing.ts getGapBetweenStreamItems. */
-export function gapBetween(row: StreamRow | null, below: StreamRow | null): number {
+const DENSITY_GAPS: Record<ChatDensity, { userUser: number; userAssistant: number; toolTool: number; userTool: number; assistantTool: number; toolAssistant: number; other: number }> = {
+  compact: { userUser: 2, userAssistant: 0, toolTool: 0, userTool: 10, assistantTool: 2, toolAssistant: 2, other: 10 },
+  normal: { userUser: 4, userAssistant: 0, toolTool: 0, userTool: 16, assistantTool: 4, toolAssistant: 4, other: 16 },
+  spacious: { userUser: 8, userAssistant: 4, toolTool: 2, userTool: 22, assistantTool: 8, toolAssistant: 8, other: 24 },
+};
+
+/** spacing.ts getGapBetweenStreamItems，并按全局排版密度缩放间距。 */
+export function gapBetween(row: StreamRow | null, below: StreamRow | null, density: ChatDensity = "normal"): number {
   const a = category(row);
   const b = category(below);
   if (!a || !b) return 0;
-  if (a === "user" && b === "user") return 4;
-  if (a === "user" && b === "assistant") return 0;
-  if (a === "tool" && b === "tool") return 0;
-  if (a === "user" && b === "tool") return 16;
-  if (a === "assistant" && b === "tool") return 4;
-  if (a === "tool" && b === "assistant") return 4;
-  return 16;
+  const scale = DENSITY_GAPS[density] ?? DENSITY_GAPS.normal;
+  if (a === "user" && b === "user") return scale.userUser;
+  if (a === "user" && b === "assistant") return scale.userAssistant;
+  if (a === "tool" && b === "tool") return scale.toolTool;
+  if (a === "user" && b === "tool") return scale.userTool;
+  if (a === "assistant" && b === "tool") return scale.assistantTool;
+  if (a === "tool" && b === "assistant") return scale.toolAssistant;
+  return scale.other;
 }
 
 interface TurnTiming {
@@ -360,33 +562,45 @@ export function deriveTurnTiming(rows: readonly StreamRow[], running: boolean): 
       assistants = [];
     }
     lastAt = row.timestamp;
-    if (row.kind === "assistant") assistants.push(row.key);
+    if (row.kind === "assistant" || row.kind === "genui") assistants.push(row.key);
     previous = row;
   }
   if (!running) flush();
   return timing;
 }
 
-/** The newest assistant row of the response that ends at `index`, walking back to its prompt. */
+/** The newest assistant (or GenUI) row of the response that ends at `index`, walking back to its prompt. */
 function latestAssistantInResponse(rows: readonly StreamRow[], index: number): number | null {
   let later: StreamRow | null = null;
   for (let i = index; i >= 0; i--) {
     const row = rows[i]!;
     if (later && !continuesResponse(row, later)) return null;
-    if (row.kind === "assistant") return i;
+    if (row.kind === "assistant" || row.kind === "genui") return i;
     later = row;
   }
   return null;
 }
 
-/** strategy.ts collectAssistantResponseContent. */
+/** strategy.ts collectAssistantResponseContent；支持拆分后的 GenUI 消息还原完整原文且不重复拼接。 */
 function responseText(rows: readonly StreamRow[], index: number): string {
   const messages: string[] = [];
+  const seenSources = new Set<string>();
   let later: StreamRow | null = null;
   for (let i = index; i >= 0; i--) {
     const row = rows[i]!;
     if (later && !continuesResponse(row, later)) break;
-    if (row.kind === "assistant") messages.push(row.text);
+    if (row.kind === "assistant" || row.kind === "genui") {
+      if (row.sourceRowKey && row.sourceText !== undefined) {
+        if (!seenSources.has(row.sourceRowKey)) {
+          seenSources.add(row.sourceRowKey);
+          messages.push(row.sourceText);
+        }
+      } else if (row.kind === "assistant") {
+        messages.push(row.text);
+      } else {
+        messages.push(`\`\`\`${row.language}\n${row.code}\n\`\`\``);
+      }
+    }
     later = row;
   }
   return messages.reverse().join("\n\n");
@@ -399,7 +613,8 @@ function footerFor(rows: readonly StreamRow[], assistantIndex: number, timing: M
 }
 
 /** layout.ts layoutStream for a forward (oldest-first) list. */
-export function layoutStream(rows: readonly StreamRow[], running: boolean): StreamLayout {
+export function layoutStream(rows: readonly StreamRow[], running: boolean, options?: { density?: ChatDensity }): StreamLayout {
+  const density = options?.density ?? "normal";
   const timing = deriveTurnTiming(rows, running);
   let auxiliaryFooter: TurnFooterInfo | null = null;
   if (!running && rows.length > 0) {
@@ -415,7 +630,7 @@ export function layoutStream(rows: readonly StreamRow[], running: boolean): Stre
       if (assistant !== null && rows[assistant]!.key !== auxiliaryFooter?.key) footer = footerFor(rows, assistant, timing);
     }
     const compactBottom = row.kind === "assistant" && (footer !== null || (hasAuxiliaryFooter && below === null));
-    return { row, gapBelow: footer ? 0 : gapBetween(row, below), compactBottom, footer };
+    return { row, gapBelow: footer ? 0 : gapBetween(row, below, density), compactBottom, footer };
   });
   return { items, auxiliaryFooter };
 }
@@ -503,8 +718,86 @@ export function findRows(items: readonly StreamLayoutItem[], needle: string): nu
   if (!needle) return [];
   return items.flatMap((item, index) => {
     const row = item.row;
-    const text = row.kind === "user" ? `${row.text}\n${row.cardReply ?? ""}` : row.kind === "assistant" || row.kind === "speak" ? row.text : row.kind === "interaction" ? interactionSearchText(row.card) : row.kind === "handoff" ? handoffSearchText(row.card) : "";
+    const text =
+      row.kind === "user"
+        ? `${row.text}\n${row.cardReply ?? ""}`
+        : row.kind === "assistant" || row.kind === "speak"
+          ? row.text
+          : row.kind === "genui"
+            ? row.code
+            : row.kind === "interaction"
+              ? interactionSearchText(row.card)
+              : row.kind === "handoff"
+                ? handoffSearchText(row.card)
+                : "";
     return text.toLowerCase().includes(needle) ? [index] : [];
+  });
+}
+
+export interface FindMatchMeta {
+  key: string;
+  kind: StreamRow["kind"];
+  messageId?: string;
+  text?: string;
+}
+
+/**
+ * 计算当前页内搜索高亮命中的索引与有效行键：
+ * 当乐观消息回填为真实行（`optimistic:<id>` -> `e<seq>`）时，按消息身份与权威配对无缝迁移命中，
+ * 不丢失当前 `position`。
+ */
+export function resolveFindMatch(
+  items: readonly StreamLayoutItem[],
+  matches: readonly number[],
+  foundKey: string | null,
+  foundMeta: FindMatchMeta | null,
+  matchedMessageIds?: ReadonlyMap<string, string>,
+): { position: number; resolvedKey: string | null } {
+  if (!foundKey) return { position: -1, resolvedKey: null };
+  const direct = matches.findIndex((index) => items[index]?.row.key === foundKey);
+  if (direct >= 0) return { position: direct, resolvedKey: foundKey };
+  if (!foundMeta || !foundKey.startsWith("optimistic:") || matches.length === 0) {
+    return { position: -1, resolvedKey: foundKey };
+  }
+  if (foundMeta.messageId) {
+    const byId = matches.findIndex((index) => {
+      const row = items[index]?.row;
+      if (!row || row.kind !== "user") return false;
+      return (
+        row.messageId === foundMeta.messageId ||
+        row.clientMessageId === foundMeta.messageId ||
+        matchedMessageIds?.get(row.key) === foundMeta.messageId
+      );
+    });
+    if (byId >= 0) {
+      return { position: byId, resolvedKey: items[matches[byId]!]!.row.key };
+    }
+  }
+  if (foundMeta.text !== undefined) {
+    const targetText = foundMeta.text.trim();
+    for (let pos = matches.length - 1; pos >= 0; pos--) {
+      const row = items[matches[pos]!]?.row;
+      if (row && row.kind === "user" && !row.key.startsWith("optimistic:") && row.text.trim() === targetText) {
+        return { position: pos, resolvedKey: row.key };
+      }
+    }
+  }
+  return { position: -1, resolvedKey: foundKey };
+}
+
+/** 检测某条未出现在可见流中的书签是否属于因关闭 GenUI 设置而被隐藏的 `pluginId === "genui"` 条目。 */
+export function isBookmarkHiddenByGenUi(
+  entries: readonly { seqStart: number; timestamp: string | number; item: { type: string; pluginId?: unknown; kind?: unknown } }[],
+  bookmark: { rowKey: string; role: "user" | "assistant"; messageAt: number },
+  enableGenUi: boolean,
+): boolean {
+  if (enableGenUi || bookmark.role !== "assistant") return false;
+  return entries.some((entry) => {
+    if (`e${entry.seqStart}` !== bookmark.rowKey) return false;
+    if (entry.item.type !== "plugin" || entry.item.pluginId !== "genui") return false;
+    const ts = typeof entry.timestamp === "number" ? entry.timestamp : Date.parse(entry.timestamp);
+    const normalizedTs = Number.isFinite(ts) ? ts : 0;
+    return normalizedTs === bookmark.messageAt;
   });
 }
 

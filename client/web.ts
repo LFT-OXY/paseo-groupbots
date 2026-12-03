@@ -1,5 +1,5 @@
 import { Platform } from "react-native";
-
+import type { MountAppIframeOptions } from "./genui";
 // Web-only DOM helpers for the composer and avatars: file picking, clipboard images, drag and
 // drop, picture scaling, textarea measuring and focus. Pickers are no-ops off the web.
 // This plugin typechecks without the DOM library. Declare only what this module uses.
@@ -79,6 +79,57 @@ interface DomCanvas {
   getContext(type: "2d"): { imageSmoothingQuality: string; drawImage(image: DomImage, sx: number, sy: number, sw: number, sh: number, dx: number, dy: number, dw: number, dh: number): void } | null;
   toDataURL(type: string, quality: number): string;
 }
+interface DomIframe {
+  srcdoc: string;
+  referrerPolicy: string;
+  csp?: string;
+  style: DomStyle;
+  contentWindow: unknown;
+  setAttribute(name: string, value: string): void;
+  addEventListener?(type: string, listener: () => void): void;
+  removeEventListener?(type: string, listener: () => void): void;
+  remove(): void;
+}
+interface DomRect {
+  left: number;
+  top: number;
+  right: number;
+  bottom: number;
+  width: number;
+  height: number;
+}
+interface DomRange {
+  commonAncestorContainer: unknown;
+  startContainer?: unknown;
+  startOffset?: number;
+  endContainer?: unknown;
+  endOffset?: number;
+  setStart?(node: unknown, offset: number): void;
+  setEnd?(node: unknown, offset: number): void;
+  toString?(): string;
+  getBoundingClientRect(): DomRect;
+}
+interface DomSelection {
+  isCollapsed: boolean;
+  rangeCount: number;
+  toString(): string;
+  getRangeAt(index: number): DomRange;
+  removeAllRanges?(): void;
+}
+interface DomQueryElement {
+  closest?(selector: string): DomQueryElement | null;
+  contains?(other: unknown): boolean;
+  getAttribute?(name: string): string | null;
+  getBoundingClientRect?(): DomRect;
+  firstChild?: unknown;
+  removeChild?(child: unknown): void;
+  appendChild?(child: unknown): void;
+  clientWidth?: number;
+}
+interface DomMessageEvent {
+  source: unknown;
+  data: unknown;
+}
 declare const document: {
   createElement(tag: "input"): DomInput;
   createElement(tag: "textarea"): DomTextArea;
@@ -86,14 +137,24 @@ declare const document: {
   createElement(tag: "img"): DomImage;
   createElement(tag: "canvas"): DomCanvas;
   createElement(tag: "style"): DomStyleNode;
+  createElement(tag: "iframe"): DomIframe;
+  createRange?(): DomRange;
   getElementById(id: string): DomStyleNode | null;
   body: { appendChild(node: unknown): void };
   head: { appendChild(node: DomStyleNode): void } | null;
   activeElement: unknown;
-  addEventListener(type: string, listener: (event: TooltipEvent) => void, capture: boolean): void;
-  removeEventListener(type: string, listener: (event: TooltipEvent) => void, capture: boolean): void;
+  addEventListener(type: string, listener: (event: TooltipEvent) => void, capture?: boolean): void;
+  removeEventListener(type: string, listener: (event: TooltipEvent) => void, capture?: boolean): void;
 };
-declare const window: { innerWidth: number; innerHeight: number; getComputedStyle(element: unknown): DomStyle; matchMedia?(query: string): { matches: boolean } };
+declare const window: {
+  innerWidth: number;
+  innerHeight: number;
+  getComputedStyle(element: unknown): DomStyle;
+  matchMedia?(query: string): { matches: boolean };
+  getSelection?(): DomSelection | null;
+  addEventListener?(type: string, listener: (event: DomMessageEvent) => void, capture?: boolean): void;
+  removeEventListener?(type: string, listener: (event: DomMessageEvent) => void, capture?: boolean): void;
+};
 declare const localStorage: { getItem(key: string): string | null; setItem(key: string, value: string): void } | undefined;
 declare class FileReader {
   result: string | null;
@@ -901,5 +962,514 @@ export function installWebTooltips(appearance: () => WebTooltipAppearance): () =
     document.removeEventListener("keydown", key, true);
     document.removeEventListener("scroll", hide, true);
     document.removeEventListener("wheel", hide, true);
+  };
+}
+
+// ---------------------------------------------------------------- v2 motion, markdown, selection & sandboxed iframe
+
+/** 检测系统是否开启“减弱动态效果”（prefers-reduced-motion: reduce）。 */
+export function prefersReducedMotion(): boolean {
+  if (!web) return false;
+  try {
+    return typeof window !== "undefined" && Boolean(window.matchMedia?.("(prefers-reduced-motion: reduce)").matches);
+  } catch {
+    return false;
+  }
+}
+
+/** 检测 Web 端当前是否存在非空文本选区（用于避免拖选长消息时误触折叠/展开）。 */
+export function hasWebTextSelection(): boolean {
+  if (!web || typeof window === "undefined") return false;
+  try {
+    const selection = window.getSelection?.();
+    return Boolean(selection && !selection.isCollapsed && selection.toString().trim().length > 0);
+  } catch {
+    return false;
+  }
+}
+
+/** 清除当前 Web 文本选区。 */
+export function clearWebTextSelection(): void {
+  if (!web || typeof window === "undefined") return;
+  try {
+    window.getSelection?.()?.removeAllRanges?.();
+  } catch {
+    // 忽略浏览器选区清理异常
+  }
+}
+
+const MARKDOWN_STYLE_ID = "paseo-bots-markdown-polish";
+
+/** 仅在 [data-pbot-md] 作用域内注入富文本排版增强样式，不污染 Paseo 宿主全局样式。 */
+export function ensureMarkdownStyle(colors: {
+  border: string;
+  surface1: string;
+  surface2: string;
+  foreground: string;
+  foregroundMuted: string;
+  accent: string;
+}): void {
+  const css = `
+[data-pbot-md] {
+  line-height: 1.6;
+}
+[data-pbot-md] p,
+[data-pbot-md] li {
+  line-height: 1.6;
+}
+[data-pbot-md] blockquote {
+  border-left: 3px solid ${colors.border};
+  padding-left: 12px;
+  margin: 8px 0;
+  color: ${colors.foregroundMuted};
+}
+[data-pbot-md] table {
+  border-collapse: separate;
+  border-spacing: 0;
+  border: 1px solid ${colors.border};
+  border-radius: 8px;
+  overflow: hidden;
+  width: 100%;
+  margin: 10px 0;
+}
+[data-pbot-md] th,
+[data-pbot-md] td {
+  border-bottom: 1px solid ${colors.border};
+  border-right: 1px solid ${colors.border};
+  padding: 6px 10px;
+  text-align: left;
+}
+[data-pbot-md] tr:last-child td {
+  border-bottom: none;
+}
+[data-pbot-md] th:last-child,
+[data-pbot-md] td:last-child {
+  border-right: none;
+}
+[data-pbot-md] th {
+  background: ${colors.surface1};
+  font-weight: 600;
+}
+[data-pbot-md] pre {
+  border: 1px solid ${colors.border};
+  border-radius: 8px;
+  scrollbar-width: thin;
+  scrollbar-color: ${colors.border} transparent;
+}
+[data-pbot-md] pre::-webkit-scrollbar {
+  height: 6px;
+  width: 6px;
+}
+[data-pbot-md] pre::-webkit-scrollbar-thumb {
+  background: ${colors.border};
+  border-radius: 3px;
+}
+`;
+  ensureStyle(MARKDOWN_STYLE_ID, css);
+}
+
+export interface AssistantTextSelection {
+  text: string;
+  rowKey: string;
+  /** 选区顶部中点相对 ChatStream 容器左侧的水平坐标（px）。 */
+  left: number;
+  /** 选区顶部相对 ChatStream 容器顶部的垂直坐标（px）。 */
+  top: number;
+  /** ChatStream 容器宽度（px），用于防止悬浮条溢出左右边界。 */
+  containerWidth: number;
+  /** 选区在当前助手消息纯文本内的真实字符起始偏移，用于区分重复词命中哪一次出现。 */
+  startOffset?: number;
+  /** 选区在当前助手消息纯文本内的真实字符结束偏移。 */
+  endOffset?: number;
+}
+function resolveDomElement(node: unknown): DomQueryElement | null {
+  if (!node || typeof node !== "object") return null;
+  const candidate = node as DomQueryElement & { parentElement?: DomQueryElement | null };
+  if (typeof candidate.closest === "function") return candidate;
+  return candidate.parentElement ?? null;
+}
+
+/**
+ * 监听 Web 端助手消息区域（[data-pbot-assistant]）内的文本选区，
+ * 返回选区文本与相对容器坐标供划词悬浮菜单定位。
+ */
+export function listenForAssistantSelection(
+  containerRef: unknown,
+  onChange: (selection: AssistantTextSelection | null) => void,
+): () => void {
+  if (!web || typeof document === "undefined" || typeof window === "undefined") return () => {};
+  let raf: ReturnType<typeof setTimeout> | null = null;
+
+  const evaluate = () => {
+    const container = domNode(containerRef) as DomQueryElement | null;
+    if (!container || typeof container.getBoundingClientRect !== "function") {
+      onChange(null);
+      return;
+    }
+    const selection = window.getSelection?.();
+    if (!selection || selection.isCollapsed || selection.rangeCount === 0) {
+      onChange(null);
+      return;
+    }
+    const rawSelected = selection.toString();
+    const text = rawSelected.trim();
+    if (!text) {
+      onChange(null);
+      return;
+    }
+    try {
+      const range = selection.getRangeAt(0);
+      const anchorEl = resolveDomElement(range.commonAncestorContainer);
+      const assistantEl = anchorEl?.closest?.("[data-pbot-assistant]") ?? null;
+      if (!assistantEl || (typeof container.contains === "function" && !container.contains(assistantEl))) {
+        onChange(null);
+        return;
+      }
+      const rect = range.getBoundingClientRect();
+      if (rect.width <= 0 && rect.height <= 0) {
+        onChange(null);
+        return;
+      }
+      const containerRect = container.getBoundingClientRect();
+      const rowKey = assistantEl.getAttribute?.("data-pbot-assistant") ?? "";
+      if (!rowKey) {
+        onChange(null);
+        return;
+      }
+      // 计算选区在当前助手行纯文本内的真实起始/结束字符偏移，解决重复词总是匹配首次出现的缺陷。
+      let startOffset: number | undefined;
+      let endOffset: number | undefined;
+      if (
+        typeof document.createRange === "function" &&
+        range.startContainer !== undefined &&
+        typeof range.startOffset === "number"
+      ) {
+        try {
+          const prefixRange = document.createRange();
+          prefixRange.setStart?.(assistantEl, 0);
+          prefixRange.setEnd?.(range.startContainer, range.startOffset);
+          const prefixText = prefixRange.toString?.() ?? "";
+          const leadingWs = rawSelected.length - rawSelected.trimStart().length;
+          startOffset = prefixText.length + leadingWs;
+          endOffset = startOffset + text.length;
+        } catch {
+          startOffset = undefined;
+          endOffset = undefined;
+        }
+      }
+      onChange({
+        text,
+        rowKey,
+        left: rect.left + rect.width / 2 - containerRect.left,
+        top: rect.top - containerRect.top,
+        containerWidth: containerRect.width || container.clientWidth || 640,
+        ...(startOffset !== undefined ? { startOffset, endOffset } : {}),
+      });
+    } catch {
+      onChange(null);
+    }
+  };
+  const schedule = () => {
+    clearTimeout(raf ?? undefined);
+    raf = setTimeout(() => {
+      raf = null;
+      evaluate();
+    }, 16);
+  };
+
+  const onPointerDown = (event: TooltipEvent) => {
+    const target = resolveDomElement(event.target);
+    // 点击划词悬浮条自身时不提前清空，确保按钮 onPress 能正常触发。
+    if (target?.closest?.("[data-pbot-selection-menu]")) return;
+    onChange(null);
+  };
+
+  const onScroll = () => onChange(null);
+  const onKeyDown = (event: TooltipEvent) => {
+    if (event.key === "Escape") onChange(null);
+  };
+
+  document.addEventListener("mouseup", schedule, true);
+  document.addEventListener("keyup", schedule, true);
+  document.addEventListener("selectionchange", schedule, false);
+  document.addEventListener("pointerdown", onPointerDown, true);
+  document.addEventListener("scroll", onScroll, true);
+  document.addEventListener("keydown", onKeyDown, true);
+
+  return () => {
+    clearTimeout(raf ?? undefined);
+    document.removeEventListener("mouseup", schedule, true);
+    document.removeEventListener("keyup", schedule, true);
+    document.removeEventListener("selectionchange", schedule, false);
+    document.removeEventListener("pointerdown", onPointerDown, true);
+    document.removeEventListener("scroll", onScroll, true);
+    document.removeEventListener("keydown", onKeyDown, true);
+  };
+}
+
+const APP_IFRAME_MIN_HEIGHT = 80;
+const APP_IFRAME_MAX_HEIGHT = 1400;
+const APP_IFRAME_CSP =
+  "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; media-src data: blob:; connect-src 'none'; frame-src 'none'; child-src 'none'; object-src 'none'; worker-src 'none'; form-action 'none'; base-uri 'none'";
+const APP_GUARD_CSP =
+  "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; frame-src 'none'; child-src 'none'; connect-src 'none'; object-src 'none'; worker-src 'none'; form-action 'none'; base-uri 'none'";
+
+function clampAppHeight(value: number): number {
+  if (!Number.isFinite(value)) return 260;
+  return Math.max(APP_IFRAME_MIN_HEIGHT, Math.min(APP_IFRAME_MAX_HEIGHT, Math.ceil(value)));
+}
+
+const META_REFRESH_RE = /<meta\b[^>]*\bhttp-equiv\s*=\s*(?:"[^"]*refresh[^"]*"|'[^']*refresh[^']*'|[^\s>]*refresh[^\s>]*)[^>]*>/gi;
+const BLOCKED_NAV_ERROR = "Blocked external navigation inside sandboxed app.";
+
+/**
+ * 构造 ```app 断网沙箱 iframe 的 srcdoc 文档：
+ * - 严禁使用正则在不可信 HTML 内寻找 <head>/<html> 插入点；
+ * - 剥离/中和不可信 HTML 中的 <meta http-equiv="refresh"> 标签；
+ * - 始终从第 0 字节输出固定可信文档头与强 CSP（早于任意不可信内容生效）；
+ * - 在可信 bootstrap 中捕获拦截一切外部/非页内锚点 <a>/<area> 跳转并上报错误；
+ * - 注入上游 paseo-plugin-genui 主题变量及别名，并通过 getBoundingClientRect/offsetHeight 双向自适应增高与回缩。
+ */
+export function buildSandboxedAppDocument(html: string, colors: MountAppIframeOptions["colors"]): string {
+  const sanitizedHtml = html.replace(META_REFRESH_RE, "");
+  const trustedHead = [
+    `<!doctype html>`,
+    `<head>`,
+    `<meta charset="utf-8">`,
+    `<meta http-equiv="Content-Security-Policy" content="${APP_IFRAME_CSP}">`,
+    `<meta name="viewport" content="width=device-width,initial-scale=1">`,
+    `<style>`,
+    `:root{`,
+    `--background:${colors.surface0};`,
+    `--card:${colors.surface1};`,
+    `--muted:${colors.surface2};`,
+    `--border:${colors.border};`,
+    `--foreground:${colors.foreground};`,
+    `--muted-foreground:${colors.foregroundMuted};`,
+    `--subtle-foreground:${colors.foregroundMuted};`,
+    `--primary:${colors.accent};`,
+    `--primary-foreground:${colors.accentForeground};`,
+    `--accent:${colors.accent};`,
+    `--accent-fg:${colors.accentForeground};`,
+    `--success:${colors.statusSuccess};`,
+    `--warning:${colors.statusWarning};`,
+    `--destructive:${colors.statusDanger};`,
+    `--bg:${colors.surface0};`,
+    `--surface:${colors.surface1};`,
+    `--surface-2:${colors.surface2};`,
+    `--fg:${colors.foreground};`,
+    `--fg-muted:${colors.foregroundMuted};`,
+    `--danger:${colors.statusDanger};`,
+    `}`,
+    `html,body{margin:0;padding:0;height:auto;background:transparent;color:var(--foreground);font-family:system-ui,-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;box-sizing:border-box;}`,
+    `*,*::before,*::after{box-sizing:border-box;}`,
+    `</style>`,
+    `<script>`,
+    `(function(){`,
+    `var last=0;`,
+    `function measure(){`,
+    `var b=document.body;`,
+    `if(b){return Math.ceil(Math.max(b.getBoundingClientRect().height,b.offsetHeight));}`,
+    `var de=document.documentElement;`,
+    `return de?Math.ceil(de.getBoundingClientRect().height):0;`,
+    `}`,
+    `function report(){`,
+    `try{`,
+    `var h=measure();`,
+    `if(h>0&&h!==last){last=h;parent.postMessage({source:"genui-app",type:"height",height:h},"*");}`,
+    `}catch(e){}`,
+    `}`,
+    `document.addEventListener("click",function(ev){`,
+    `var el=ev&&ev.target;`,
+    `while(el&&el.nodeType===1){`,
+    `var tag=el.tagName?el.tagName.toUpperCase():"";`,
+    `if(tag==="A"||tag==="AREA"){`,
+    `var href=(el.getAttribute("href")||"").trim();`,
+    `if(href&&href.charAt(0)!=="#"){`,
+    `ev.preventDefault();`,
+    `ev.stopPropagation();`,
+    `try{parent.postMessage({source:"genui-app",type:"error",message:${JSON.stringify(BLOCKED_NAV_ERROR)}},"*");}catch(e){}`,
+    `}`,
+    `break;`,
+    `}`,
+    `el=el.parentElement;`,
+    `}`,
+    `},true);`,
+    `window.addEventListener("error",function(ev){`,
+    `try{parent.postMessage({source:"genui-app",type:"error",message:String(ev&&ev.message?ev.message:"Runtime error")},"*");}catch(e){}`,
+    `});`,
+    `window.addEventListener("unhandledrejection",function(ev){`,
+    `try{parent.postMessage({source:"genui-app",type:"error",message:String(ev&&ev.reason?ev.reason:"Unhandled promise rejection")},"*");}catch(e){}`,
+    `});`,
+    `document.addEventListener("DOMContentLoaded",function(){`,
+    `report();`,
+    `if(typeof ResizeObserver!=="undefined"){`,
+    `var ro=new ResizeObserver(report);`,
+    `if(document.body)ro.observe(document.body);`,
+    `if(document.documentElement)ro.observe(document.documentElement);`,
+    `}`,
+    `});`,
+    `window.addEventListener("load",report);`,
+    `setTimeout(report,60);`,
+    `})();`,
+    `</script>`,
+    `</head>`,
+  ].join("");
+  return `${trustedHead}${sanitizedHtml}`;
+}
+
+/**
+ * 构造外层可信隔离守卫文档（双层沙箱 iframe 架构）：
+ * - 外层仅包含不可被不可信 HTML 污染的最小可信壳，并由浏览器标准 CSP `frame-src 'none'; child-src 'none'`
+ *   在请求发出前拦截内层 iframe 的一切外部自导航（包括 `location.href` / `<a href>` / `<meta refresh>` / 表单提交）；
+ * - 内层 `<iframe sandbox="allow-scripts" referrerpolicy="no-referrer">` 以 `srcdoc` 承载不可信 app 文档（不触发外链请求），
+ *   内层 CSP 阻断一切子资源请求，外层 `frame-src 'none'` 阻断一切框架导航请求；
+ * - 外层同时监听 `securitypolicyviolation` 与内层二次 `load`，拦截非法跳转并向宿主安全转发高度/错误消息。
+ */
+export function buildSandboxedAppGuardDocument(innerDoc: string, initialHeight = 260): string {
+  const safeInner = JSON.stringify(innerDoc)
+    .replace(/</g, "\\u003c")
+    .replace(/>/g, "\\u003e")
+    .replace(/\u2028/g, "\\u2028")
+    .replace(/\u2029/g, "\\u2029");
+  const safeBlockedMsg = JSON.stringify(BLOCKED_NAV_ERROR);
+  const startHeight = clampAppHeight(initialHeight);
+  return [
+    `<!doctype html>`,
+    `<head>`,
+    `<meta charset="utf-8">`,
+    `<meta http-equiv="Content-Security-Policy" content="${APP_GUARD_CSP}">`,
+    `<style>html,body{margin:0;padding:0;overflow:hidden;background:transparent;}#app{width:100%;border:0;display:block;background:transparent;height:${startHeight}px;}</style>`,
+    `</head>`,
+    `<body>`,
+    `<iframe id="app" sandbox="allow-scripts" referrerpolicy="no-referrer"></iframe>`,
+    `<script>`,
+    `(function(){`,
+    `var inner=document.getElementById("app");`,
+    `if(!inner)return;`,
+    `var loadCount=0,disposed=false;`,
+    `function post(m){try{window.parent.postMessage(m,"*");}catch(_e){}}`,
+    `function kill(msg){if(disposed)return;disposed=true;try{inner.srcdoc="";inner.remove();}catch(_e){}post({source:"genui-app",type:"error",message:msg});}`,
+    `window.addEventListener("message",function(ev){`,
+    `if(disposed||!inner.contentWindow||ev.source!==inner.contentWindow)return;`,
+    `var d=ev.data;`,
+    `if(!d||typeof d!=="object"||d.source!=="genui-app")return;`,
+    `if(d.type==="height"&&typeof d.height==="number"&&isFinite(d.height)){`,
+    `var h=Math.max(${APP_IFRAME_MIN_HEIGHT},Math.min(${APP_IFRAME_MAX_HEIGHT},Math.ceil(d.height)));`,
+    `inner.style.height=h+"px";`,
+    `post({source:"genui-app",type:"height",height:h});`,
+    `}else if(d.type==="error"&&typeof d.message==="string"){`,
+    `post({source:"genui-app",type:"error",message:d.message});`,
+    `}`,
+    `},false);`,
+    `window.addEventListener("securitypolicyviolation",function(ev){`,
+    `var dir=(ev.effectiveDirective||ev.violatedDirective||"").toLowerCase();`,
+    `if(dir.indexOf("frame-src")!==-1||dir.indexOf("child-src")!==-1){post({source:"genui-app",type:"error",message:${safeBlockedMsg}});}`,
+    `},true);`,
+    `inner.addEventListener("load",function(){`,
+    `loadCount+=1;`,
+    `if(loadCount>1){kill(${safeBlockedMsg});}`,
+    `});`,
+    `inner.srcdoc=${safeInner};`,
+    `})();`,
+    `</script>`,
+    `</body>`,
+  ].join("");
+}
+
+/**
+ * 仅在 Web/Desktop 浏览器宿主渲染双层断网沙箱 iframe；移动端降级为源码卡片。
+ * 断网承诺由外层守卫 iframe 的标准 CSP `frame-src 'none'; child-src 'none'`（请求前阻断内层自导航）
+ * 与内层 `sandbox="allow-scripts"` + `default-src 'none'`（请求前阻断全部子资源）共同保证，不依赖非标准属性。
+ */
+export function canRenderWebIframe(): boolean {
+  return web && typeof document !== "undefined" && typeof window !== "undefined";
+}
+
+/**
+ * 挂载 ```app 双层断网沙箱 iframe：
+ * - 外层守卫与内层内容均强制 sandbox="allow-scripts"（严禁 allow-same-origin）与 referrerPolicy="no-referrer"
+ * - 外层守卫 CSP `frame-src 'none'; child-src 'none'` 在请求发出前阻断内层一切外部导航（包括脚本改写 location.href）
+ * - 内层文档 CSP `default-src 'none'; connect-src 'none'; ...` 在请求发出前阻断一切外部子资源请求
+ * - 校验 event.source === outer.contentWindow 与 data.source === "genui-app" 后自适应高度（80~1400px）
+ */
+export function mountSandboxedAppIframe(hostRef: unknown, options: MountAppIframeOptions): () => void {
+  if (!canRenderWebIframe()) return () => {};
+  const host = domNode(hostRef) as DomQueryElement | null;
+  if (!host || typeof host.appendChild !== "function") return () => {};
+
+  while (host.firstChild && typeof host.removeChild === "function") {
+    host.removeChild(host.firstChild);
+  }
+
+  const iframe = document.createElement("iframe");
+  iframe.setAttribute("sandbox", "allow-scripts");
+  iframe.setAttribute("referrerpolicy", "no-referrer");
+  iframe.referrerPolicy = "no-referrer";
+  iframe.style.width = "100%";
+  iframe.style.border = "0";
+  iframe.style.display = "block";
+  iframe.style.background = "transparent";
+  iframe.style.height = `${clampAppHeight(options.height)}px`;
+  const innerDoc = buildSandboxedAppDocument(options.html, options.colors);
+  iframe.srcdoc = buildSandboxedAppGuardDocument(innerDoc, options.height);
+
+  let loadCount = 0;
+  let disposed = false;
+
+  const onLoad = () => {
+    if (disposed) return;
+    loadCount += 1;
+    if (loadCount > 1) {
+      disposed = true;
+      iframe.removeEventListener?.("load", onLoad);
+      window.removeEventListener?.("message", onMessage, false);
+      iframe.srcdoc = "";
+      iframe.remove();
+      options.onError(BLOCKED_NAV_ERROR);
+    }
+  };
+
+  const onMessage = (event: DomMessageEvent) => {
+    if (disposed || !iframe.contentWindow || event.source !== iframe.contentWindow) return;
+    const data = event.data as { source?: unknown; type?: unknown; height?: unknown; message?: unknown } | null;
+    if (!data || typeof data !== "object" || data.source !== "genui-app") return;
+    if (data.type === "height" && typeof data.height === "number" && Number.isFinite(data.height)) {
+      const clamped = clampAppHeight(data.height);
+      iframe.style.height = `${clamped}px`;
+      options.onHeight(clamped);
+    } else if (data.type === "error" && typeof data.message === "string") {
+      options.onError(data.message);
+    }
+  };
+
+  iframe.addEventListener?.("load", onLoad);
+  window.addEventListener?.("message", onMessage, false);
+  host.appendChild(iframe);
+
+  return () => {
+    disposed = true;
+    iframe.removeEventListener?.("load", onLoad);
+    window.removeEventListener?.("message", onMessage, false);
+    iframe.remove();
+  };
+}
+
+/** 监听 Web 端容器外点击与 Escape 键，用于关闭桌面端 Popover（如模型选择器）。 */
+export function listenForOutsideDismiss(containerRef: unknown, onDismiss: () => void): () => void {
+  if (!web || typeof document === "undefined") return () => {};
+  const onPointerDown = (event: TooltipEvent) => {
+    const container = domNode(containerRef) as DomQueryElement | null;
+    if (container && typeof container.contains === "function" && container.contains(event.target)) return;
+    onDismiss();
+  };
+  const onKeyDown = (event: TooltipEvent) => {
+    if (event.key === "Escape") onDismiss();
+  };
+  document.addEventListener("pointerdown", onPointerDown, true);
+  document.addEventListener("keydown", onKeyDown, true);
+  return () => {
+    document.removeEventListener("pointerdown", onPointerDown, true);
+    document.removeEventListener("keydown", onKeyDown, true);
   };
 }

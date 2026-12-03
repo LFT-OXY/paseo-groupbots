@@ -1,8 +1,9 @@
 import type { PluginTheme } from "@getpaseo/plugin";
-import { ScrollView } from "@getpaseo/plugin/client/ui";
-import { memo, useMemo, type ReactNode } from "react";
-import { Text, View, type TextStyle, type ViewStyle } from "react-native";
+import { Icon, ScrollView } from "@getpaseo/plugin/client/ui";
+import { memo, useMemo, useState, type ReactNode } from "react";
+import { Pressable, Text, View, type TextStyle, type ViewStyle } from "react-native";
 import { buildLineDiff, parseUnifiedDiff, hasMeaningfulToolCallDetail, type DiffLine, type ToolCallDetail } from "../../../shared/tools";
+import { useI18n } from "../../i18n";
 import { MONO_FONT, MONO_PROPS, nativeTokens } from "../../native";
 import { code, ui } from "../../typography";
 import { isWeb } from "./ui";
@@ -30,6 +31,7 @@ interface Props {
 interface Styles {
   mono: TextStyle;
   scrollArea: ViewStyle;
+  recessedBg: string;
   maxHeight: number | undefined;
   fill: boolean;
 }
@@ -45,12 +47,22 @@ function monoText(colors: Colors): TextStyle {
 }
 
 export const ToolCallDetailsContent = memo(function ToolCallDetailsContent({ colors, toolName, detail, errorText, maxHeight, fillAvailableHeight = false, showLoadingSkeleton = false }: Props) {
+  const tokens = nativeTokens(colors);
+  const recessedBg = tokens.dark ? tokens.surfaceSidebar : colors.surface2;
   const resolvedMax = fillAvailableHeight ? undefined : (maxHeight ?? 300);
   const fullBleed = detail?.type === "edit" || detail?.type === "shell" || detail?.type === "write";
   const fill = fillAvailableHeight && ["shell", "edit", "write", "read", "sub_agent"].includes(detail?.type ?? "");
   const styles: Styles = {
     mono: monoText(colors),
-    scrollArea: { borderWidth: 1, borderColor: colors.border, borderRadius: 4, backgroundColor: colors.surface2, ...(resolvedMax !== undefined ? { maxHeight: resolvedMax } : {}), ...(fill ? { flex: 1, minHeight: 0 } : {}) },
+    recessedBg,
+    scrollArea: {
+      borderWidth: 1,
+      borderColor: colors.border,
+      borderRadius: 6,
+      backgroundColor: recessedBg,
+      ...(resolvedMax !== undefined ? { maxHeight: resolvedMax } : {}),
+      ...(fill ? { flex: 1, minHeight: 0 } : {}),
+    },
     maxHeight: resolvedMax,
     fill,
   };
@@ -63,10 +75,19 @@ export const ToolCallDetailsContent = memo(function ToolCallDetailsContent({ col
   return <View style={{ gap: fullBleed ? 8 : 16, padding: 0, ...(fill ? { flex: 1, minHeight: 0 } : {}) }}>{sections}</View>;
 });
 
-/** A full-bleed code surface (shell, edit, sub-agent): surface1, scrolls both ways. */
+/** 统一下沉槽代码/终端容器：比页面底色更深的背景 + 1px 细描边。 */
 function CodeSurface({ colors, styles, children }: { colors: Colors; styles: Styles; children: ReactNode }) {
   return (
-    <View style={{ backgroundColor: colors.surface1, overflow: "hidden", ...(styles.fill ? { flex: 1, minHeight: 0 } : {}) }}>
+    <View
+      style={{
+        backgroundColor: styles.recessedBg,
+        borderWidth: 1,
+        borderColor: colors.border,
+        borderRadius: 6,
+        overflow: "hidden",
+        ...(styles.fill ? { flex: 1, minHeight: 0 } : {}),
+      }}
+    >
       <ScrollView
         style={styles.maxHeight !== undefined ? { maxHeight: styles.maxHeight } : styles.fill ? { flex: 1 } : undefined}
         contentContainerStyle={{ flexGrow: 1, paddingBottom: EXTRA_BOTTOM }}
@@ -124,6 +145,8 @@ function PlainTextSection({ colors, text, styles }: { colors: Colors; text: stri
 }
 
 function DiffView({ colors, lines, styles }: { colors: Colors; lines: DiffLine[]; styles: Styles }) {
+  const { t } = useI18n();
+  const [wrap, setWrap] = useState(false);
   const lineStyle = (line: DiffLine): { box: ViewStyle; text: TextStyle } => {
     switch (line.type) {
       case "add":
@@ -131,44 +154,104 @@ function DiffView({ colors, lines, styles }: { colors: Colors; lines: DiffLine[]
       case "remove":
         return { box: { backgroundColor: "rgba(248, 81, 73, 0.1)" }, text: { color: colors.foreground } };
       case "header":
-        return { box: { backgroundColor: colors.surface1 }, text: { color: colors.foregroundMuted } };
+        return { box: { backgroundColor: "transparent" }, text: { color: colors.foregroundMuted } };
       default:
-        return { box: { backgroundColor: colors.surface1 }, text: { color: colors.foregroundMuted } };
+        return { box: { backgroundColor: "transparent" }, text: { color: colors.foregroundMuted } };
     }
   };
   if (lines.length === 0) return null;
+
+  const renderedLines = (
+    <View style={{ alignSelf: wrap ? "stretch" : "flex-start", width: wrap ? "100%" : undefined, padding: PAD }}>
+      {lines.map((line, index) => {
+        const style = lineStyle(line);
+        const highlight = line.type === "add" ? "rgba(46, 160, 67, 0.4)" : "rgba(248, 81, 73, 0.35)";
+        return (
+          <View key={index} style={[{ minWidth: "100%", paddingVertical: 4 }, style.box]}>
+            <Text
+              selectable
+              {...MONO_PROPS}
+              style={[
+                styles.mono,
+                style.text,
+                ...(wrap ? [{ flexShrink: 1, ...(isWeb ? ({ overflowWrap: "anywhere", whiteSpace: "pre-wrap" } as TextStyle) : {}) }] : []),
+              ]}
+            >
+              {line.segments
+                ? [
+                    line.content[0],
+                    ...line.segments.map((segment, part) => (
+                      <Text key={part} style={segment.changed ? { backgroundColor: highlight } : undefined}>
+                        {segment.text}
+                      </Text>
+                    )),
+                  ]
+                : line.content}
+            </Text>
+          </View>
+        );
+      })}
+    </View>
+  );
+
   return (
-    <ScrollView
-      style={styles.maxHeight !== undefined ? { maxHeight: styles.maxHeight } : styles.fill ? { flex: 1 } : undefined}
-      contentContainerStyle={{ flexGrow: 1, paddingBottom: EXTRA_BOTTOM }}
-      nestedScrollEnabled
-      showsVerticalScrollIndicator
+    <View
+      style={{
+        backgroundColor: styles.recessedBg,
+        borderWidth: 1,
+        borderColor: colors.border,
+        borderRadius: 6,
+        overflow: "hidden",
+        ...(styles.fill ? { flex: 1, minHeight: 0 } : {}),
+      }}
     >
-      <ScrollView horizontal nestedScrollEnabled showsHorizontalScrollIndicator contentContainerStyle={{ flexDirection: "column", paddingRight: EXTRA_RIGHT }}>
-        <View style={{ alignSelf: "flex-start", padding: PAD }}>
-          {lines.map((line, index) => {
-            const style = lineStyle(line);
-            const highlight = line.type === "add" ? "rgba(46, 160, 67, 0.4)" : "rgba(248, 81, 73, 0.35)";
-            return (
-              <View key={index} style={[{ minWidth: "100%", paddingVertical: 4 }, style.box]}>
-                <Text selectable {...MONO_PROPS} style={[styles.mono, style.text]}>
-                  {line.segments
-                    ? [
-                        line.content[0],
-                        ...line.segments.map((segment, part) => (
-                          <Text key={part} style={segment.changed ? { backgroundColor: highlight } : undefined}>
-                            {segment.text}
-                          </Text>
-                        )),
-                      ]
-                    : line.content}
-                </Text>
-              </View>
-            );
+      <View
+        style={{
+          flexDirection: "row",
+          alignItems: "center",
+          justifyContent: "flex-end",
+          paddingHorizontal: 8,
+          paddingVertical: 4,
+          borderBottomWidth: 1,
+          borderBottomColor: colors.border,
+          backgroundColor: colors.surface1,
+        }}
+      >
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel={wrap ? t("chat.diffNoWrap") : t("chat.diffWrap")}
+          onPress={() => setWrap((value) => !value)}
+          style={({ pressed }) => ({
+            flexDirection: "row",
+            alignItems: "center",
+            gap: 4,
+            paddingHorizontal: 8,
+            paddingVertical: 3,
+            borderRadius: 5,
+            backgroundColor: pressed ? colors.surface2 : "transparent",
           })}
-        </View>
+        >
+          <Icon name="WrapText" size={12} color={colors.foregroundMuted} />
+          <Text style={{ fontSize: ui(11.5), color: colors.foregroundMuted }}>
+            {wrap ? t("chat.diffNoWrap") : t("chat.diffWrap")}
+          </Text>
+        </Pressable>
+      </View>
+      <ScrollView
+        style={styles.maxHeight !== undefined ? { maxHeight: styles.maxHeight } : styles.fill ? { flex: 1 } : undefined}
+        contentContainerStyle={{ flexGrow: 1, paddingBottom: EXTRA_BOTTOM }}
+        nestedScrollEnabled
+        showsVerticalScrollIndicator
+      >
+        {wrap ? (
+          renderedLines
+        ) : (
+          <ScrollView horizontal nestedScrollEnabled showsHorizontalScrollIndicator contentContainerStyle={{ flexDirection: "column", paddingRight: EXTRA_RIGHT }}>
+            {renderedLines}
+          </ScrollView>
+        )}
       </ScrollView>
-    </ScrollView>
+    </View>
   );
 }
 

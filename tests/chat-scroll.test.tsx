@@ -12,6 +12,7 @@ const mocked = vi.hoisted(() => ({
   measureRowTop: vi.fn<(list: unknown, key: string) => number | null>(() => null),
   resize: null as (() => void) | null,
   disconnect: vi.fn(),
+  toast: { show: vi.fn(), error: vi.fn() },
 }));
 vi.mock("react-native", () => ({
   Platform: { OS: "web" }, View: "View", Text: "Text", Pressable: "Pressable", ActivityIndicator: "ActivityIndicator",
@@ -22,7 +23,7 @@ vi.mock("@getpaseo/plugin/client/ui", async () => {
   return {
     FlatList: React.forwardRef((props: object, ref) => { React.useImperativeHandle(ref, () => mocked.list); return React.createElement("FlatList", props); }),
     ScrollView: React.forwardRef((props: object, ref) => { React.useImperativeHandle(ref, () => mocked.webList); return React.createElement("ScrollView", props); }),
-    Icon: "Icon", useToast: () => ({ error: vi.fn() }),
+    Icon: "Icon", useToast: () => mocked.toast,
   };
 });
 vi.mock("../client/chat/Permission", () => ({ PermissionCard: "PermissionCard" }));
@@ -258,5 +259,99 @@ describe("opening chat scroll position", () => {
     await view.update({ visible: true });
     expect(mocked.scrollOffset).toHaveBeenCalledWith(mocked.webList, 420, false);
     expect(mocked.measuredEnd).not.toHaveBeenCalled();
+  });
+
+  it("Round5 P2-3: locates valid bookmark target row in ChatStream and reports GenUI-hidden bookmark without false missing-history error", async () => {
+    const onRevealComplete = vi.fn();
+    const agent = { status: "idle", pendingPermissions: [] } as unknown as ChatState["agent"];
+    // 1) 定位真实可见消息 e2
+    await mount({
+      chat: { entries, agent, loading: false, error: null, hasOlder: false, loadingOlder: false, retrying: false, loadOlder: vi.fn(), retry: vi.fn() },
+      revealBookmark: {
+        botId: "bot-1",
+        hostId: "local",
+        chatId: "chat",
+        rowKey: "e2",
+        role: "assistant",
+        chatTitle: "Chat",
+        messageAt: 1,
+        createdAt: new Date(10).toISOString(),
+      },
+      onRevealComplete,
+    });
+    expect(mocked.scrollRow).toHaveBeenCalledWith(mocked.webList, "e2", false);
+    expect(mocked.toast.error).not.toHaveBeenCalled();
+    expect(onRevealComplete).toHaveBeenCalledTimes(1);
+
+    // 2) GenUI 开关关闭时打开收藏的 genui-text 插件消息，应提示开启 GenUI 而非“已不在会话历史中”
+    await act(async () => root!.unmount());
+    root = undefined;
+    mocked.toast.show.mockClear();
+    mocked.toast.error.mockClear();
+    onRevealComplete.mockClear();
+    const genuiEntry = {
+      seqStart: 9,
+      seqEnd: 9,
+      timestamp: new Date(9000).toISOString(),
+      provider: "claude",
+      item: { type: "plugin", pluginId: "genui", kind: "genui-text", version: 1, data: { text: "GenUI 卡片文案" } },
+    };
+    await mount({
+      enableGenUi: false,
+      chat: { entries: [genuiEntry] as unknown as ChatState["entries"], agent, loading: false, error: null, hasOlder: false, loadingOlder: false, retrying: false, loadOlder: vi.fn(), retry: vi.fn() },
+      revealBookmark: {
+        botId: "bot-1",
+        hostId: "local",
+        chatId: "chat",
+        rowKey: "e9",
+        role: "assistant",
+        chatTitle: "Chat",
+        messageAt: 9000,
+        createdAt: new Date(9010).toISOString(),
+      },
+      onRevealComplete,
+    });
+    expect(mocked.toast.error).not.toHaveBeenCalled();
+    expect(mocked.toast.show).toHaveBeenCalledTimes(1);
+    expect(onRevealComplete).toHaveBeenCalledTimes(1);
+  });
+
+  it("Round5 P2-2: preserves FindBar position=1/total=1 when active match reconciles from optimistic:local1 to e11", async () => {
+    const pendingEntries = [
+      {
+        seqStart: 900_000_000,
+        seqEnd: 900_000_000,
+        timestamp: new Date(1000).toISOString(),
+        provider: "optimistic",
+        item: { type: "user_message", text: "find NEEDLE here", messageId: "local1", clientMessageId: "local1", optimisticStatus: "sending" },
+      },
+    ] as unknown as ChatState["entries"];
+    const view = await mount({
+      findOpen: true,
+      chat: { entries: pendingEntries, agent: null, loading: false, error: null, hasOlder: false, loadingOlder: false, retrying: false, loadOlder: vi.fn(), retry: vi.fn() },
+    });
+    const findBarBefore = root!.root.findByType("FindBar" as never);
+    await act(async () => {
+      findBarBefore.props.onQuery("NEEDLE");
+    });
+    expect(root!.root.findByType("FindBar" as never).props.position).toBe(1);
+    expect(root!.root.findByType("FindBar" as never).props.total).toBe(1);
+
+    // 服务端落盘回填，rowKey 从 optimistic:local1 变为 e11（provider 改写 messageId）
+    const realEntries = [
+      {
+        seqStart: 11,
+        seqEnd: 11,
+        timestamp: new Date(1050).toISOString(),
+        provider: "claude",
+        item: { type: "user_message", text: "find NEEDLE here", messageId: "provider-11" },
+      },
+    ] as unknown as ChatState["entries"];
+    await view.update({
+      matchedMessageIds: new Map([["e11", "local1"]]),
+      chat: { ...view.props.chat, entries: realEntries },
+    });
+    expect(root!.root.findByType("FindBar" as never).props.position).toBe(1);
+    expect(root!.root.findByType("FindBar" as never).props.total).toBe(1);
   });
 });

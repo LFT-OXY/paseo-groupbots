@@ -212,11 +212,13 @@ describe("client/i18n", () => {
     expect(getResolvedLocale()).toBe("zh-CN");
   });
 
-  it("preserves persisted language and openChatsInPaseo when merging sidebar UI mutations", () => {
+  it("preserves persisted language, openChatsInPaseo, density, and enableGenUi when merging sidebar UI mutations", () => {
     const persisted = {
       ...DEFAULT_BOT_LIST_UI,
       language: "zh-CN" as const,
       openChatsInPaseo: true,
+      density: "spacious" as const,
+      enableGenUi: true,
     };
     const staleSidebar = {
       ...DEFAULT_BOT_LIST_UI,
@@ -224,22 +226,30 @@ describe("client/i18n", () => {
       chatSort: "activity" as const,
       language: "auto" as const,
       openChatsInPaseo: false,
+      density: "compact" as const,
+      enableGenUi: false,
     };
     const merged = mergeSidebarUi(persisted, staleSidebar);
     expect(merged.collapsed).toEqual(["bot-1"]);
     expect(merged.chatSort).toBe("activity");
     expect(merged.language).toBe("zh-CN");
     expect(merged.openChatsInPaseo).toBe(true);
+    expect(merged.density).toBe("spacious");
+    expect(merged.enableGenUi).toBe(true);
   });
 
-  it("keeps BotListUiSchema backward compatible with language and openChatsInPaseo defaults", () => {
+  it("keeps BotListUiSchema backward compatible with language, openChatsInPaseo, density, and enableGenUi defaults", () => {
     expect(BotListUiSchema.parse({})).toMatchObject({
       openChatsInPaseo: false,
       language: "auto",
+      density: "normal",
+      enableGenUi: false,
     });
-    expect(BotListUiSchema.parse({ language: "zh-CN", openChatsInPaseo: true })).toMatchObject({
+    expect(BotListUiSchema.parse({ language: "zh-CN", openChatsInPaseo: true, density: "compact", enableGenUi: true })).toMatchObject({
       language: "zh-CN",
       openChatsInPaseo: true,
+      density: "compact",
+      enableGenUi: true,
     });
   });
 });

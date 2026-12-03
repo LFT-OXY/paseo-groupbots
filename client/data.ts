@@ -2,7 +2,7 @@ import { getPaseoClient, usePaseo, useHosts } from "@getpaseo/plugin/client";
 import type { PaseoAgent, PaseoApi } from "./paseo";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useMemo } from "react";
-import { BOT_LABEL } from "../shared/bot";
+import { BOT_LABEL, extractProviderEntries, type ProviderSnapshotLike } from "../shared/bot";
 import { paseoToolsState, type PaseoToolsConfig } from "../shared/paseo-tools";
 import { listBotChats, type BotChat } from "./chat-directory";
 import { observeChatActivity } from "./chat-activity";
@@ -64,7 +64,9 @@ export function useProviders(host: BotHost) {
     staleTime: 60_000,
     queryFn: async () => {
       const snapshot = await host.api!.providers.snapshot();
-      return snapshot.entries.filter((entry) => entry.enabled);
+      type ProviderEntry = (typeof snapshot.entries)[number];
+      const entries = extractProviderEntries<ProviderEntry>(snapshot as unknown as ProviderSnapshotLike<ProviderEntry>);
+      return entries.filter((entry) => entry.enabled);
     },
   });
 }

@@ -1,9 +1,9 @@
 import type { PluginTheme } from "@getpaseo/plugin";
 import { Icon, useToast } from "@getpaseo/plugin/client/ui";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Pressable, Text, View, type LayoutRectangle } from "react-native";
 import type { toWire } from "../shared/attachments";
-import type { Bot } from "../shared/bot";
+import type { Bot, ChatDensity, ChatModelOverride } from "../shared/bot";
 import { displayTitle } from "../shared/chat";
 import { quoteMessage, type MessageBookmark } from "../shared/bookmarks";
 import { Avatar } from "./Avatar";
@@ -12,7 +12,22 @@ import { ChatStream } from "./chat/Stream";
 import { BookmarksSheet, useMessageBookmarks } from "./chat/Bookmarks";
 import { pendingBookmarkReveal, requestBookmarkReveal, takeBookmarkReveal } from "./chat/bookmark-reveal";
 import { insertDraftText, useDraftStore } from "./chat/composer/drafts";
-import { composerDraftKey } from "./chat/composer/logic";
+import { activeTurnBehaviorFor, composerDraftKey } from "./chat/composer/logic";
+import { useSendBehavior } from "./chat/composer/storage";
+import {
+  commitPaneOptimisticReconcile,
+  createOptimisticLedger,
+  enqueueOptimistic,
+  maxEntrySeq,
+  optimisticChatKey,
+  reconcileOptimisticForPane,
+  registerOptimisticPane,
+  removeOptimistic,
+  useOptimisticMessages,
+} from "./chat/optimistic";
+import type { StreamEntry } from "./chat/stream/model";
+import type { PaseoAgentSendOptions } from "./paseo";
+import { forgetSent, newMessageId, rememberSent } from "./sent-attachments";
 import type { BotHost } from "./data";
 import { errorText, nativeTokens } from "./native";
 import { ui } from "./typography";
@@ -38,16 +53,25 @@ export interface ChatPaneProps {
   typeVersion: number;
   /** Whether the hosting surface is currently visible on screen. */
   visible?: boolean;
+  /** 新建会话页的隔离键（避免同 Bot 多个新建草稿共享乐观队列）。 */
+  draftId?: string | null;
+  /** 全局会话排版密度。 */
+  density?: ChatDensity;
+  /** 是否启用 GenUI 渲染兼容。 */
+  enableGenUi?: boolean;
+  /** 在 Paseo 原生视图中打开当前会话。 */
+  onOpenInPaseo?(): void;
   onBack?(): void;
-  /** Opens the bot menu anchored to the header's "···" button. */
   onBotMenu(anchor: LayoutRectangle | null): void;
   onTogglePanel(): void;
   /** Creates the chat with its first message. */
   onStart(message: OutgoingMessage): Promise<void>;
   /** Shows another chat of this bot (a routine run's own chat). */
   onOpenChat(chatId: string): void;
-  /** 强制在 Bots 内嵌视图打开同 Bot 的另一会话（用于跨会话书签定位）。 */
+  /** 强制在 Bots 内嵌视图打开同 Bot 的另一会话（用于跨会话书签定位与跨服务商续聊跳转）。 */
   onOpenChatInBots?(chatId: string): void;
+  /** 跨服务商续聊创建成功后由父层校验当前选中会话与可见性再决定是否导航。 */
+  onForkedChat?(sourceAgentId: string, newAgentId: string): void;
   onOpenBotChat?(botId: string, chatId: string): void;
 }
 
@@ -56,11 +80,44 @@ export interface OutgoingMessage {
   messageId: string;
   images: { data: string; mimeType: string }[];
   attachments: ReturnType<typeof toWire>["attachments"];
+  modelOverride?: ChatModelOverride | null;
 }
 
-export function ChatPane({ colors, bot, host, chat, chatId, panelOpen, layout, keyboardOpen, typeVersion, visible = true, hostHeader = false, onBack, onBotMenu, onTogglePanel, onStart, onOpenChat, onOpenChatInBots, onOpenBotChat }: ChatPaneProps) {
+export function ChatPane({ colors, bot, host, chat, chatId, panelOpen, layout, keyboardOpen, typeVersion, visible = true, hostHeader = false, draftId = null, density = "normal", enableGenUi = false, onOpenInPaseo, onBack, onBotMenu, onTogglePanel, onStart, onOpenChat, onOpenChatInBots, onForkedChat, onOpenBotChat }: ChatPaneProps) {
   const { t } = useI18n();
+  const [modelOverride, setModelOverride] = useState<ChatModelOverride | null>(null);
+  const [submitNonce, setSubmitNonce] = useState(0);
+  useEffect(() => {
+    setModelOverride(null);
+  }, [bot.id, chatId]);
+
+  const optKey = optimisticChatKey(host.key, bot.id, chatId, draftId);
+  const pendingOptimistic = useOptimisticMessages(optKey);
+  const paneIdRef = useRef(`pane-${Math.random().toString(36).slice(2, 10)}`);
+  const ledgerRef = useRef({ key: optKey, ledger: createOptimisticLedger() });
+  if (ledgerRef.current.key !== optKey) {
+    ledgerRef.current = { key: optKey, ledger: createOptimisticLedger() };
+  }
+  useEffect(() => registerOptimisticPane(optKey, paneIdRef.current), [optKey]);
+  const chatEpoch = chat.epoch ?? null;
+  const baseMaxSeq = useMemo(() => maxEntrySeq(chat.entries as unknown as StreamEntry[]), [chat.entries]);
+  const paneReconciled = useMemo(
+    () => reconcileOptimisticForPane(chat.entries as unknown as StreamEntry[], pendingOptimistic, ledgerRef.current.ledger, chatEpoch, optKey),
+    [chat.entries, pendingOptimistic, chatEpoch, optKey],
+  );
+  const effectiveChat = useMemo<ChatState>(
+    () => (paneReconciled.unreconciled.length === 0 ? chat : { ...chat, entries: paneReconciled.entries as unknown as ChatState["entries"] }),
+    [chat, paneReconciled.entries, paneReconciled.unreconciled.length],
+  );
+  // 当本页面收到真实 timeline 后，仅提交本页面的确认状态；快页面绝不替未同步的慢页面撤下唯一气泡。
+  useEffect(() => {
+    if (chat.loading || pendingOptimistic.length === 0 || chat.entries.length === 0) return;
+    commitPaneOptimisticReconcile(optKey, paneIdRef.current, chat.entries as unknown as StreamEntry[], pendingOptimistic, ledgerRef.current.ledger, chatEpoch);
+  }, [chat.loading, chat.entries, pendingOptimistic, optKey, chatEpoch]);
+  const sendBehavior = useSendBehavior();
   const running = chat.agent?.status === "running" || chat.agent?.status === "initializing";
+  const hasOptimistic = paneReconciled.unreconciled.length > 0;
+  const starting = paneReconciled.unreconciled.some((item) => item.status === "starting");
   const empty = chat.entries.length === 0 && !chat.loading && !chat.error && (chat.agent?.pendingPermissions.length ?? 0) === 0;
   const title = chatId ? (chat.agent?.title?.trim() ? displayTitle(chat.agent.title) : t("chat.newChat")) : t("chat.newChat");
   const canFind = chatId !== null && !empty;
@@ -68,6 +125,7 @@ export function ChatPane({ colors, bot, host, chat, chatId, panelOpen, layout, k
   const saved = useMessageBookmarks(bot.id, host.key, chatId);
   const [bookmarksOpen, setBookmarksOpen] = useState(false);
   const [revealBookmark, setRevealBookmark] = useState(() => pendingBookmarkReveal(host.key, bot.id, chatId));
+  const showEmpty = (chatId === null && !hasOptimistic) || (chatId !== null && empty && !hasOptimistic && !revealBookmark);
   useEffect(() => { takeBookmarkReveal(host.key, bot.id, chatId); }, [host.key, bot.id, chatId]);
   const [findOpen, setFindOpen] = useState(false);
   const draftStore = useDraftStore();
@@ -77,6 +135,37 @@ export function ChatPane({ colors, bot, host, chat, chatId, panelOpen, layout, k
   const useDraft = async (text: string) => {
     try { await insertDraftText(draftStore, composerDraftKey(host.key, bot.id, chatId), text); }
     catch (error) { toast.error(errorText(error)); }
+  };
+  const bumpSubmitNonce = () => setSubmitNonce((nonce) => nonce + 1);
+  const sendPrompt = async (promptText: string) => {
+    const trimmed = promptText.trim();
+    if (!trimmed) throw new Error("Message cannot be empty.");
+    if (!host.api || !chatId) throw new Error("Current chat is not ready.");
+    const messageId = newMessageId();
+    const createdAt = Date.now();
+    rememberSent(messageId, trimmed, [], optKey, { epoch: chatEpoch, baseMaxSeq, createdAt });
+    enqueueOptimistic(optKey, {
+      messageId,
+      text: trimmed,
+      attachments: [],
+      createdAt,
+      status: "sending",
+      baseMaxSeq,
+      baseEpoch: chatEpoch,
+    });
+    bumpSubmitNonce();
+    try {
+      const options = {
+        messageId,
+        activeTurnBehavior: activeTurnBehaviorFor(sendBehavior),
+      } as PaseoAgentSendOptions;
+      await host.api.agents.ref(chatId).send(trimmed, options);
+      chat.syncNow?.();
+    } catch (error) {
+      removeOptimistic(optKey, messageId);
+      forgetSent(messageId);
+      throw error;
+    }
   };
   const openBookmark = (bookmark: MessageBookmark) => {
     setBookmarksOpen(false);
@@ -101,7 +190,7 @@ export function ChatPane({ colors, bot, host, chat, chatId, panelOpen, layout, k
         onFind={canFind ? () => setFindOpen((open) => !open) : undefined}
         onBookmarks={() => setBookmarksOpen(true)}
       />
-      {chatId === null || (empty && !revealBookmark) ? (
+      {showEmpty ? (
         <View style={{ flex: 1, alignItems: "center", justifyContent: "center", gap: 12, padding: 24 }}>
           <Avatar avatar={bot.avatar} size={56} />
           <Text style={{ color: colors.foreground, fontSize: ui(18), fontWeight: "500" }}>{bot.name}</Text>
@@ -110,15 +199,52 @@ export function ChatPane({ colors, bot, host, chat, chatId, panelOpen, layout, k
           ) : null}
         </View>
       ) : (
-        <ChatStream key={chatId} colors={colors} chat={chat} api={host.api} agentId={chatId} compact={layout.compact} platform={layout.platform} typeVersion={typeVersion} visible={visible} onOpenChat={onOpenChat} onOpenBotChat={onOpenBotChat} voice={bot.voice} findOpen={findOpen} onCloseFind={() => setFindOpen(false)} onUseDraft={(text) => void useDraft(text)}
-          onQuote={(row) => { try { void useDraft(quoteMessage(row.text, row.kind)); } catch (error) { toast.error(errorText(error)); } }}
+        <ChatStream key={chatId ?? "new"} colors={colors} chat={effectiveChat} api={host.api} agentId={chatId} compact={layout.compact} platform={layout.platform} typeVersion={typeVersion} visible={visible} density={density} enableGenUi={enableGenUi} starting={starting} hostKey={host.key} attachmentScopeKey={optKey} matchedMessageIds={paneReconciled.matchedByRowKey} submitNonce={submitNonce} onSendPrompt={sendPrompt} onOpenInPaseo={onOpenInPaseo} onOpenChat={onOpenChat} onOpenBotChat={onOpenBotChat} voice={bot.voice} findOpen={findOpen} onCloseFind={() => setFindOpen(false)} onUseDraft={(text) => void useDraft(text)}
+          onQuote={(row) => {
+            const fullText = row.kind === "user" ? row.text : (row.sourceText ?? (row.kind === "assistant" ? row.text : `\`\`\`${row.language}\n${row.code}\n\`\`\``));
+            const role = row.kind === "user" ? "user" : "assistant";
+            try { void useDraft(quoteMessage(fullText, role)); } catch (error) { toast.error(errorText(error)); }
+          }}
           bookmarkedRows={saved.savedRows}
-          onBookmark={saved.ready ? (row, keep) => void saved.change({ botId: bot.id, hostId: host.key, chatId, rowKey: row.key, role: row.kind, chatTitle: title.slice(0, 200), messageAt: row.timestamp, createdAt: new Date().toISOString() }, keep) : undefined}
+          onBookmark={saved.ready && chatId ? (row, keep) => {
+            const rowKey = row.kind === "assistant" || row.kind === "genui" ? (row.sourceRowKey ?? row.key) : row.key;
+            const role = row.kind === "user" ? "user" : "assistant";
+            void saved.change({ botId: bot.id, hostId: host.key, chatId, rowKey, role, chatTitle: title.slice(0, 200), messageAt: row.timestamp, createdAt: new Date().toISOString() }, keep);
+          } : undefined}
           revealBookmark={revealBookmark} onRevealComplete={() => setRevealBookmark(null)}
           {...(host.isLocal ? { botId: bot.id } : {})} />
       )}
-      <Composer colors={colors} bot={bot} host={host} agentId={chatId} agent={chat.agent} running={running} layout={layout} keyboardOpen={keyboardOpen} onStart={onStart} />
-      {bookmarksOpen ? <BookmarksSheet colors={colors} botName={bot.name} bookmarks={saved.bookmarks} onOpen={openBookmark} onRemove={(bookmark) => void saved.change(bookmark, false)} onClose={() => setBookmarksOpen(false)} /> : null}
+      <Composer
+        colors={colors}
+        bot={bot}
+        host={host}
+        agentId={chatId}
+        agent={chat.agent}
+        running={running}
+        layout={layout}
+        keyboardOpen={keyboardOpen}
+        draftId={draftId}
+        baseMaxSeq={baseMaxSeq}
+        chatEpoch={chatEpoch}
+        onStart={onStart}
+        onSyncNow={chat.syncNow}
+        onLocalSubmit={bumpSubmitNonce}
+        modelOverride={chatId === null ? modelOverride : null}
+        onModelOverrideChange={setModelOverride}
+        onRefreshAgent={chat.refreshAgent}
+        onOpenChatInBots={onOpenChatInBots ?? onOpenChat}
+        onForkedChat={onForkedChat}
+      />
+      {bookmarksOpen ? (
+        <BookmarksSheet
+          colors={colors}
+          botName={bot.name}
+          bookmarks={saved.bookmarks}
+          onOpen={openBookmark}
+          onRemove={(bookmark) => void saved.change(bookmark, false)}
+          onClose={() => setBookmarksOpen(false)}
+        />
+      ) : null}
     </View>
   );
 }

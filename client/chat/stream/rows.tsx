@@ -1,7 +1,7 @@
 import type { PluginTheme } from "@getpaseo/plugin";
 import { Icon, Modal } from "@getpaseo/plugin/client/ui";
 import { memo, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { Image, Pressable, Text, View } from "react-native";
+import { Animated, Easing, Pressable, Text, View, type LayoutChangeEvent } from "react-native";
 import type { ComposerAttachment } from "../../../shared/attachments";
 import { capMessageForRender, formatDuration, formatMessageTimestamp, utf8ByteLength } from "../../../shared/markdown";
 import { appSignIns } from "../../../shared/apps";
@@ -11,7 +11,7 @@ import { AttachmentPill } from "../../AttachmentPill";
 import { Markdown } from "../../Markdown";
 import { CONTENT_MAX_WIDTH, nativeTokens } from "../../native";
 import { canSpeak } from "../../speech";
-import { scrollIntoView } from "../../web";
+import { canRenderWebIframe, hasWebTextSelection, mountSandboxedAppIframe, prefersReducedMotion, scrollIntoView } from "../../web";
 import { content, contentLine, ui } from "../../typography";
 import { ToolCallDetailsContent } from "./details";
 import { useRevealedText } from "./reveal";
@@ -24,7 +24,8 @@ import { InteractionCard } from "./InteractionCard";
 import { HandoffCard } from "./HandoffCard";
 import { extractToolSources } from "../../../shared/tool-results";
 import { SourceCards } from "./SourceCards";
-import { CopyButton, ExpandableBadge, isWeb, MessageAction, SpeakButton, Spinner } from "./ui";
+import { GenUiBlock } from "../../genui";
+import { CopyButton, ExpandableBadge, isWeb, MessageAction, shimmerDuration, SpeakButton, Spinner, useShimmer } from "./ui";
 import { useI18n } from "../../i18n";
 
 type Colors = PluginTheme["colors"];
@@ -38,6 +39,8 @@ export interface RowContext {
   colors: Colors;
   /** Phone-sized layout: details open in a sheet, controls stay visible. */
   compact: boolean;
+  platform: "ios" | "android" | "web";
+  hostKey?: string;
   cwd?: string;
   attachmentsFor(row: Extract<StreamRow, { kind: "user" }>): ComposerAttachment[];
   /** Opens another chat of the same bot (a routine run's own chat). */
@@ -51,17 +54,19 @@ export interface RowContext {
   /** The row of the current find match. */
   highlightKey?: string | null;
   useDraft?(text: string): void;
-  quoteMessage?(row: Extract<StreamRow, { kind: "user" | "assistant" }>): void;
-  bookmarkMessage?(row: Extract<StreamRow, { kind: "user" | "assistant" }>, saved: boolean): void;
+  sendPrompt?(text: string): Promise<void>;
+  openInPaseo?(): void;
+  quoteMessage?(row: Extract<StreamRow, { kind: "user" | "assistant" | "genui" }>): void;
+  bookmarkMessage?(row: Extract<StreamRow, { kind: "user" | "assistant" | "genui" }>, saved: boolean): void;
   bookmarkedRows?: ReadonlySet<string>;
 }
 
 /** One stream item, laid out like Paseo's StreamItemWrapper (820 wide, 8 inset). */
-export function RowFrame({ gapBelow, highlight, children }: { gapBelow: number; /** Background of the current find match, which scrolls into view. */ highlight?: string; children: ReactNode }) {
+export function RowFrame({ gapBelow, highlight, scrollTarget = true, children }: { gapBelow: number; /** Background of the current find match, which scrolls into view. */ highlight?: string; /** 仅多段拆分消息首段触发 scrollIntoView，避免多段并发争抢滚动。 */ scrollTarget?: boolean; children: ReactNode }) {
   const ref = useRef<View>(null);
   useEffect(() => {
-    if (highlight) scrollIntoView(ref.current);
-  }, [highlight]);
+    if (highlight && scrollTarget) scrollIntoView(ref.current);
+  }, [highlight, scrollTarget]);
   return (
     <View ref={ref} style={{ width: "100%", maxWidth: CONTENT_MAX_WIDTH, alignSelf: "center", paddingHorizontal: 8, marginBottom: gapBelow, ...(highlight ? { backgroundColor: highlight, borderRadius: 8 } : {}) }}>
       {children}
@@ -73,11 +78,58 @@ export function RowContent({ row, context, compactBottom }: { row: StreamRow; co
   const { colors } = context;
   switch (row.kind) {
     case "user":
-      return <UserMessage colors={colors} compact={context.compact} text={row.text} cardReply={row.cardReply} timestamp={row.timestamp} attachments={context.attachmentsFor(row)} actions={<MessageActions row={row} context={context} />} />;
+      return (
+        <UserMessage
+          colors={colors}
+          compact={context.compact}
+          text={row.text}
+          cardReply={row.cardReply}
+          optimisticStatus={row.optimisticStatus}
+          timestamp={row.timestamp}
+          attachments={context.attachmentsFor(row)}
+          actions={<MessageActions row={row} context={context} />}
+        />
+      );
     case "assistant":
-      return <AssistantMessage colors={colors} text={row.text} phase={row.phase} compactBottom={compactBottom} actions={row.phase === "complete" ? <MessageActions row={row} context={context} /> : null} />;
+      return (
+        <AssistantMessage
+          colors={colors}
+          rowKey={row.key}
+          text={row.text}
+          phase={row.phase}
+          compactBottom={compactBottom}
+          actions={row.phase === "complete" && (row.isLastSegment ?? true) ? <MessageActions row={row} context={context} /> : null}
+        />
+      );
+    case "genui":
+      return (
+        <View>
+          <GenUiBlock
+            colors={colors}
+            language={row.language}
+            code={row.code}
+            complete={row.complete}
+            messageComplete={row.messageComplete}
+            stateKey={`${context.agentId ?? "new"}:${row.key}`}
+            hostKey={context.hostKey}
+            agentId={context.agentId}
+            compact={context.compact}
+            platform={context.platform}
+            onSend={context.sendPrompt}
+            onQueue={context.useDraft}
+            onOpenInPaseo={context.openInPaseo}
+            canRenderAppIframe={canRenderWebIframe()}
+            mountAppIframe={mountSandboxedAppIframe}
+          />
+          {row.messageComplete && (row.isLastSegment ?? true) ? (
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 4, marginTop: 6 }}>
+              <MessageActions row={row} context={context} />
+            </View>
+          ) : null}
+        </View>
+      );
     case "thought":
-      return <ThoughtRow colors={colors} compact={context.compact} text={row.text} loading={row.loading} />;
+      return <ThoughtRow colors={colors} text={row.text} loading={row.loading} />;
     case "tool": {
       const proposalId = proposalIdOf(row);
       if (proposalId) return <ProposalCard colors={colors} compact={context.compact} proposalId={proposalId} />;
@@ -104,117 +156,304 @@ export function RowContent({ row, context, compactBottom }: { row: StreamRow; co
   }
 }
 
-function MessageActions({ row, context }: { row: Extract<StreamRow, { kind: "user" | "assistant" }>; context: RowContext }) {
+function MessageActions({ row, context }: { row: Extract<StreamRow, { kind: "user" | "assistant" | "genui" }>; context: RowContext }) {
   const { bi } = useI18n();
-  const saved = context.bookmarkedRows?.has(row.key) ?? false;
+  const bookmarkKey = row.kind === "assistant" || row.kind === "genui" ? (row.sourceRowKey ?? row.key) : row.key;
+  const saved = context.bookmarkedRows?.has(bookmarkKey) ?? false;
+  const quotableText = row.kind === "user" ? row.text : (row.sourceText ?? (row.kind === "assistant" ? row.text : row.code));
   return <>
-    {context.quoteMessage && row.text.trim() ? <MessageAction colors={context.colors} icon="Reply" label={bi("Quote in reply", "引用回复")} onPress={() => context.quoteMessage?.(row)} /> : null}
+    {context.quoteMessage && quotableText.trim() ? <MessageAction colors={context.colors} icon="Reply" label={bi("Quote in reply", "引用回复")} onPress={() => context.quoteMessage?.(row)} /> : null}
     {context.bookmarkMessage ? <MessageAction colors={context.colors} icon={saved ? "BookmarkCheck" : "Bookmark"} label={saved ? bi("Remove bookmark", "取消收藏") : bi("Save message", "收藏消息")} active={saved} onPress={() => context.bookmarkMessage?.(row, !saved)} /> : null}
   </>;
 }
 
 // ---------------------------------------------------------------- user
 
+const HOVER_LEAVE_DELAY_MS = 80;
+const USER_COLLAPSE_THRESHOLD_LINES = 9;
+const USER_COLLAPSED_LINES = 6;
 
-const UserMessage = memo(function UserMessage({ colors, compact, text, cardReply, timestamp, attachments, actions }: { colors: Colors; compact: boolean; text: string; cardReply?: string; timestamp: number; attachments: ComposerAttachment[]; actions?: ReactNode }) {
+const UserMessage = memo(function UserMessage({
+  colors,
+  compact,
+  text,
+  cardReply,
+  optimisticStatus,
+  timestamp,
+  attachments,
+  actions,
+}: {
+  colors: Colors;
+  compact: boolean;
+  text: string;
+  cardReply?: string;
+  optimisticStatus?: "sending" | "starting";
+  timestamp: number;
+  attachments: ComposerAttachment[];
+  actions?: ReactNode;
+}) {
+  const { t } = useI18n();
   const [hovered, setHovered] = useState(false);
-  const [lightbox, setLightbox] = useState<ImageAttachment | null>(null);
+  const [focusWithin, setFocusWithin] = useState(false);
   const [showOriginal, setShowOriginal] = useState(false);
+  const [expanded, setExpanded] = useState(false);
+  const [remeasuring, setRemeasuring] = useState(false);
+  const lastMeasuredWidth = useRef<number | null>(null);
   const hasText = text.trim().length > 0;
+  const displayText = cardReply && !showOriginal ? cardReply : text;
+  const canCollapse = hasText && (!cardReply || showOriginal);
+  const [exceedsThreshold, setExceedsThreshold] = useState(() => displayText.split("\n").length > USER_COLLAPSE_THRESHOLD_LINES);
+
+  useEffect(() => {
+    setExceedsThreshold(displayText.split("\n").length > USER_COLLAPSE_THRESHOLD_LINES);
+    setRemeasuring(false);
+    lastMeasuredWidth.current = null;
+  }, [displayText]);
+
+  const collapsible = canCollapse && exceedsThreshold;
+  const collapsed = collapsible && !expanded;
+  const effectivelyCollapsed = collapsed && !remeasuring;
   const images = attachments.filter((attachment): attachment is ImageAttachment => attachment.kind === "image");
   const files = attachments.filter((attachment) => attachment.kind !== "image");
-  const showTrailing = compact || !isWeb || hovered;
+  const showTrailing = compact || !isWeb || hovered || focusWithin || Boolean(optimisticStatus);
   const getText = useCallback(() => text, [text]);
+  const tokens = nativeTokens(colors);
+  const bubbleMaxWidth = !compact && isWeb ? ("max(60%, min(100%, 360px))" as unknown as number) : "85%";
+
+  const onMeasureTextLayout = (event: { nativeEvent: { lines: unknown[] } }) => {
+    if (!canCollapse) return;
+    if (effectivelyCollapsed) return;
+    const over = event.nativeEvent.lines.length > USER_COLLAPSE_THRESHOLD_LINES;
+    setExceedsThreshold(over);
+    if (remeasuring) setRemeasuring(false);
+  };
+
+  const onMeasureBoxLayout = (event: LayoutChangeEvent) => {
+    if (!isWeb || !canCollapse) return;
+    const width = Math.round(event.nativeEvent.layout.width);
+    const height = event.nativeEvent.layout.height;
+    const prevWidth = lastMeasuredWidth.current;
+    if (width > 0 && prevWidth !== null && width !== prevWidth) {
+      lastMeasuredWidth.current = width;
+      // 容器宽度变化（如窗口拉宽/缩放）且当前处于折叠态时，触发一次全量重测以清除不再超阈值的折叠按钮。
+      if (collapsed && !remeasuring) {
+        setRemeasuring(true);
+        return;
+      }
+    } else if (width > 0 && prevWidth === null) {
+      lastMeasuredWidth.current = width;
+    }
+    if (effectivelyCollapsed) return;
+    const thresholdHeight = contentLine() * USER_COLLAPSE_THRESHOLD_LINES + 4;
+    const over = height > thresholdHeight;
+    setExceedsThreshold(over);
+    if (remeasuring) setRemeasuring(false);
+  };
+  const toggleCollapse = () => {
+    if (!collapsible) return;
+    if (isWeb && hasWebTextSelection()) return;
+    setExpanded((value) => !value);
+  };
+
+  const statusText = optimisticStatus === "starting" ? t("chat.starting") : optimisticStatus === "sending" ? t("chat.sending") : null;
+
   return (
     <View style={{ flexDirection: "row", justifyContent: "flex-end", ...(isWeb ? ({ userSelect: "text" } as object) : {}) }}>
-      {/* On web a Pressable tracks hover for the timestamp row; phones always show it. */}
-      <HoverArea onHover={setHovered} style={{ alignItems: "flex-end", maxWidth: "100%", cursor: "auto" }}>
-        <View
-          style={{
-            backgroundColor: nativeTokens(colors).surface3,
-            borderRadius: 16,
-            borderTopRightRadius: 2,
-            paddingHorizontal: 16,
-            paddingVertical: 16,
-            minWidth: 0,
-            flexShrink: 1,
-          }}
-        >
-          {images.length > 0 ? (
-            <View style={{ flexDirection: "row", gap: 8, flexWrap: "wrap", marginBottom: hasText || files.length > 0 ? 8 : 0 }}>
-              {images.map((image) => (
-                <Pressable key={image.id} accessibilityRole="button" accessibilityLabel="Open image" onPress={() => setLightbox(image)}>
-                  <AttachmentPill colors={colors} attachment={image} />
-                </Pressable>
-              ))}
+      <HoverArea onHover={setHovered} onFocusWithin={setFocusWithin} style={{ alignItems: "flex-end", maxWidth: bubbleMaxWidth, cursor: "auto" }}>
+        {images.length > 0 || files.length > 0 ? (
+          <View style={{ alignItems: "flex-end", gap: 6, marginBottom: hasText || cardReply ? 6 : 0, maxWidth: "100%" }}>
+            {images.length > 0 ? (
+              <View style={{ flexDirection: "row", justifyContent: "flex-end", gap: 8, flexWrap: "wrap" }}>
+                {/* AttachmentPill 内部已自带单层 Pressable 与图片预览 Lightbox，严禁外层再嵌套 Pressable。 */}
+                {images.map((image) => (
+                  <AttachmentPill key={image.id} colors={colors} attachment={image} />
+                ))}
+              </View>
+            ) : null}
+            {files.length > 0 ? (
+              <View style={{ flexDirection: "row", justifyContent: "flex-end", gap: 8, flexWrap: "wrap" }}>
+                {files.map((file) => (
+                  <AttachmentPill key={file.id} colors={colors} attachment={file} />
+                ))}
+              </View>
+            ) : null}
+          </View>
+        ) : null}
+
+        {hasText || cardReply ? (
+          <View
+            style={{
+              backgroundColor: tokens.surface3,
+              borderRadius: 16,
+              borderTopRightRadius: 4,
+              paddingHorizontal: 14,
+              paddingVertical: 10,
+              minWidth: 0,
+              maxWidth: "100%",
+              flexShrink: 1,
+              overflow: "hidden",
+            }}
+          >
+            <View style={{ position: "relative" }} onLayout={onMeasureBoxLayout}>
+              <Pressable disabled={!collapsible} onPress={toggleCollapse} style={isWeb ? ({ cursor: collapsible ? "pointer" : "text" } as object) : undefined}>
+                <Text
+                  selectable
+                  numberOfLines={effectivelyCollapsed ? USER_COLLAPSED_LINES : undefined}
+                  onTextLayout={onMeasureTextLayout}
+                  style={{
+                    color: colors.foreground,
+                    fontSize: content(),
+                    lineHeight: contentLine(),
+                    ...(isWeb ? ({ overflowWrap: "anywhere" } as object) : {}),
+                  }}
+                >
+                  {displayText}
+                </Text>
+              </Pressable>
+              {effectivelyCollapsed ? (
+                <View
+                  pointerEvents="none"
+                  style={{
+                    position: "absolute",
+                    left: 0,
+                    right: 0,
+                    bottom: 0,
+                    height: 28,
+                    ...(isWeb
+                      ? ({ backgroundImage: `linear-gradient(to bottom, transparent, ${tokens.surface3})` } as object)
+                      : { backgroundColor: tokens.surface3, opacity: 0.72 }),
+                  }}
+                />
+              ) : null}
             </View>
-          ) : null}
-          {files.length > 0 ? (
-            <View style={{ flexDirection: "row", gap: 8, flexWrap: "wrap", marginBottom: hasText ? 8 : 0 }}>
-              {files.map((file) => (
-                <AttachmentPill key={file.id} colors={colors} attachment={file} />
-              ))}
-            </View>
-          ) : null}
-          {hasText ? (
-            <Text selectable style={{ color: colors.foreground, fontSize: content(), lineHeight: contentLine(), ...(isWeb ? ({ overflowWrap: "anywhere" } as object) : {}) }}>
-              {cardReply && !showOriginal ? cardReply : text}
+            {collapsible ? (
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel={expanded ? t("chat.collapseMessage") : t("chat.expandMessage")}
+                accessibilityState={{ expanded }}
+                onPress={toggleCollapse}
+                style={{ alignSelf: "flex-start", flexDirection: "row", alignItems: "center", gap: 4, paddingTop: 6 }}
+              >
+                <Icon name={expanded ? "ChevronUp" : "ChevronDown"} size={13} color={colors.foregroundMuted} />
+                <Text style={{ color: colors.foregroundMuted, fontSize: ui(12), fontWeight: "500" }}>
+                  {expanded ? t("chat.collapseMessage") : t("chat.expandMessage")}
+                </Text>
+              </Pressable>
+            ) : null}
+            {cardReply ? (
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel={showOriginal ? "Show readable answer" : "Show original response"}
+                accessibilityState={{ expanded: showOriginal }}
+                aria-expanded={showOriginal}
+                onPress={() => setShowOriginal((value) => !value)}
+                style={{ alignSelf: "flex-start", flexDirection: "row", alignItems: "center", gap: 5, paddingTop: 10, minHeight: 32 }}
+              >
+                <Icon name={showOriginal ? "ChevronUp" : "Code"} size={13} color={colors.foregroundMuted} />
+                <Text style={{ color: colors.foregroundMuted, fontSize: ui(12) }}>
+                  {showOriginal ? "Show readable answer" : "Show original response"}
+                </Text>
+              </Pressable>
+            ) : null}
+          </View>
+        ) : null}
+
+        {hasText || actions || statusText ? (
+          // 用 paddingTop 桥接气泡与操作栏，避免热区断层；不切换 pointerEvents 彻底杜绝闪烁死循环。
+          <View
+            style={{
+              alignSelf: "flex-end",
+              flexDirection: "row",
+              alignItems: "center",
+              minHeight: 32,
+              paddingTop: 8,
+              gap: 8,
+              opacity: showTrailing ? 1 : 0,
+            }}
+          >
+            <Text style={{ color: colors.foregroundMuted, fontSize: METADATA_SIZE }}>
+              {statusText ?? formatMessageTimestamp(new Date(timestamp))}
             </Text>
-          ) : null}
-          {cardReply ? <Pressable accessibilityRole="button" accessibilityLabel={showOriginal ? "Show readable answer" : "Show original response"} accessibilityState={{ expanded: showOriginal }} aria-expanded={showOriginal} onPress={() => setShowOriginal((value) => !value)} style={{ alignSelf: "flex-start", flexDirection: "row", alignItems: "center", gap: 5, paddingTop: 12, minHeight: 36 }}><Icon name={showOriginal ? "ChevronUp" : "Code"} size={13} color={colors.foregroundMuted} /><Text style={{ color: colors.foregroundMuted, fontSize: ui(12) }}>{showOriginal ? "Show readable answer" : "Show original response"}</Text></Pressable> : null}
-        </View>
-        {hasText || actions ? (
-          <View pointerEvents={showTrailing ? "auto" : "none"} style={{ alignSelf: "flex-end", flexDirection: "row", alignItems: "center", height: 24, gap: 8, marginTop: 8, opacity: showTrailing ? 1 : 0 }}>
-            <Text style={{ color: colors.foregroundMuted, fontSize: METADATA_SIZE }}>{formatMessageTimestamp(new Date(timestamp))}</Text>
-            {hasText ? <CopyButton colors={colors} getContent={getText} label="Copy message" style={{ alignSelf: "center", marginRight: -4 }} /> : null}
-            {actions}
+            {!optimisticStatus && hasText ? <CopyButton colors={colors} getContent={getText} label={t("chat.copyMessage")} style={{ alignSelf: "center", marginRight: -4 }} /> : null}
+            {!optimisticStatus ? actions : null}
           </View>
         ) : null}
       </HoverArea>
-      {lightbox ? <Lightbox colors={colors} image={lightbox} onClose={() => setLightbox(null)} /> : null}
     </View>
   );
 });
 
-function HoverArea({ onHover, style, children }: { onHover(hovered: boolean): void; style: object; children: ReactNode }) {
+/** Web 端使用原生 View 指针事件（80ms 离开缓冲）与独立的键盘焦点态，彻底消除 hover/focus 互相踩踏与闪烁。 */
+function HoverArea({
+  onHover,
+  onFocusWithin,
+  style,
+  children,
+}: {
+  onHover(hovered: boolean): void;
+  onFocusWithin(focused: boolean): void;
+  style: object;
+  children: ReactNode;
+}) {
+  const leaveTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const blurTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  useEffect(
+    () => () => {
+      clearTimeout(leaveTimer.current ?? undefined);
+      clearTimeout(blurTimer.current ?? undefined);
+    },
+    [],
+  );
+
   if (!isWeb) return <View style={style}>{children}</View>;
+
+  const pointerEnter = () => {
+    clearTimeout(leaveTimer.current ?? undefined);
+    leaveTimer.current = null;
+    onHover(true);
+  };
+  const pointerLeave = () => {
+    clearTimeout(leaveTimer.current ?? undefined);
+    leaveTimer.current = setTimeout(() => {
+      leaveTimer.current = null;
+      onHover(false);
+    }, HOVER_LEAVE_DELAY_MS);
+  };
+  const focusIn = () => {
+    clearTimeout(blurTimer.current ?? undefined);
+    blurTimer.current = null;
+    onFocusWithin(true);
+  };
+  const focusOut = () => {
+    clearTimeout(blurTimer.current ?? undefined);
+    blurTimer.current = setTimeout(() => {
+      blurTimer.current = null;
+      onFocusWithin(false);
+    }, 0);
+  };
+
   return (
-    <Pressable onHoverIn={() => onHover(true)} onHoverOut={() => onHover(false)} onFocus={() => onHover(true)} onBlur={() => onHover(false)} style={style}>
+    <View
+      onPointerEnter={pointerEnter}
+      onPointerLeave={pointerLeave}
+      {...({ onFocus: focusIn, onBlur: focusOut } as object)}
+      style={style}
+    >
       {children}
-    </Pressable>
+    </View>
   );
 }
-
-/** Paseo's AttachmentLightbox, as the SDK's sheet: the image at its own aspect ratio. */
-function Lightbox({ colors, image, onClose }: { colors: Colors; image: ImageAttachment; onClose(): void }) {
-  const uri = `data:${image.mimeType};base64,${image.data}`;
-  const [ratio, setRatio] = useState<number | null>(null);
-  useEffect(() => {
-    Image.getSize(
-      uri,
-      (width, height) => height > 0 && setRatio(width / height),
-      () => setRatio(null),
-    );
-  }, [uri]);
-  return (
-    <Modal title={image.name} open onOpenChange={(open) => !open && onClose()}>
-      <Modal.Content contentContainerStyle={{ padding: 0, gap: 0 }}>
-        <View style={{ backgroundColor: colors.surface0, alignItems: "center", justifyContent: "center" }}>
-          <Image accessibilityLabel={image.name} source={{ uri }} resizeMode="contain" style={ratio ? { width: "100%", aspectRatio: ratio, maxHeight: 720 } : { width: "100%", height: 360 }} />
-        </View>
-      </Modal.Content>
-    </Modal>
-  );
-}
-
 // ---------------------------------------------------------------- assistant
 
-const AssistantMessage = memo(function AssistantMessage({ colors, text, phase, compactBottom, actions }: { colors: Colors; text: string; phase: "streaming" | "complete"; compactBottom: boolean; actions?: ReactNode }) {
+const AssistantMessage = memo(function AssistantMessage({ colors, rowKey, text, phase, compactBottom, actions }: { colors: Colors; rowKey: string; text: string; phase: "streaming" | "complete"; compactBottom: boolean; actions?: ReactNode }) {
   const capped = useMemo(() => capMessageForRender(text), [text]);
   const revealed = useRevealedText(capped.text, phase);
   const bytes = useMemo(() => (capped.capped && phase === "complete" ? utf8ByteLength(text) : null), [capped.capped, phase, text]);
   return (
-    <View style={{ paddingTop: 12, paddingBottom: compactBottom ? 0 : 12, ...(isWeb ? ({ userSelect: "text" } as object) : {}) }}>
+    <View
+      {...(isWeb ? ({ dataSet: { pbotAssistant: rowKey } } as object) : {})}
+      style={{ paddingTop: 12, paddingBottom: compactBottom ? 0 : 12, ...(isWeb ? ({ userSelect: "text" } as object) : {}) }}
+    >
       <Markdown colors={colors} text={revealed} streaming={phase === "streaming"} />
       {bytes !== null ? <Text style={{ marginTop: 12, fontSize: ui(14), fontStyle: "italic", color: colors.foregroundMuted }}>This message was capped ({bytes} bytes).</Text> : null}
       {actions ? <View style={{ flexDirection: "row", alignItems: "center", gap: 4, marginTop: 6 }}>{actions}</View> : null}
@@ -290,29 +529,140 @@ const ToolCallRow = memo(function ToolCallRow({ colors, compact, cwd, name, stat
 });
 
 function ToolActivityGroup({ row, context }: { row: Extract<StreamRow, { kind: "tool-group" }>; context: RowContext }) {
+  const { t, bi } = useI18n();
   const [expanded, setExpanded] = useState(false);
+  const [hovered, setHovered] = useState(false);
   const { colors } = context;
-  const labels = [...new Set(row.tools.map((tool) => buildToolCallPresentation({ ...tool, cwd: context.cwd }).displayName))].slice(0, 3);
+  const steps = row.steps ?? row.tools;
+  const labels = useMemo(() => {
+    const seen = new Set<string>();
+    const tags: string[] = [];
+    for (const step of steps) {
+      const tag =
+        step.kind === "thought"
+          ? t("chat.thinking")
+          : step.kind === "todo"
+            ? bi("Tasks", "任务")
+            : buildToolCallPresentation({ ...step, cwd: context.cwd }).displayName;
+      if (tag && !seen.has(tag)) {
+        seen.add(tag);
+        tags.push(tag);
+      }
+      if (tags.length >= 4) break;
+    }
+    return tags;
+  }, [steps, context.cwd, t, bi]);
+  const summary = t("chat.completedSteps", { count: steps.length });
   return (
     <View style={{ paddingVertical: 4, gap: expanded ? 6 : 0 }}>
-      <Pressable accessibilityRole="button" accessibilityLabel={`${row.tools.length} completed steps: ${labels.join(", ")}`} accessibilityState={{ expanded }} onPress={() => setExpanded((value) => !value)} style={{ flexDirection: "row", alignItems: "center", gap: 8, minHeight: 36 }}>
+      <Pressable
+        accessibilityRole="button"
+        accessibilityLabel={`${summary}${labels.length ? `: ${labels.join(", ")}` : ""}`}
+        accessibilityState={{ expanded }}
+        onPress={() => setExpanded((value) => !value)}
+        onHoverIn={() => setHovered(true)}
+        onHoverOut={() => setHovered(false)}
+        style={{
+          flexDirection: "row",
+          alignItems: "center",
+          gap: 8,
+          minHeight: 34,
+          opacity: expanded || hovered ? 1 : 0.62,
+        }}
+      >
         <Icon name={expanded ? "ChevronDown" : "ChevronRight"} size={14} color={colors.foregroundMuted} />
-        <Icon name="ListChecks" size={15} color={colors.foregroundMuted} />
-        <Text style={{ fontSize: ui(13), color: colors.foregroundMuted }}>{row.tools.length} completed steps</Text>
-        <Text numberOfLines={1} style={{ flex: 1, fontSize: ui(12), color: colors.foregroundMuted }}>{labels.join(" · ")}</Text>
+        <Icon name="ListChecks" size={14} color={colors.foregroundMuted} />
+        <Text style={{ fontSize: ui(13), color: expanded || hovered ? colors.foreground : colors.foregroundMuted }}>{summary}</Text>
+        {labels.length > 0 ? (
+          <Text numberOfLines={1} style={{ flex: 1, fontSize: ui(12), color: colors.foregroundMuted }}>
+            · {labels.join(" · ")}
+          </Text>
+        ) : null}
       </Pressable>
-      {expanded ? <View style={{ marginLeft: 7, paddingLeft: 16, borderLeftWidth: 1, borderLeftColor: colors.border }}>{row.tools.map((tool) => <RowContent key={tool.key} row={tool} context={context} compactBottom={false} />)}</View> : null}
+      {expanded ? (
+        <View style={{ marginLeft: 7, paddingLeft: 16, borderLeftWidth: 1, borderLeftColor: colors.border }}>
+          {steps.map((step) => (
+            <RowContent key={step.key} row={step} context={context} compactBottom={false} />
+          ))}
+        </View>
+      ) : null}
     </View>
   );
 }
 
-/** Reasoning renders as Paseo's "Thinking" tool call, paced like assistant text. */
-const ThoughtRow = memo(function ThoughtRow({ colors, compact, text, loading }: { colors: Colors; compact: boolean; text: string; loading: boolean }) {
+/** 专用轻量化思维链折叠行：Brain 图标 + 柔和降噪 + 展开后 1px 左侧导轨。 */
+const ThoughtRow = memo(function ThoughtRow({ colors, text, loading }: { colors: Colors; text: string; loading: boolean }) {
+  const { t } = useI18n();
+  const [expanded, setExpanded] = useState(false);
+  const [hovered, setHovered] = useState(false);
   const revealed = useRevealedText(text, loading ? "streaming" : "complete");
-  const detail = useMemo<ToolCallDetail>(() => ({ type: "unknown", input: revealed, output: null }), [revealed]);
-  return <ToolCallRow colors={colors} compact={compact} name="thinking" status={loading ? "running" : "completed"} error={null} detail={detail} />;
-});
+  const hasBody = revealed.trim().length > 0;
+  const label = t("chat.thinking");
+  const shimmer = useShimmer(loading, shimmerDuration(label));
+  const active = loading || expanded || hovered;
+  const paragraphs = useMemo(() => (expanded ? revealed.trim().split(/\n{2,}/) : []), [expanded, revealed]);
 
+  return (
+    <View style={{ paddingVertical: 2 }}>
+      <Pressable
+        accessibilityRole={hasBody ? "button" : undefined}
+        accessibilityLabel={label}
+        accessibilityState={hasBody ? { expanded } : undefined}
+        disabled={!hasBody}
+        onPress={() => hasBody && setExpanded((value) => !value)}
+        onHoverIn={() => setHovered(true)}
+        onHoverOut={() => setHovered(false)}
+        style={{
+          flexDirection: "row",
+          alignItems: "center",
+          gap: 7,
+          minHeight: 28,
+          paddingVertical: 3,
+          opacity: active ? 1 : 0.62,
+        }}
+      >
+        <Icon name="Brain" size={13} color={active ? colors.foreground : colors.foregroundMuted} />
+        <Animated.Text
+          numberOfLines={1}
+          {...shimmer.textProps}
+          style={[{ fontSize: ui(13), color: active ? colors.foreground : colors.foregroundMuted }, shimmer.style]}
+        >
+          {label}
+        </Animated.Text>
+        {hasBody ? <Icon name={expanded ? "ChevronDown" : "ChevronRight"} size={12} color={colors.foregroundMuted} /> : null}
+      </Pressable>
+      {expanded && hasBody ? (
+        <View
+          style={{
+            marginLeft: 6,
+            marginTop: 4,
+            marginBottom: 6,
+            paddingLeft: 12,
+            borderLeftWidth: 1,
+            borderLeftColor: colors.border,
+            gap: 8,
+            ...(isWeb ? ({ userSelect: "text" } as object) : {}),
+          }}
+        >
+          {paragraphs.map((para, index) => (
+            <Text
+              key={index}
+              selectable
+              style={{
+                fontSize: ui(13),
+                lineHeight: Math.round(ui(13) * 1.55),
+                color: colors.foregroundMuted,
+                ...(isWeb ? ({ overflowWrap: "anywhere" } as object) : {}),
+              }}
+            >
+              {para}
+            </Text>
+          ))}
+        </View>
+      ) : null}
+    </View>
+  );
+});
 // ---------------------------------------------------------------- tasks
 
 const ACTIVITY_ICONS: Record<TaskActivity["type"], string> = { created: "SquareCheck", added: "Plus", started: "CircleDot", completed: "Check" };
@@ -475,15 +825,54 @@ export const CompletedTurnFooter = memo(function CompletedTurnFooter({ colors, f
   );
 });
 
-/** turn-footer.tsx WorkingIndicator: a 14pt loader and the live elapsed time of the running turn. */
-export function WorkingIndicator({ colors, startedAt }: { colors: Colors; startedAt: string | null | undefined }) {
+/** 柔和圆点脉冲加载指示器，尊重系统减弱动效偏好，可选展示轻量启动态文案与耗时。 */
+export function WorkingIndicator({ colors, startedAt, label }: { colors: Colors; startedAt?: string | null; label?: string }) {
   const started = startedAt ? Date.parse(startedAt) : NaN;
+  const reduced = typeof prefersReducedMotion === "function" && prefersReducedMotion();
+  const dot0 = useRef(new Animated.Value(0.35)).current;
+  const dot1 = useRef(new Animated.Value(0.35)).current;
+  const dot2 = useRef(new Animated.Value(0.35)).current;
+  const dots = [dot0, dot1, dot2];
+
+  useEffect(() => {
+    if (reduced) {
+      for (const dot of dots) dot.setValue(0.65);
+      return;
+    }
+    const pulse = (dot: Animated.Value, delay: number) =>
+      Animated.loop(
+        Animated.sequence([
+          Animated.delay(delay),
+          Animated.timing(dot, { toValue: 1, duration: 360, easing: Easing.inOut(Easing.ease), useNativeDriver: !isWeb }),
+          Animated.timing(dot, { toValue: 0.3, duration: 360, easing: Easing.inOut(Easing.ease), useNativeDriver: !isWeb }),
+          Animated.delay(Math.max(0, 320 - delay)),
+        ]),
+      );
+    const loops = [pulse(dot0, 0), pulse(dot1, 140), pulse(dot2, 280)];
+    for (const loop of loops) loop.start();
+    return () => {
+      for (const loop of loops) loop.stop();
+    };
+  }, [reduced, dot0, dot1, dot2]);
+
   return (
     <TurnFooterRow>
-      <View style={{ height: 24, flexDirection: "row", alignItems: "center", justifyContent: "flex-start", gap: 12 }}>
-        <View style={{ marginLeft: -2 }}>
-          <Spinner color={colors.foreground} size={14} />
+      <View style={{ height: 24, flexDirection: "row", alignItems: "center", justifyContent: "flex-start", gap: 10 }}>
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
+          {dots.map((dot, index) => (
+            <Animated.View
+              key={index}
+              style={{
+                width: 5,
+                height: 5,
+                borderRadius: 2.5,
+                backgroundColor: colors.foregroundMuted,
+                opacity: dot,
+              }}
+            />
+          ))}
         </View>
+        {label ? <Text style={{ color: colors.foregroundMuted, fontSize: METADATA_SIZE }}>{label}</Text> : null}
         {Number.isFinite(started) ? <LiveElapsed colors={colors} startedAt={started} /> : null}
       </View>
     </TurnFooterRow>

@@ -202,6 +202,32 @@ const HISTORY_PER_BOT = 20;
 /** Edits closer together than this undo as one step. */
 const HISTORY_COALESCE_MS = 60_000;
 
+/** 会话流排版密度偏好。 */
+export const ChatDensitySchema = z.enum(["compact", "normal", "spacious"]);
+export type ChatDensity = z.infer<typeof ChatDensitySchema>;
+
+/** 单次新会话或续聊的临时模型覆盖配置（不修改 Bot 持久化默认配置）。 */
+export interface ChatModelOverride {
+  provider?: string;
+  model?: string | null;
+  thinkingOptionId?: string | null;
+  modeId?: string | null;
+}
+
+/** 将临时会话模型覆盖应用到 Bot 副本；跨服务商时清空未显式指定的旧模型、思考强度与权限模式。 */
+export function applyModelOverride(bot: Bot, override?: ChatModelOverride | null): Bot {
+  if (!override) return bot;
+  const nextProvider = override.provider && override.provider.trim() ? override.provider.trim() : bot.provider;
+  const providerChanged = nextProvider !== bot.provider;
+  return {
+    ...bot,
+    provider: nextProvider,
+    model: override.model !== undefined ? override.model : providerChanged ? null : bot.model,
+    thinkingOptionId: override.thinkingOptionId !== undefined ? override.thinkingOptionId : providerChanged ? null : bot.thinkingOptionId,
+    modeId: override.modeId !== undefined ? override.modeId : providerChanged ? null : bot.modeId,
+  };
+}
+
 /** Bot list state that Paseo keeps per sidebar: collapsed groups, pins, manual order, display options. */
 export const BotListUiSchema = z.object({
   /** Collapsed bot groups. */
@@ -222,6 +248,10 @@ export const BotListUiSchema = z.object({
   openChatsInPaseo: z.boolean().default(false),
   /** UI language preference ("auto" follows Paseo's locale). */
   language: z.enum(["auto", "zh-CN", "en"]).default("auto"),
+  /** 会话排版密度：紧凑 / 标准 / 宽松。 */
+  density: ChatDensitySchema.default("normal"),
+  /** 是否在 Bots 会话内启用 GenUI 兼容渲染（```ui 与 ```app）。 */
+  enableGenUi: z.boolean().default(false),
 });
 export type BotListUi = z.infer<typeof BotListUiSchema>;
 
@@ -634,6 +664,67 @@ export function toolGrants(entries: readonly string[]): { kind: "mcp"; server: s
 export function defaultModelId(models: readonly { id: string; isDefault?: boolean; isSelectable?: boolean }[]): string | null {
   const selectable = models.filter((model) => model.isSelectable !== false);
   return (selectable.find((model) => model.isDefault) ?? selectable[0])?.id ?? null;
+}
+
+/** 紧凑 Provider 快照模型结构（对应 Paseo v0.16+ `providerSnapshots: "wire"`）。 */
+interface CompactProviderModel {
+  thinkingSet?: number;
+  [key: string]: unknown;
+}
+
+interface CompactThinkingSet {
+  options: readonly unknown[];
+  defaultOptionId?: string;
+}
+
+interface CompactProviderEntry {
+  provider: string;
+  models?: readonly CompactProviderModel[];
+  [key: string]: unknown;
+}
+
+export interface ProviderSnapshotLike<T extends { provider: string } = { provider: string }> {
+  entries?: readonly T[];
+  compactSnapshot?: {
+    entries: readonly CompactProviderEntry[];
+    thinkingSets: readonly CompactThinkingSet[];
+  } | null;
+  fetchedAt?: Readonly<Record<string, string>>;
+}
+
+/**
+ * 统一展开 Paseo `providers.snapshot()` 返回值：同时兼容标准 `entries` 与
+ * Paseo v0.16+ `providerSnapshots: "wire"` 模式下的 `compactSnapshot`。
+ */
+export function extractProviderEntries<T extends { provider: string }>(snapshot: ProviderSnapshotLike<T> | null | undefined): T[] {
+  if (!snapshot) return [];
+  const direct = Array.isArray(snapshot.entries) ? snapshot.entries : [];
+  if (direct.length > 0 || !snapshot.compactSnapshot) {
+    return [...direct];
+  }
+  const { entries, thinkingSets } = snapshot.compactSnapshot;
+  const freshness = snapshot.fetchedAt;
+  return entries.map((entry) => {
+    const { models, ...entryFields } = entry;
+    const fetchedAt = freshness?.[entry.provider];
+    const expandedModels = models?.map((model) => {
+      const { thinkingSet: setIndex, ...modelFields } = model;
+      if (setIndex === undefined) return { provider: entry.provider, ...modelFields };
+      const set = thinkingSets[setIndex];
+      if (!set) return { provider: entry.provider, ...modelFields };
+      return {
+        provider: entry.provider,
+        ...modelFields,
+        thinkingOptions: set.options,
+        ...(set.defaultOptionId !== undefined ? { defaultThinkingOptionId: set.defaultOptionId } : {}),
+      };
+    });
+    return {
+      ...entryFields,
+      ...(expandedModels !== undefined ? { models: expandedModels } : {}),
+      ...(fetchedAt ? { fetchedAt } : {}),
+    } as unknown as T;
+  });
 }
 
 /** Problems that block saving. `isLocalHost` is whether the bot runs on the storing host. */

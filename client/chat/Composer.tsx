@@ -12,7 +12,7 @@ import { AttachmentPill, PendingAttachmentPill } from "../AttachmentPill";
 import type { BotHost } from "../data";
 import { homeIndicatorInset } from "../keyboard";
 import { CONTENT_MAX_WIDTH, errorText, nativeTokens, placeholderColor, useHover } from "../native";
-import { newMessageId, rememberSent } from "../sent-attachments";
+import { forgetSent, newMessageId, rememberSent } from "../sent-attachments";
 import { stopAgent } from "../stop-agent";
 import { measureAnchor, useMenu, type MenuEntry } from "../ui/Menu";
 import { decodeUtf8, domNode, focusWithRetries, listenForFileDrop, listenForImagePaste, pickFileHandles, surfaceIsVisible, type FileHandle } from "../web";
@@ -55,6 +55,10 @@ import {
 } from "./composer/logic";
 import { useSendBehavior } from "./composer/storage";
 import { tooltip } from "../ui/Tooltip";
+import type { ChatModelOverride } from "../../shared/bot";
+import type { RefreshAgentResult } from "../useChat";
+import { enqueueOptimistic, optimisticChatKey, removeOptimistic } from "./optimistic";
+import { ModelPicker } from "./composer/ModelPicker";
 
 type Colors = PluginTheme["colors"];
 type Permission = PaseoAgent["pendingPermissions"][number];
@@ -73,9 +77,28 @@ interface ComposerProps {
   running: boolean;
   layout: ChatPaneProps["layout"];
   keyboardOpen: boolean;
+  /** 新建会话草稿隔离标识（chatId === null 时区分同 Bot 的不同新建页）。 */
+  draftId?: string | null;
+  /** 发送时刻该会话真实 timeline 的最大 seq，用于防历史同文误消乐观消息。 */
+  baseMaxSeq?: number;
+  /** 发送时刻该会话的 timeline epoch。 */
+  chatEpoch?: string | null;
   /** The chat's live agent snapshot: pending permissions (stop), last usage (context meter). */
   agent?: PaseoAgent | null;
   onStart(message: OutgoingMessage): Promise<void>;
+  /** 发送完成后立即触发无防抖增量同步。 */
+  onSyncNow?(): void;
+  /** 新会话（agentId === null）的临时模型覆盖。 */
+  modelOverride?: ChatModelOverride | null;
+  onModelOverrideChange?(next: ChatModelOverride | null): void;
+  /** 已有会话切换模型/思考强度后立即刷新 agent 快照。 */
+  onRefreshAgent?(): Promise<RefreshAgentResult>;
+  /** 跨服务商续聊创建成功后自动跳转到新会话。 */
+  onOpenChatInBots?(chatId: string): void;
+  /** 跨服务商续聊创建成功后交由父层做导航守卫。 */
+  onForkedChat?(sourceAgentId: string, newAgentId: string): void;
+  /** 本地提交消息成功入队时通知 ChatStream 滚底一次。 */
+  onLocalSubmit?(): void;
 }
 
 /** One composer per chat, so each chat keeps its own draft, height and queue. */
@@ -93,7 +116,7 @@ const commandCache = new Map<string, Promise<{ commands: SlashCommand[]; error: 
 // send error above a surface1 card with a borderAccent frame, radius 16; attachment tray,
 // auto-growing input, then a toolbar with "Add attachment" on the left and the context
 // meter and send/stop button on the right.
-function ChatComposer({ colors, bot, host, agentId, running, layout, keyboardOpen, agent, onStart, draftKey }: ComposerProps & { draftKey: string }) {
+function ChatComposer({ colors, bot, host, agentId, running, layout, keyboardOpen, draftId, baseMaxSeq = 0, chatEpoch = null, agent, onStart, onSyncNow, onLocalSubmit, modelOverride, onModelOverrideChange, onRefreshAgent, onOpenChatInBots, onForkedChat, draftKey }: ComposerProps & { draftKey: string }) {
   const { t, bi } = useI18n();
   const toast = useToast();
   const menu = useMenu();
@@ -308,24 +331,50 @@ function ChatComposer({ colors, bot, host, agentId, running, layout, keyboardOpe
 
   // ------------------------------------------------------------ sending
 
-  const deliver = async (message: { text: string; attachments: ComposerAttachment[] }) => {
+  const deliver = async (message: { text: string; attachments: ComposerAttachment[] }, deliverOptions?: { userInitiated?: boolean }) => {
     const typed = message.text.trim();
     // /learn only works where the plugin's tools are mounted (bots on this host).
     const outgoing = (agentId && host.isLocal ? expandLearn(typed) : null) ?? (typed || "See the attached files.");
     const messageId = newMessageId();
     const wire = toWire(message.attachments);
-    rememberSent(messageId, outgoing, message.attachments);
-    if (agentId && host.api) {
-      // `activeTurnBehavior` is forwarded to the daemon as-is (send_agent_message_request).
-      const options = {
-        messageId,
-        activeTurnBehavior: activeTurnBehaviorFor(sendBehavior),
-        ...(wire.images.length ? { images: wire.images } : {}),
-        ...(wire.attachments.length ? { attachments: wire.attachments } : {}),
-      } as PaseoAgentSendOptions;
-      await host.api.agents.ref(agentId).send(outgoing, options);
-    } else {
-      await onStart({ text: outgoing, messageId, ...wire });
+    const optKey = optimisticChatKey(host.key, bot.id, agentId, draftId);
+    const createdAt = Date.now();
+    const watermark = { epoch: agentId ? chatEpoch : null, baseMaxSeq: agentId ? baseMaxSeq : 0, createdAt };
+    rememberSent(messageId, outgoing, message.attachments, optKey, watermark);
+    // 清空输入框的同一帧同步注入乐观消息，避免等待 RPC 落盘与防抖造成发送延迟感。
+    enqueueOptimistic(optKey, {
+      messageId,
+      text: outgoing,
+      attachments: message.attachments,
+      createdAt,
+      status: agentId ? "sending" : "starting",
+      baseMaxSeq: watermark.baseMaxSeq,
+      baseEpoch: watermark.epoch,
+    });
+    if (deliverOptions?.userInitiated !== false) onLocalSubmit?.();
+    try {
+      if (agentId && host.api) {
+        // `activeTurnBehavior` is forwarded to the daemon as-is (send_agent_message_request).
+        const options = {
+          messageId,
+          activeTurnBehavior: activeTurnBehaviorFor(sendBehavior),
+          ...(wire.images.length ? { images: wire.images } : {}),
+          ...(wire.attachments.length ? { attachments: wire.attachments } : {}),
+        } as PaseoAgentSendOptions;
+        await host.api.agents.ref(agentId).send(outgoing, options);
+        onSyncNow?.();
+      } else {
+        await onStart({
+          text: outgoing,
+          messageId,
+          ...wire,
+          ...(modelOverride ? { modelOverride } : {}),
+        });
+      }
+    } catch (error) {
+      removeOptimistic(optKey, messageId);
+      forgetSent(messageId);
+      throw error;
     }
   };
 
@@ -391,7 +440,7 @@ function ChatComposer({ colors, bot, host, agentId, running, layout, keyboardOpe
     if (!next) return;
     draining.current = true;
     setDrain("sending");
-    deliver(next)
+    deliver(next, { userInitiated: false })
       .then(() => mounted.current && setDrain((current) => current === "stopped" ? current : "awaiting"))
       .catch((error: unknown) => {
         requeueFront(draftKey, next);
@@ -591,8 +640,22 @@ function ChatComposer({ colors, bot, host, agentId, running, layout, keyboardOpe
               ]}
             />
             <View style={{ flexShrink: 0, flexDirection: "row", alignItems: "flex-end", justifyContent: "space-between", marginHorizontal: -6 }}>
-              <View style={{ minWidth: 0, flexShrink: 1, flexGrow: 1, flexDirection: "row", alignItems: "flex-end" }}>
+              <View style={{ minWidth: 0, flexShrink: 1, flexGrow: 1, flexDirection: "row", alignItems: "center", gap: 6 }}>
                 <AttachButton colors={colors} anchorRef={attachRef} iconSize={buttonIconSize} disabled={!host.api || creationPending} onPress={() => void openAttachMenu()} />
+                <ModelPicker
+                  colors={colors}
+                  bot={bot}
+                  host={host}
+                  chatId={agentId}
+                  agent={agent}
+                  compact={layout.compact}
+                  disabled={creationPending}
+                  modelOverride={modelOverride}
+                  onModelOverrideChange={onModelOverrideChange}
+                  onRefreshAgent={onRefreshAgent}
+                  onOpenChatInBots={onOpenChatInBots}
+                  onForkedChat={onForkedChat}
+                />
               </View>
               <View style={{ flexShrink: 0, flexDirection: "row", alignItems: "center", gap: 4 }}>
                 {agentId ? (

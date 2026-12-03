@@ -1,8 +1,10 @@
 import type { WireAttachment } from "./attachments";
-import { BOT_LABEL, buildAgentConfig, defaultModelId, type Bot, type Library, type PluginServers } from "./bot";
+import { applyModelOverride, BOT_LABEL, buildAgentConfig, defaultModelId, extractProviderEntries, type Bot, type ChatModelOverride, type Library, type PluginServers, type ProviderSnapshotLike } from "./bot";
 
 /** Label on chats started by a routine, carrying the routine id. */
 export const ROUTINE_LABEL = "paseo-bots.routine";
+/** 跨服务商续聊（Fork）时记录来源会话 ID 的标签。 */
+export const FORKED_FROM_LABEL = "paseo-bots.forkedFrom";
 /** Longest title Paseo accepts (protocol/agent-title-limits.ts). */
 const MAX_TITLE_CHARS = 200;
 
@@ -59,7 +61,7 @@ export interface ChatApi {
     open(path: string): Promise<WorkspaceHandle>;
     create(options: { title: string; background: true; source: { kind: "directory"; path: string; projectId?: string } }): Promise<WorkspaceHandle>;
   };
-  readonly providers: { snapshot(): Promise<{ entries: { provider: string; models?: { id: string; isDefault?: boolean; isSelectable?: boolean }[] }[] }> };
+  readonly providers: { snapshot(): Promise<ProviderSnapshotLike<{ provider: string; defaultModeId?: string | null; models?: { id: string; isDefault?: boolean; isSelectable?: boolean }[] }>> };
 }
 
 /**
@@ -127,6 +129,8 @@ export interface StartChatInput {
   images?: { data: string; mimeType: string }[];
   attachments?: WireAttachment[];
   clientMessageId?: string;
+  /** 仅针对本次新会话生效的临时模型/思考强度覆盖，不修改 Bot 持久化配置。 */
+  modelOverride?: ChatModelOverride | null;
 }
 
 /**
@@ -135,11 +139,12 @@ export interface StartChatInput {
  */
 export async function startBotChat(api: ChatApi, input: StartChatInput): Promise<string> {
   const { bot } = input;
-  const model = bot.model ?? (await resolveDefaultModel(api, bot.provider));
+  const effectiveBot = applyModelOverride(bot, input.modelOverride);
+  const model = effectiveBot.model ?? (await resolveDefaultModel(api, effectiveBot.provider));
   const workspace = await ensureBotWorkspace(api, bot, input.placement);
   const agent = await workspace.agents.create({
     ...(input.agentId ? { agentId: input.agentId } : {}),
-    config: buildAgentConfig(bot, input.library, model, input.systemPrompt, input.plugin),
+    config: buildAgentConfig(effectiveBot, input.library, model, input.systemPrompt, input.plugin),
     labels: { [BOT_LABEL]: bot.id, ...input.labels },
     prompt: input.prompt,
     ...(input.title ? { title: input.title.slice(0, MAX_TITLE_CHARS) } : {}),
@@ -152,7 +157,8 @@ export async function startBotChat(api: ChatApi, input: StartChatInput): Promise
 
 async function resolveDefaultModel(api: ChatApi, provider: string): Promise<string> {
   const snapshot = await api.providers.snapshot();
-  const entry = snapshot.entries.find((candidate) => candidate.provider === provider);
+  const entries = extractProviderEntries(snapshot);
+  const entry = entries.find((candidate) => candidate.provider === provider);
   const model = defaultModelId(entry?.models ?? []);
   if (!model) throw new Error(`${provider} has no models available. Pick a model in the bot's settings.`);
   return model;

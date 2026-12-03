@@ -18,7 +18,8 @@ import { accounts, appTools, catalog, connect, disconnect, removeKey, renameAcco
 import { BotsHost } from "./server/host";
 import { registerInteractions } from "./server/interactions";
 import { registerHandoffs } from "./server/handoffs";
-import { connectSchedulerHost } from "./server/connection";
+import { connectSchedulerHost, createLocalDaemonBridge } from "./server/connection";
+import { forkChatWithModel, setChatModel, setChatThinking } from "./server/session-model";
 import { Relay } from "./server/relay";
 import { acceptProposal, dismissProposal, getProposal, prepareProposal, registerProposalNotifications } from "./server/proposals";
 import { BOT_TOOLS } from "./server/tools";
@@ -26,6 +27,9 @@ import { saveUpload } from "./server/uploads";
 import { botSettings, EMPTY_LIBRARY } from "./shared/bot";
 import { shellCommand } from "./shared/commands";
 import {
+  chatSetModelRpc,
+  chatSetThinkingRpc,
+  chatForkWithModelRpc,
   commandAllowRpc,
   commandListRpc,
   commandRemoveRpc,
@@ -96,6 +100,7 @@ export default function contribute(server: PluginServerContext) {
   const stopHandoffs = registerHandoffs(server, host);
   const stopProposalNotifications = registerProposalNotifications(server, host);
   const disconnectSchedulerHost = connectSchedulerHost(host);
+  const localDaemonBridge = createLocalDaemonBridge();
   // Bots' tools and connected apps go through this relay; it reads the saved settings on every call.
   const relay = new Relay(host, BOT_TOOLS);
   const oauth = new McpOAuth(host, () => relay.start());
@@ -111,6 +116,18 @@ export default function contribute(server: PluginServerContext) {
   server.handle(helloRpc, (_input, context) => {
     attach(context);
     return { scheduler: scheduler.running };
+  });
+  server.handle(chatSetModelRpc, (input, context) => {
+    attach(context);
+    return setChatModel(host, localDaemonBridge, input);
+  });
+  server.handle(chatSetThinkingRpc, (input, context) => {
+    attach(context);
+    return setChatThinking(host, localDaemonBridge, input);
+  });
+  server.handle(chatForkWithModelRpc, (input, context) => {
+    attach(context);
+    return forkChatWithModel(host, relay, localDaemonBridge, input);
   });
   server.handle(ensureBotHomeRpc, (input, context) => {
     attach(context);
@@ -227,5 +244,6 @@ export default function contribute(server: PluginServerContext) {
     await scheduler.stop();
     await disconnectSchedulerHost();
     relay.stop();
+    await localDaemonBridge.close();
   };
 }

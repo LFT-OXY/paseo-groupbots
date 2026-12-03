@@ -9,9 +9,17 @@ type TimelinePage = Awaited<ReturnType<AgentHandle["timeline"]["refetch"]>>;
 export type ChatEntry = TimelinePage["entries"][number];
 type Cursor = NonNullable<TimelinePage["endCursor"]>;
 
+export interface RefreshAgentResult {
+  ok: boolean;
+  agent: PaseoAgent | null;
+  error?: string;
+}
+
 export interface ChatState {
   entries: ChatEntry[];
   agent: PaseoAgent | null;
+  /** 当前 timeline 所属 epoch，用于乐观确认与附件归属跨 epoch 隔离。 */
+  epoch?: string | null;
   /** The first page hasn't arrived yet. */
   loading: boolean;
   /** The last timeline sync failed; `retry()` tries again. */
@@ -23,8 +31,11 @@ export interface ChatState {
   /** Loads the previous page of history (Paseo pages 40 projected items). */
   loadOlder(): void;
   retry(): void;
+  /** 跳过 80ms 防抖立即触发增量同步（用于发送消息后缩短回填延迟）。 */
+  syncNow?(): void;
+  /** 立即刷新当前 agent 快照并返回明确成败结果（不吞错返回旧缓存）。 */
+  refreshAgent?(): Promise<RefreshAgentResult>;
 }
-
 /** Paseo's TIMELINE_FETCH_PAGE_SIZE (timeline/timeline-fetch-policy.ts). */
 const TIMELINE_PAGE_SIZE = 40;
 
@@ -44,7 +55,8 @@ export async function fullTimeline(api: PaseoApi, agentId: string): Promise<Chat
 }
 
 const noop = () => {};
-const EMPTY: ChatState = { entries: [], agent: null, loading: false, error: null, hasOlder: false, loadingOlder: false, retrying: false, loadOlder: noop, retry: noop };
+const noopAgent = async (): Promise<RefreshAgentResult> => ({ ok: false, agent: null, error: "Chat is not active." });
+const EMPTY: ChatState = { entries: [], agent: null, epoch: null, loading: false, error: null, hasOlder: false, loadingOlder: false, retrying: false, loadOlder: noop, retry: noop, syncNow: noop, refreshAgent: noopAgent };
 
 function message(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
@@ -60,12 +72,17 @@ export function useChat(api: PaseoApi | null, agentId: string | null, restoreCar
   const restoreRef = useRef(restore);
   restoreRef.current = restore;
   const [state, setState] = useState<ChatState>(EMPTY);
-  const actions = useRef<{ loadOlder(): void; retry(): void }>({ loadOlder: noop, retry: noop });
+  const actions = useRef<{ loadOlder(): void; retry(): void; syncNow(): void; refreshAgent(): Promise<RefreshAgentResult> }>({
+    loadOlder: noop,
+    retry: noop,
+    syncNow: noop,
+    refreshAgent: noopAgent,
+  });
 
   useEffect(() => {
     if (!api || !agentId) {
       setState(EMPTY);
-      actions.current = { loadOlder: noop, retry: noop };
+      actions.current = { loadOlder: noop, retry: noop, syncNow: noop, refreshAgent: noopAgent };
       return;
     }
     setState({ ...EMPTY, loading: true });
@@ -159,9 +176,11 @@ export function useChat(api: PaseoApi | null, agentId: string | null, restoreCar
             endCursor = page.endCursor;
           } else if (page.endCursor) endCursor = page.endCursor;
           entries = reset ? page.entries : mergeEntries(entries, page.entries);
+          const currentEpoch = endCursor?.epoch ?? startCursor?.epoch ?? (typeof page.epoch === "string" ? page.epoch : null);
           setState((current) => ({
             ...current,
             entries,
+            epoch: currentEpoch,
             agent: agentFrom(page, current.agent),
             loading: false,
             error: recoveryError,
@@ -236,8 +255,29 @@ export function useChat(api: PaseoApi | null, agentId: string | null, restoreCar
       setState((current) => ({ ...current, retrying: true }));
       void sync("tail");
     };
-    actions.current = { loadOlder, retry };
-
+    const syncNow = () => {
+      if (disposed) return;
+      if (timer) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      void sync("after");
+    };
+    const refreshAgent = async (): Promise<RefreshAgentResult> => {
+      if (disposed) return { ok: false, agent: null, error: "Chat session closed." };
+      try {
+        const result = await handle.refresh();
+        if (disposed) return { ok: false, agent: null, error: "Chat session closed." };
+        if (result?.agent) {
+          setState((current) => ({ ...current, agent: result.agent }));
+          return { ok: true, agent: result.agent };
+        }
+        return { ok: false, agent: handle.current() ?? null, error: "Empty agent snapshot." };
+      } catch (error) {
+        return { ok: false, agent: handle.current() ?? null, error: message(error) };
+      }
+    };
+    actions.current = { loadOlder, retry, syncNow, refreshAgent };
     const timeline = handle.timeline.subscribe((event) => {
       const kind = (event as { event?: { type?: string } }).event?.type;
       if (kind === "replacement") void sync("tail");
@@ -265,5 +305,7 @@ export function useChat(api: PaseoApi | null, agentId: string | null, restoreCar
 
   const loadOlder = useCallback(() => actions.current.loadOlder(), []);
   const retry = useCallback(() => actions.current.retry(), []);
-  return { ...state, loadOlder, retry };
+  const syncNow = useCallback(() => actions.current.syncNow(), []);
+  const refreshAgent = useCallback(() => actions.current.refreshAgent(), []);
+  return { ...state, loadOlder, retry, syncNow, refreshAgent };
 }

@@ -429,3 +429,53 @@ export const commandRemoveRpc = defineRpc({
   input: z.object({ botId: BotId, id: z.string() }),
   output: z.object({ ok: z.boolean() }),
 });
+
+// ---------------------------------------------------------------- session model control
+
+/** 同 Provider 下原地切换已有会话的模型（可选同步更新思考强度）。 */
+export const chatSetModelRpc = defineRpc({
+  name: "bots.chat.set-model",
+  input: z.object({
+    agentId: z.string().min(1),
+    modelId: z.string().min(1).nullable(),
+    thinkingOptionId: z.string().min(1).nullable().optional(),
+  }),
+  output: z.object({
+    ok: z.literal(true),
+    notice: z.string().nullable(),
+    partialWarning: z.string().nullable().default(null),
+  }),
+});
+
+/** 同 Provider 下原地切换已有会话的思考强度。 */
+export const chatSetThinkingRpc = defineRpc({
+  name: "bots.chat.set-thinking",
+  input: z.object({
+    agentId: z.string().min(1),
+    thinkingOptionId: z.string().min(1).nullable(),
+  }),
+  output: z.object({
+    ok: z.literal(true),
+    notice: z.string().nullable(),
+  }),
+});
+
+/** 跨 Provider 携带原会话上下文在同 Bot 下创建续聊会话，原会话保留不删。 */
+export const chatForkWithModelRpc = defineRpc({
+  name: "bots.chat.fork-with-model",
+  input: z.object({
+    botId: BotId,
+    sourceAgentId: z.string().min(1),
+    provider: z.string().min(1),
+    model: z.string().min(1).nullable().default(null),
+    thinkingOptionId: z.string().min(1).nullable().default(null),
+    modeId: z.string().min(1).nullable().optional(),
+    title: z.string().max(200).optional(),
+    prompt: z.string().max(20_000).optional(),
+  }),
+  output: z.object({
+    agentId: z.string(),
+    title: z.string(),
+    itemCount: z.number().int().nonnegative(),
+  }),
+});
