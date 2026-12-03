@@ -1,0 +1,142 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Paseo 模型选择器美化 · 3 套方向对比</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script src="./data.js"></script>
+  <style>
+    .s0 { background: var(--surface0); }
+    .s1 { background: var(--surface1); }
+    .s2 { background: var(--surface2); }
+    .b-hair { border: 1px solid var(--border); }
+    .fg { color: var(--foreground); }
+    .fg-m { color: var(--foreground-muted); }
+    .fg-x { color: var(--foreground-extra-muted); }
+    .tab-active {
+      background: var(--surface1);
+      color: var(--foreground);
+      border: 1px solid var(--border-accent);
+      box-shadow: var(--inset-highlight);
+    }
+  </style>
+</head>
+<body class="h-screen flex flex-col s0 fg overflow-hidden">
+  <!-- 顶部切换栏 -->
+  <header class="h-[52px] px-4 md:px-5 border-b flex items-center justify-between gap-3 shrink-0 s1" style="border-color: var(--border);">
+    <div class="flex items-center gap-2.5 min-w-0">
+      <div class="w-6 h-6 rounded-md flex items-center justify-center b-hair s2 mono text-[11px] font-medium fg shrink-0">P</div>
+      <div class="min-w-0">
+        <div class="text-[13px] font-medium truncate">Paseo 模型选择器 · 视觉方向对比</div>
+      </div>
+    </div>
+
+    <!-- 3 套方向切换 -->
+    <nav class="p-0.5 rounded-lg s2 b-hair flex items-center gap-0.5 shrink-0" aria-label="方向选择">
+      <button data-dir="a" class="ease px-3 h-7 rounded-md text-[12px]">方向 A · 极简原生</button>
+      <button data-dir="b" class="ease px-3 h-7 rounded-md text-[12px]">方向 B · 命令面板</button>
+      <button data-dir="c" class="ease px-3 h-7 rounded-md text-[12px]">方向 C · 双轨胶囊</button>
+    </nav>
+
+    <!-- 主题切换 + 独立打开 -->
+    <div class="flex items-center gap-2 shrink-0">
+      <button id="theme-toggle" type="button" class="ease h-7 px-2.5 rounded-md b-hair s2 text-[12px] fg-m hover:text-[var(--foreground)] flex items-center gap-1.5">
+        <span id="theme-dot" class="w-2 h-2 rounded-full"></span>
+        <span id="theme-label">深色主题</span>
+      </button>
+      <a id="open-standalone" href="./dir-a.html" target="_blank" rel="noopener" class="ease h-7 px-2.5 rounded-md b-hair s1 text-[12px] fg-m hover:text-[var(--foreground)] hidden sm:inline-flex items-center gap-1">
+        <span>单独打开</span>
+        <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M7 17 17 7M9 7h8v8"/></svg>
+      </a>
+    </div>
+  </header>
+
+  <!-- 当前方向一句话摘要 -->
+  <div class="px-4 md:px-5 py-2 border-b flex flex-wrap items-center justify-between gap-2 text-[12px] shrink-0" style="border-color: var(--border); background: var(--surface0);">
+    <div class="flex items-center gap-2 min-w-0">
+      <span id="dir-tag" class="mono text-[11px] px-1.5 py-0.5 rounded b-hair s1 fg-m shrink-0"></span>
+      <span id="dir-desc" class="fg-m truncate"></span>
+    </div>
+    <span class="text-[11px] fg-x">交互提示：可点击底部触发器、搜索模型、切换思考强度、展开跨服务商测试 Fork 确认，以及操作右侧 320px 设置面板</span>
+  </div>
+
+  <!-- 小样预览容器 -->
+  <div class="flex-1 min-h-0 relative">
+    <iframe id="preview-frame" title="模型选择器方向预览" class="w-full h-full border-0 block s0"></iframe>
+  </div>
+
+  <script>
+    const D = window.PASEO_DATA;
+    D.injectSharedCss();
+
+    const DIRS = {
+      a: {
+        file: "./dir-a.html",
+        tag: "方向 A · 极简克制原生风",
+        desc: "单胶囊内 1px 竖线物理分区（模型主名 + 固定宽度思考档位）；弹层紧凑搜索 + 折叠其他服务商；最贴近 Paseo 原生习惯、RN Web 改造成本最低。",
+      },
+      b: {
+        file: "./dir-b.html",
+        tag: "方向 B · 现代命令面板风",
+        desc: "无框幽灵触发器 + 服务商字母微标；弹层搜索优先 + 横向服务商 Tab 平级切换 + 底部 5 档分段滑块；多服务商检索效率最高。",
+      },
+      c: {
+        file: "./dir-c.html",
+        tag: "方向 C · 双轨微胶囊 + 模块化配置卡",
+        desc: "底部触发器物理拆分为「模型轨 + 思考轨」，高频调思考强度一步直达；右侧设置页采用精致摘要卡 + 展开切换。",
+      },
+    };
+
+    let currentDir = "a";
+    const frame = document.getElementById("preview-frame");
+    const themeDot = document.getElementById("theme-dot");
+    const themeLabel = document.getElementById("theme-label");
+
+    function updateThemeUi(theme) {
+      const dark = theme === "dark";
+      themeDot.style.background = dark ? "#5b9cf6" : "#2563eb";
+      themeLabel.textContent = dark ? "Paseo 深色" : "Paseo 浅色";
+      try {
+        frame.contentWindow?.postMessage({ type: "paseo-theme", theme }, "*");
+      } catch (_) {}
+    }
+
+    const themeCtrl = D.initThemeSync(updateThemeUi);
+
+    function selectDir(key) {
+      currentDir = DIRS[key] ? key : "a";
+      const cfg = DIRS[currentDir];
+      const theme = themeCtrl.getTheme();
+      frame.src = `${cfg.file}?embed=1&theme=${theme}`;
+      document.getElementById("dir-tag").textContent = cfg.tag;
+      document.getElementById("dir-desc").textContent = cfg.desc;
+      document.getElementById("open-standalone").href = `${cfg.file}?theme=${theme}`;
+
+      document.querySelectorAll("nav button[data-dir]").forEach((btn) => {
+        const active = btn.dataset.dir === currentDir;
+        btn.classList.toggle("tab-active", active);
+        btn.classList.toggle("font-medium", active);
+        btn.classList.toggle("fg-m", !active);
+      });
+    }
+
+    document.querySelectorAll("nav button[data-dir]").forEach((btn) => {
+      btn.addEventListener("click", () => selectDir(btn.dataset.dir));
+    });
+
+    document.getElementById("theme-toggle").addEventListener("click", () => {
+      const next = themeCtrl.toggleTheme();
+      document.getElementById("open-standalone").href = `${DIRS[currentDir].file}?theme=${next}`;
+    });
+
+    frame.addEventListener("load", () => {
+      try {
+        frame.contentWindow?.postMessage({ type: "paseo-theme", theme: themeCtrl.getTheme() }, "*");
+      } catch (_) {}
+    });
+
+    selectDir("a");
+  </script>
+</body>
+</html>

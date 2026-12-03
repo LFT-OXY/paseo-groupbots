@@ -63,7 +63,7 @@ const GROUPS: { label: string; labelZh: string; sections: SectionEntry[] }[] = [
     labelZh: "代理配置",
     sections: [
       { id: "access", label: "Access", labelZh: "访问权限", icon: "KeyRound", rows: ["Working folder", "Paseo tools", "MCP servers", "Connected apps", "Always allowed"], rowsZh: ["工作目录", "Paseo 工具", "MCP 服务", "已连接应用", "始终允许"], keywords: "folder directory path mcp tools apps composio gmail slack grants library 目录 工具 应用" },
-      { id: "model", label: "Model", labelZh: "模型", icon: "Sparkles", rows: ["Host", "Agent profile", "Provider", "Model", "Thinking"], rowsZh: ["宿主机", "代理配置", "服务商", "模型", "思考强度"], keywords: "effort reasoning 模型 宿主 推理" },
+      { id: "model", label: "Model", labelZh: "模型", icon: "Cpu", rows: ["Host", "Agent profile", "Provider", "Model", "Thinking"], rowsZh: ["宿主机", "代理配置", "服务商", "模型", "思考强度"], keywords: "effort reasoning 模型 宿主 推理" },
       { id: "permissions", label: "Permissions", labelZh: "安全与权限", icon: "Shield", rows: ["Mode", "Contact other bots", "Allowed commands"], rowsZh: ["权限模式", "联系其他 Bot", "白名单命令"], keywords: "approval permissions ask auto bots contact delegate commands allowlist shell 审批 权限 命令" },
     ],
   },
@@ -247,7 +247,7 @@ function SectionRow({ colors, compact, entry, label, hint, onPress }: { colors: 
           {display}
         </Text>
         {hint ? (
-          <Text numberOfLines={1} style={{ fontSize: ui(12), color: colors.foregroundMuted }}>
+          <Text numberOfLines={1} style={{ fontSize: Math.max(11, ui(12)), color: colors.foregroundMuted }}>
             {hint}
           </Text>
         ) : null}

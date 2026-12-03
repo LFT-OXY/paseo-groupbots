@@ -129,6 +129,10 @@ export const EN_MESSAGES = {
   // 菜单与弹窗
   "menu.openBotSettings": "Open bot settings",
   "menu.renameBot": "Rename bot",
+  "menu.renameChat": "Rename chat",
+  "dialog.renameChat.placeholder": "Enter chat name (leave blank for default)",
+  "dialog.renameChat.reset": "Restore default name",
+  "chat.renameHint": "Rename chat",
   "menu.duplicate": "Duplicate",
   "menu.duplicating": "Duplicating...",
   "menu.saveAsPreset": "Save as preset",
@@ -514,6 +518,10 @@ export const ZH_CN_MESSAGES: Record<MessageKey, string> = {
   // 菜单与弹窗
   "menu.openBotSettings": "打开 Bot 设置",
   "menu.renameBot": "重命名 Bot",
+  "menu.renameChat": "重命名会话",
+  "dialog.renameChat.placeholder": "输入会话名称（留空恢复默认）",
+  "dialog.renameChat.reset": "恢复默认名称",
+  "chat.renameHint": "重命名会话",
   "menu.duplicate": "复制 Bot",
   "menu.duplicating": "复制中...",
   "menu.saveAsPreset": "存为预设",

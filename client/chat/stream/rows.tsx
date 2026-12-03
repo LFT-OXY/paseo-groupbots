@@ -178,6 +178,55 @@ function MessageActions({ row, context }: { row: Extract<StreamRow, { kind: "use
 const HOVER_LEAVE_DELAY_MS = 80;
 const USER_COLLAPSE_THRESHOLD_LINES = 9;
 const USER_COLLAPSED_LINES = 6;
+/** 仅在容器宽度显著增大超过该阈值（px）时才允许折叠态长消息触发全量重测，杜绝变窄或滚动条 15px 抖动引发死循环。 */
+export const USER_REMEASURE_WIDTH_INCREASE_PX = 24;
+/** 折叠态长消息宽度重测的最小冷却间隔（ms）。 */
+export const USER_REMEASURE_COOLDOWN_MS = 150;
+
+/**
+ * 决策折叠态用户消息在宽度变化时是否应触发重测：
+ * - 容器变窄（width < prevWidth）绝不触发重测（折叠消息变窄只会折成更多行，不可能低于阈值），但更新基线宽度；
+ * - 宽度增量未超过阈值（<= 24px，例如滚动条切换）不触发重测，且保持原基线宽度以便累计拉宽后生效；
+ * - 仅当宽度显著增大且处于折叠态、无进行中重测、超过冷却期时才触发重测。
+ */
+export function evaluateCollapsedWidthRemeasure(input: {
+  prevWidth: number | null;
+  width: number;
+  collapsed: boolean;
+  remeasuring: boolean;
+  lastRemeasuredAt: number;
+  now: number;
+}): { shouldRemeasure: boolean; nextWidth: number | null; nextRemeasuredAt: number; cooldownRemainingMs: number } {
+  const { prevWidth, width, collapsed, remeasuring, lastRemeasuredAt, now } = input;
+  if (width <= 0) {
+    return { shouldRemeasure: false, nextWidth: prevWidth, nextRemeasuredAt: lastRemeasuredAt, cooldownRemainingMs: 0 };
+  }
+  if (prevWidth === null) {
+    return { shouldRemeasure: false, nextWidth: width, nextRemeasuredAt: lastRemeasuredAt, cooldownRemainingMs: 0 };
+  }
+  if (width < prevWidth) {
+    return { shouldRemeasure: false, nextWidth: width, nextRemeasuredAt: lastRemeasuredAt, cooldownRemainingMs: 0 };
+  }
+  if (width <= prevWidth + USER_REMEASURE_WIDTH_INCREASE_PX) {
+    return { shouldRemeasure: false, nextWidth: prevWidth, nextRemeasuredAt: lastRemeasuredAt, cooldownRemainingMs: 0 };
+  }
+  if (!collapsed) {
+    return { shouldRemeasure: false, nextWidth: width, nextRemeasuredAt: lastRemeasuredAt, cooldownRemainingMs: 0 };
+  }
+  if (remeasuring) {
+    return { shouldRemeasure: false, nextWidth: prevWidth, nextRemeasuredAt: lastRemeasuredAt, cooldownRemainingMs: 0 };
+  }
+  const elapsed = now - lastRemeasuredAt;
+  if (elapsed < USER_REMEASURE_COOLDOWN_MS) {
+    return {
+      shouldRemeasure: false,
+      nextWidth: prevWidth,
+      nextRemeasuredAt: lastRemeasuredAt,
+      cooldownRemainingMs: USER_REMEASURE_COOLDOWN_MS - elapsed,
+    };
+  }
+  return { shouldRemeasure: true, nextWidth: width, nextRemeasuredAt: now, cooldownRemainingMs: 0 };
+}
 
 const UserMessage = memo(function UserMessage({
   colors,
@@ -205,20 +254,38 @@ const UserMessage = memo(function UserMessage({
   const [expanded, setExpanded] = useState(false);
   const [remeasuring, setRemeasuring] = useState(false);
   const lastMeasuredWidth = useRef<number | null>(null);
+  const latestObservedWidth = useRef<number | null>(null);
+  const lastRemeasuredAt = useRef<number>(0);
+  const pendingRemeasureTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const clearPendingRemeasure = useCallback(() => {
+    if (pendingRemeasureTimer.current !== null) {
+      clearTimeout(pendingRemeasureTimer.current);
+      pendingRemeasureTimer.current = null;
+    }
+  }, []);
   const hasText = text.trim().length > 0;
   const displayText = cardReply && !showOriginal ? cardReply : text;
   const canCollapse = hasText && (!cardReply || showOriginal);
   const [exceedsThreshold, setExceedsThreshold] = useState(() => displayText.split("\n").length > USER_COLLAPSE_THRESHOLD_LINES);
 
   useEffect(() => {
+    clearPendingRemeasure();
     setExceedsThreshold(displayText.split("\n").length > USER_COLLAPSE_THRESHOLD_LINES);
     setRemeasuring(false);
     lastMeasuredWidth.current = null;
-  }, [displayText]);
+    latestObservedWidth.current = null;
+    lastRemeasuredAt.current = 0;
+  }, [displayText, clearPendingRemeasure]);
+
+  useEffect(() => clearPendingRemeasure, [clearPendingRemeasure]);
 
   const collapsible = canCollapse && exceedsThreshold;
   const collapsed = collapsible && !expanded;
   const effectivelyCollapsed = collapsed && !remeasuring;
+  const collapsedRef = useRef(collapsed);
+  collapsedRef.current = collapsed;
+  const remeasuringRef = useRef(remeasuring);
+  remeasuringRef.current = remeasuring;
   const images = attachments.filter((attachment): attachment is ImageAttachment => attachment.kind === "image");
   const files = attachments.filter((attachment) => attachment.kind !== "image");
   const showTrailing = compact || !isWeb || hovered || focusWithin || Boolean(optimisticStatus);
@@ -238,16 +305,54 @@ const UserMessage = memo(function UserMessage({
     if (!isWeb || !canCollapse) return;
     const width = Math.round(event.nativeEvent.layout.width);
     const height = event.nativeEvent.layout.height;
+    const prevObserved = latestObservedWidth.current;
+    if (width > 0) {
+      latestObservedWidth.current = width;
+    }
     const prevWidth = lastMeasuredWidth.current;
-    if (width > 0 && prevWidth !== null && width !== prevWidth) {
+    // 只要相对最近一次实际布局宽度（或基线宽度）发生变窄：
+    // 立即取消任何挂起的拉宽补测，同步基线宽度为当前较窄宽度，绝不允许本次缩窄事件触发或重新排队可见全文重测。
+    const isNarrowing = width > 0 && ((prevObserved !== null && width < prevObserved) || (prevWidth !== null && width < prevWidth));
+    if (isNarrowing) {
+      clearPendingRemeasure();
       lastMeasuredWidth.current = width;
-      // 容器宽度变化（如窗口拉宽/缩放）且当前处于折叠态时，触发一次全量重测以清除不再超阈值的折叠按钮。
-      if (collapsed && !remeasuring) {
-        setRemeasuring(true);
-        return;
+      if (effectivelyCollapsed) return;
+      const thresholdHeight = contentLine() * USER_COLLAPSE_THRESHOLD_LINES + 4;
+      const over = height > thresholdHeight;
+      setExceedsThreshold(over);
+      if (remeasuring) setRemeasuring(false);
+      return;
+    }
+    const decision = evaluateCollapsedWidthRemeasure({
+      prevWidth,
+      width,
+      collapsed,
+      remeasuring,
+      lastRemeasuredAt: lastRemeasuredAt.current,
+      now: Date.now(),
+    });
+    lastMeasuredWidth.current = decision.nextWidth;
+    lastRemeasuredAt.current = decision.nextRemeasuredAt;
+    if (decision.shouldRemeasure) {
+      clearPendingRemeasure();
+      setRemeasuring(true);
+      return;
+    }
+    // 若显著拉宽命中冷却期，安排冷却到期后按最新实际宽度重新判断，既避免快速拖拽停止后一直折叠，也不在缩窄回退时误展开。
+    if (decision.cooldownRemainingMs > 0) {
+      if (pendingRemeasureTimer.current === null) {
+        pendingRemeasureTimer.current = setTimeout(() => {
+          pendingRemeasureTimer.current = null;
+          const currentWidth = latestObservedWidth.current;
+          if (currentWidth === null || !collapsedRef.current || remeasuringRef.current) return;
+          const baseWidth = lastMeasuredWidth.current;
+          if (baseWidth !== null && currentWidth <= baseWidth + USER_REMEASURE_WIDTH_INCREASE_PX) return;
+          lastMeasuredWidth.current = currentWidth;
+          lastRemeasuredAt.current = Date.now();
+          setRemeasuring(true);
+        }, decision.cooldownRemainingMs);
       }
-    } else if (width > 0 && prevWidth === null) {
-      lastMeasuredWidth.current = width;
+      return;
     }
     if (effectivelyCollapsed) return;
     const thresholdHeight = contentLine() * USER_COLLAPSE_THRESHOLD_LINES + 4;

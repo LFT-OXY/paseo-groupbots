@@ -170,6 +170,7 @@ interface WebListNode {
   scrollHeight: number;
   clientHeight?: number;
   firstElementChild: unknown;
+  setAttribute?(name: string, value: string): void;
   getBoundingClientRect?(): { top: number };
   querySelectorAll?(selector: string): ArrayLike<{
     getAttribute?(name: string): string | null;
@@ -239,13 +240,48 @@ export function watchWebListSize(list: WebList, changed: () => void): () => void
   if (!web || !list) return () => {};
   const node = list.getScrollableNode() as WebListNode | null;
   if (!node) return () => {};
+  // 为 Web 聊天流滚动容器注入 scrollbar-gutter: stable，消除滚动条出现/消失引起的 clientWidth 跳变。
+  ensureChatStreamScrollbarStyle();
+  node.setAttribute?.("data-pb-chat-stream", "true");
+  let lastScrollHeight = typeof node.scrollHeight === "number" ? node.scrollHeight : null;
+  let lastClientHeight = typeof node.clientHeight === "number" ? node.clientHeight : null;
   changed();
   if (!ResizeObserverCtor) return () => {};
   let disposed = false;
-  const observer = new ResizeObserverCtor(() => { if (!disposed) changed(); });
+  let rafId: number | null = null;
+  const runIfChanged = () => {
+    rafId = null;
+    if (disposed) return;
+    const nextScrollHeight = typeof node.scrollHeight === "number" ? node.scrollHeight : null;
+    const nextClientHeight = typeof node.clientHeight === "number" ? node.clientHeight : null;
+    const hasMetrics = nextScrollHeight !== null || nextClientHeight !== null;
+    if (hasMetrics && nextScrollHeight === lastScrollHeight && nextClientHeight === lastClientHeight) {
+      return;
+    }
+    lastScrollHeight = nextScrollHeight;
+    lastClientHeight = nextClientHeight;
+    changed();
+  };
+  const schedule = () => {
+    if (disposed) return;
+    if (typeof requestAnimationFrame === "function") {
+      if (rafId !== null) return;
+      rafId = requestAnimationFrame(runIfChanged);
+      return;
+    }
+    runIfChanged();
+  };
+  const observer = new ResizeObserverCtor(schedule);
   observer.observe(node);
   if (node.firstElementChild) observer.observe(node.firstElementChild);
-  return () => { disposed = true; observer.disconnect(); };
+  return () => {
+    disposed = true;
+    if (rafId !== null && typeof cancelAnimationFrame === "function") {
+      cancelAnimationFrame(rafId);
+      rafId = null;
+    }
+    observer.disconnect();
+  };
 }
 
 interface SidebarNode extends SurfaceElement {
@@ -780,12 +816,21 @@ export function ensureStyle(id: string, css: string): void {
 }
 
 const COMPOSER_SCROLLBAR_STYLE_ID = "paseo-bots-composer-scrollbar";
+const CHAT_STREAM_SCROLLBAR_STYLE_ID = "paseo-bots-chat-stream-scrollbar";
 
 /** 固定 Web 输入框的滚动条槽位，避免临界高度切换滚动条导致 clientWidth 跳变抽搐。 */
 export function ensureComposerScrollbarStyle(): void {
   ensureStyle(
     COMPOSER_SCROLLBAR_STYLE_ID,
     'textarea[data-pb-composer-input="true"] { scrollbar-gutter: stable; overflow-y: auto; }',
+  );
+}
+
+/** 固定 Web 聊天流滚动容器的滚动条槽位，避免流式输出临界高度切换滚动条导致宽度抖动。 */
+export function ensureChatStreamScrollbarStyle(): void {
+  ensureStyle(
+    CHAT_STREAM_SCROLLBAR_STYLE_ID,
+    '[data-pb-chat-stream="true"] { scrollbar-gutter: stable; }',
   );
 }
 

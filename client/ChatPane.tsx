@@ -6,7 +6,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { Pressable, Text, View, type LayoutRectangle } from "react-native";
 import type { toWire } from "../shared/attachments";
 import { BOT_LABEL, botSettings, type Bot, type ChatDensity, type ChatModelOverride } from "../shared/bot";
-import { displayTitle } from "../shared/chat";
+import { displayTitle, resolveChatTitle } from "../shared/chat";
 import { quoteMessage, type MessageBookmark } from "../shared/bookmarks";
 import {
   ASKED_BY_LABEL,
@@ -69,6 +69,10 @@ export interface ChatPaneProps {
   density?: ChatDensity;
   /** 是否启用 GenUI 渲染兼容。 */
   enableGenUi?: boolean;
+  /** 自定义会话名称映射（key 为 `${hostKey}:${chatId}`）。 */
+  chatTitles?: Readonly<Record<string, string>>;
+  /** 重命名当前会话（仅已有 chatId 时有效）。 */
+  onRenameChat?(): void;
   /** 在 Paseo 原生视图中打开当前会话。 */
   onOpenInPaseo?(): void;
   onBack?(): void;
@@ -138,7 +142,7 @@ export interface OutgoingMessage {
   modelOverride?: ChatModelOverride | null;
 }
 
-export function ChatPane({ colors, bot, host, chat, chatId, panelOpen, layout, keyboardOpen, typeVersion, visible = true, hostHeader = false, draftId = null, density = "normal", enableGenUi = false, onOpenInPaseo, onBack, onBotMenu, onTogglePanel, onStart, onOpenChat, onOpenChatInBots, onForkedChat, onOpenBotChat, onRestoreArchived, onContinueArchived }: ChatPaneProps) {
+export function ChatPane({ colors, bot, host, chat, chatId, panelOpen, layout, keyboardOpen, typeVersion, visible = true, hostHeader = false, draftId = null, density = "normal", enableGenUi = false, chatTitles, onRenameChat, onOpenInPaseo, onBack, onBotMenu, onTogglePanel, onStart, onOpenChat, onOpenChatInBots, onForkedChat, onOpenBotChat, onRestoreArchived, onContinueArchived }: ChatPaneProps) {
   const { t } = useI18n();
   const settings = useSettings(botSettings);
   const allBots = settings.status === "ready" ? settings.values.bots : [];
@@ -203,7 +207,7 @@ export function ChatPane({ colors, bot, host, chat, chatId, panelOpen, layout, k
   const hasOptimistic = paneReconciled.unreconciled.length > 0;
   const starting = paneReconciled.unreconciled.some((item) => item.status === "starting");
   const empty = chat.entries.length === 0 && !chat.loading && !chat.error && (chat.agent?.pendingPermissions.length ?? 0) === 0;
-  const title = chatId ? (chat.agent?.title?.trim() ? displayTitle(chat.agent.title) : t("chat.newChat")) : t("chat.newChat");
+  const title = resolveChatTitle({ hostKey: host.key, chatId, nativeTitle: chat.agent?.title, chatTitles, fallback: t("chat.newChat") });
   const canFind = chatId !== null && !empty;
   const toast = useToast();
   const saved = useMessageBookmarks(bot.id, host.key, chatId);
@@ -268,6 +272,7 @@ export function ChatPane({ colors, bot, host, chat, chatId, panelOpen, layout, k
         hostBadge={host.isLocal ? null : host.label}
         compact={layout.compact}
         panelOpen={panelOpen}
+        onRenameChat={chatId !== null ? onRenameChat : undefined}
         onBack={onBack}
         onMenu={onBotMenu}
         onTogglePanel={onTogglePanel}
@@ -278,13 +283,21 @@ export function ChatPane({ colors, bot, host, chat, chatId, panelOpen, layout, k
         <SourceBreadcrumbBar
           colors={colors}
           source={sourceBreadcrumb}
-          resolvedTitle={sourceBreadcrumb.title ?? sourceChatTitleQuery.data ?? sourceBreadcrumb.chatId.slice(0, 8)}
+          resolvedTitle={resolveChatTitle({
+            hostKey: host.key,
+            chatId: sourceBreadcrumb.chatId,
+            nativeTitle: sourceBreadcrumb.title ?? sourceChatTitleQuery.data,
+            chatTitles,
+            fallback: sourceBreadcrumb.chatId.slice(0, 8),
+          })}
           onPress={onOpenBotChat ? () => onOpenBotChat(sourceBreadcrumb.botId, sourceBreadcrumb.chatId) : undefined}
         />
       ) : null}
       {delegations.length > 0 ? (
         <DelegationsBar
           colors={colors}
+          hostKey={host.key}
+          chatTitles={chatTitles}
           delegations={delegations}
           bots={allBots}
           expanded={delegationsOpen}
@@ -311,7 +324,9 @@ export function ChatPane({ colors, bot, host, chat, chatId, panelOpen, layout, k
           onBookmark={saved.ready && chatId ? (row, keep) => {
             const rowKey = row.kind === "assistant" || row.kind === "genui" ? (row.sourceRowKey ?? row.key) : row.key;
             const role = row.kind === "user" ? "user" : "assistant";
-            void saved.change({ botId: bot.id, hostId: host.key, chatId, rowKey, role, chatTitle: title.slice(0, 200), messageAt: row.timestamp, createdAt: new Date().toISOString() }, keep);
+            // 书签存原始原生标题（不提前 displayTitle），展示与搜索时由 BookmarksSheet 统一经 resolveChatTitle 格式化一次，避免多层 [前缀] 被剥离两次。
+            const rawNativeTitle = (chat.agent?.title ?? "").trim();
+            void saved.change({ botId: bot.id, hostId: host.key, chatId, rowKey, role, chatTitle: rawNativeTitle.slice(0, 200), messageAt: row.timestamp, createdAt: new Date().toISOString() }, keep);
           } : undefined}
           revealBookmark={revealBookmark} onRevealComplete={() => setRevealBookmark(null)}
           {...(host.isLocal ? { botId: bot.id } : {})} />
@@ -343,6 +358,7 @@ export function ChatPane({ colors, bot, host, chat, chatId, panelOpen, layout, k
           colors={colors}
           botName={bot.name}
           bookmarks={saved.bookmarks}
+          chatTitles={chatTitles}
           onOpen={openBookmark}
           onRemove={(bookmark) => void saved.change(bookmark, false)}
           onClose={() => setBookmarksOpen(false)}
@@ -363,6 +379,7 @@ interface HeaderProps {
   compact: boolean;
   panelOpen: boolean;
   hostHeader?: boolean;
+  onRenameChat?(): void;
   onBack?(): void;
   onMenu(anchor: LayoutRectangle | null): void;
   onTogglePanel(): void;
@@ -375,10 +392,11 @@ interface HeaderProps {
 // 36 high on desktop with the title (weight 300) and project name inline; 56 on phones
 // with the title (weight 400) over a 12pt subtitle row. Icon buttons are 26 (desktop) or
 // 32 (phones) with 16pt glyphs; the back arrow is Paseo's BackHeader (ArrowLeft 20, 44pt box).
-function Header({ colors, title, subtitle, hostBadge, compact, panelOpen, onBack, onMenu, onTogglePanel, onFind, onBookmarks, hostHeader }: HeaderProps) {
+function Header({ colors, title, subtitle, hostBadge, compact, panelOpen, onRenameChat, onBack, onMenu, onTogglePanel, onFind, onBookmarks, hostHeader }: HeaderProps) {
   const { t } = useI18n();
   const tokens = nativeTokens(colors);
   const menuButton = useRef<View>(null);
+  const [titleHovered, setTitleHovered] = useState(false);
   const openMenu = () => void measureAnchor(menuButton).then(onMenu);
   const separator = <Text style={{ fontSize: ui(12), color: tokens.foregroundExtraMuted }}> · </Text>;
   return (
@@ -406,9 +424,36 @@ function Header({ colors, title, subtitle, hostBadge, compact, panelOpen, onBack
         </View>
       ) : (
         <>
-          <Text numberOfLines={1} style={{ flexShrink: 1, fontSize: ui(14), fontWeight: "300", color: colors.foreground }}>
-            {title}
-          </Text>
+          {onRenameChat ? (
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={t("chat.renameHint")}
+              onPress={onRenameChat}
+              onHoverIn={() => setTitleHovered(true)}
+              onHoverOut={() => setTitleHovered(false)}
+              style={({ pressed }) => ({
+                flexDirection: "row",
+                alignItems: "center",
+                gap: 5,
+                flexShrink: 1,
+                minWidth: 0,
+                paddingHorizontal: 4,
+                paddingVertical: 2,
+                marginHorizontal: -4,
+                borderRadius: 6,
+                backgroundColor: pressed ? colors.surface2 : titleHovered ? colors.surface1 : "transparent",
+              })}
+            >
+              <Text numberOfLines={1} style={{ flexShrink: 1, fontSize: ui(14), fontWeight: "300", color: colors.foreground }}>
+                {title}
+              </Text>
+              {titleHovered ? <Icon name="Pencil" size={12} color={colors.foregroundMuted} /> : null}
+            </Pressable>
+          ) : (
+            <Text numberOfLines={1} style={{ flexShrink: 1, fontSize: ui(14), fontWeight: "300", color: colors.foreground }}>
+              {title}
+            </Text>
+          )}
           {subtitle !== title ? (
             <Text numberOfLines={1} style={{ flexShrink: 1, fontSize: ui(14), color: colors.foregroundMuted }}>
               {subtitle}
@@ -485,6 +530,8 @@ function SourceBreadcrumbBar({
 
 function DelegationsBar({
   colors,
+  hostKey,
+  chatTitles,
   delegations,
   bots,
   expanded,
@@ -492,6 +539,8 @@ function DelegationsBar({
   onOpenBotChat,
 }: {
   colors: Colors;
+  hostKey: string;
+  chatTitles?: Readonly<Record<string, string>>;
   delegations: readonly PaseoAgent[];
   bots: readonly Bot[];
   expanded: boolean;
@@ -565,7 +614,7 @@ function DelegationsBar({
             const targetBot = bots.find((entry) => entry.id === targetBotId);
             const state = delegationState(subChat);
             const badge = statusMeta(state);
-            const chatTitle = subChat.title?.trim() ? displayTitle(subChat.title) : t("chat.newChat");
+            const chatTitle = resolveChatTitle({ hostKey, chatId: subChat.id, nativeTitle: subChat.title, chatTitles, fallback: t("chat.newChat") });
             return (
               <Pressable
                 key={subChat.id}

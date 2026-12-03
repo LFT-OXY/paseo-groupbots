@@ -252,6 +252,8 @@ export const BotListUiSchema = z.object({
   density: ChatDensitySchema.default("normal"),
   /** 是否在 Bots 会话内启用 GenUI 兼容渲染（```ui 与 ```app）。 */
   enableGenUi: z.boolean().default(false),
+  /** 自定义会话名称映射，键格式为 `${hostKey}:${chatId}`（通过 `chatTitleKey` 生成）。 */
+  chatTitles: z.record(z.string(), z.string()).default({}),
 });
 export type BotListUi = z.infer<typeof BotListUiSchema>;
 

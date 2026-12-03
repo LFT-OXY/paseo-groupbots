@@ -5,6 +5,7 @@ vi.mock("react-native", () => ({
   ActivityIndicator: "ActivityIndicator",
   Pressable: "Pressable",
   Text: "Text",
+  TextInput: "TextInput",
   View: "View",
   AppState: { addEventListener: () => ({ remove: () => {} }) },
   NativeModules: {},
@@ -16,11 +17,19 @@ vi.mock("@tanstack/react-query", () => ({ useQueryClient: () => ({ invalidateQue
 
 import {
   computeNextNewChatOverride,
+  filterProviderModels,
   formatModelPillLabel,
+  formatModelTriggerTooltip,
+  formatThinkingShortLabel,
   isCrossProviderSwitch,
+  isSameModelAsBotDefault,
+  providerMonogram,
+  resolveBotDefaultModelId,
   resolveEffectiveModelSelection,
   resolveModeIdForTargetProvider,
   shortenModelLabel,
+  splitModelLabel,
+  thinkingDepthLevel,
   type PickerProviderEntry,
 } from "../client/chat/composer/ModelPicker";
 
@@ -209,5 +218,173 @@ describe("client/chat/composer/ModelPicker helpers", () => {
     expect(isCrossProviderSwitch({ chatId: null, currentProvider: "claude", targetProvider: "codex" })).toBe(false);
     expect(isCrossProviderSwitch({ chatId: "agent-1", currentProvider: "claude", targetProvider: "claude" })).toBe(false);
     expect(isCrossProviderSwitch({ chatId: "agent-1", currentProvider: "claude", targetProvider: "codex" })).toBe(true);
+  });
+
+  it("splits long model labels into clean primary name and monospace secondary identifier", () => {
+    expect(splitModelLabel("Gemini 4 Neon · gemini-check-2026", "magpie/gemini-4-neon-gemini-check-2026")).toEqual({
+      primary: "Gemini 4 Neon",
+      secondary: "gemini-check-2026",
+    });
+    expect(splitModelLabel("Claude Sonnet 4.5", "claude-sonnet-4-5-20250929")).toEqual({
+      primary: "Claude Sonnet 4.5",
+      secondary: "claude-sonnet-4-5-20250929",
+    });
+    expect(splitModelLabel("anthropic/claude-sonnet-4-5-20250929")).toEqual({
+      primary: "claude-sonnet-4-5",
+      secondary: "anthropic/claude-sonnet-4-5-20250929",
+    });
+    expect(splitModelLabel("GPT-5.4", "gpt-5.4")).toEqual({
+      primary: "GPT-5.4",
+      secondary: "",
+    });
+  });
+
+  it("maps thinking depth bars (0..4) and formats non-truncating short labels for the right rail", () => {
+    const standard = [
+      { id: "low", label: "Low" },
+      { id: "medium", label: "Medium" },
+      { id: "high", label: "High" },
+      { id: "xhigh", label: "Extra High" },
+    ];
+    expect(thinkingDepthLevel(null, standard)).toBe(0);
+    expect(thinkingDepthLevel("low", standard)).toBe(1);
+    expect(thinkingDepthLevel("medium", standard)).toBe(2);
+    expect(thinkingDepthLevel("high", standard)).toBe(3);
+    expect(thinkingDepthLevel("xhigh", standard)).toBe(4);
+    expect(thinkingDepthLevel("custom-top", [{ id: "custom-a", label: "A" }, { id: "custom-top", label: "Top" }])).toBe(4);
+
+    expect(formatThinkingShortLabel(null, "默认")).toBe("默认");
+    expect(formatThinkingShortLabel({ id: "low", label: "Low" }, "默认")).toBe("Low");
+    expect(formatThinkingShortLabel({ id: "medium", label: "Medium" }, "默认")).toBe("Med");
+    expect(formatThinkingShortLabel({ id: "high", label: "High" }, "默认")).toBe("High");
+    expect(formatThinkingShortLabel({ id: "xhigh", label: "Extra High" }, "默认")).toBe("XHigh");
+  });
+
+  it("generates provider monograms, filters models by name/id/provider, and formats trigger tooltip", () => {
+    expect(providerMonogram("codex", "Codex")).toBe("X");
+    expect(providerMonogram("claude", "Claude")).toBe("C");
+    expect(providerMonogram("magpie", "Magpie")).toBe("M");
+    expect(providerMonogram("custom-ai", "Zeta")).toBe("Z");
+
+    // 按模型名过滤
+    const byModel = filterProviderModels(PROVIDERS, "opus");
+    expect(byModel).toHaveLength(1);
+    expect(byModel[0]?.provider).toBe("claude");
+    expect(byModel[0]?.models?.map((m) => m.id)).toEqual(["claude-opus-4-1"]);
+
+    // 按服务商名过滤保留该服务商下全部可选模型
+    const byProvider = filterProviderModels(PROVIDERS, "codex");
+    expect(byProvider).toHaveLength(1);
+    expect(byProvider[0]?.models?.map((m) => m.id)).toEqual(["gpt-5.4"]);
+
+    // 无匹配返回空数组
+    expect(filterProviderModels(PROVIDERS, "non-existent-model")).toEqual([]);
+
+    expect(
+      formatModelTriggerTooltip({
+        providerLabel: "Magpie",
+        modelLabel: "Gemini 4 Neon · gemini-check-2026",
+        isBotDefault: false,
+        defaultTag: "Bot 默认",
+        overrideTag: "会话临时覆盖",
+      }),
+    ).toBe("Magpie · Gemini 4 Neon · gemini-check-2026 · 会话临时覆盖");
+  });
+
+  it("treats runtime-resolved provider default model as Bot default when bot.model is null", () => {
+    const bot = { provider: "claude", model: null, thinkingOptionId: null };
+
+    // 运行时 agent 已解析为服务商默认模型 claude-sonnet-4-5-20250929，不应误判为临时覆盖
+    const resolvedDefault = resolveEffectiveModelSelection({
+      bot,
+      agent: {
+        provider: "claude",
+        model: "claude-sonnet-4-5-20250929",
+        thinkingOptionId: null,
+      },
+      chatId: "agent-default-1",
+      override: null,
+      providers: PROVIDERS,
+    });
+    expect(resolveBotDefaultModelId(bot, PROVIDERS)).toBe("claude-sonnet-4-5-20250929");
+    expect(resolvedDefault.isBotDefault).toBe(true);
+    expect(
+      isSameModelAsBotDefault({
+        bot,
+        providerId: resolvedDefault.providerId,
+        modelId: resolvedDefault.modelId,
+        resolvedModelId: resolvedDefault.resolvedModelId,
+        providers: PROVIDERS,
+      }),
+    ).toBe(true);
+
+    // 仅思考强度覆盖、模型仍是服务商默认时：左轨模型不标覆盖，整体 isBotDefault 为 false
+    const thinkingOnlyOverride = resolveEffectiveModelSelection({
+      bot,
+      agent: {
+        provider: "claude",
+        model: "claude-sonnet-4-5-20250929",
+        thinkingOptionId: "high",
+      },
+      chatId: "agent-default-2",
+      override: null,
+      providers: PROVIDERS,
+    });
+    expect(thinkingOnlyOverride.isBotDefault).toBe(false);
+    expect(
+      isSameModelAsBotDefault({
+        bot,
+        providerId: thinkingOnlyOverride.providerId,
+        modelId: thinkingOnlyOverride.modelId,
+        resolvedModelId: thinkingOnlyOverride.resolvedModelId,
+        providers: PROVIDERS,
+      }),
+    ).toBe(true);
+
+    // 切换到非默认模型时明确识别为覆盖态
+    const modelOverride = resolveEffectiveModelSelection({
+      bot,
+      agent: {
+        provider: "claude",
+        model: "claude-opus-4-1",
+        thinkingOptionId: null,
+      },
+      chatId: "agent-default-3",
+      override: null,
+      providers: PROVIDERS,
+    });
+    expect(modelOverride.isBotDefault).toBe(false);
+    expect(
+      isSameModelAsBotDefault({
+        bot,
+        providerId: modelOverride.providerId,
+        modelId: modelOverride.modelId,
+        resolvedModelId: modelOverride.resolvedModelId,
+        providers: PROVIDERS,
+      }),
+    ).toBe(false);
+
+    // 服务商模型均未显式标 isDefault 时，回落到首个可选模型
+    const providersWithoutExplicitDefault: PickerProviderEntry[] = [
+      {
+        provider: "demo",
+        label: "Demo",
+        status: "ready",
+        models: [
+          { id: "demo-hidden", label: "Hidden", isSelectable: false },
+          { id: "demo-first", label: "Demo First" },
+          { id: "demo-second", label: "Demo Second" },
+        ],
+      },
+    ];
+    expect(resolveBotDefaultModelId({ provider: "demo", model: null }, providersWithoutExplicitDefault)).toBe("demo-first");
+    const fallbackDefault = resolveEffectiveModelSelection({
+      bot: { provider: "demo", model: null, thinkingOptionId: null },
+      agent: { provider: "demo", model: "demo-first", thinkingOptionId: null },
+      chatId: "agent-demo",
+      override: null,
+      providers: providersWithoutExplicitDefault,
+    });
+    expect(fallbackDefault.isBotDefault).toBe(true);
   });
 });

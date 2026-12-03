@@ -10,7 +10,7 @@ import { randomSeed } from "../shared/avatar";
 import { applyDefaults, applyModelOverride, DEFAULT_BOT_DEFAULTS, DEFAULT_BOT_LIST_UI, EMPTY_LIBRARY, newBotId, newGroupId, presetFromBot, pushHistory, type Bot, type BotGroup, type BotListUi, type ChatDensity, type Library } from "../shared/bot";
 import { saveTeam, tabOf, teamTabs, withoutBot } from "../shared/groups";
 import { addImportedBots } from "../shared/library";
-import { displayTitle, startBotChat, syncBotWorkspaceTitle } from "../shared/chat";
+import { chatTitleKey, MAX_TITLE_CHARS, normalizeChatTitle, resolveChatTitle, setChatTitleOverride, startBotChat, syncBotWorkspaceTitle } from "../shared/chat";
 import { moveKey } from "../shared/sidebar";
 import { chatTranscript } from "../shared/transcript";
 import { chatForkWithModelRpc, ensureBotHomeRpc, mountRpc, exportBotRpc, importBotRpc, importTeamRpc, systemPromptRpc } from "../shared/rpc";
@@ -49,7 +49,7 @@ import { composerDraftKey } from "./chat/composer/logic";
 import { beginDraftCreation } from "./chat/composer/draft-creation";
 import { copyOptimisticTo, enqueueOptimistic, optimisticChatKey, recordDraftStarted, removeOptimistic, useDraftStartedChatId } from "./chat/optimistic";
 import { setI18nHostScope, syncLanguagePreference, useI18n } from "./i18n";
-import { mergeSidebarUi } from "./ui-state";
+import { applyPendingChatTitles, mergeSidebarUi } from "./ui-state";
 
 type Colors = PluginTheme["colors"];
 
@@ -130,11 +130,15 @@ function BotsSurfaceContent({ theme, layout, host, navigation, params, screen = 
     setLibraryView(screen === "bot-library" || screen === "bot-library-item" ? { target: libraryTarget(params) } : null);
   }, [routeKey]);
   const [renaming, setRenaming] = useState<Bot | null>(null);
+  const [renamingChat, setRenamingChat] = useState<{ bot: Bot; host: BotHost; chatId: string; nativeTitle: string | null } | null>(null);
   const [exporting, setExporting] = useState<Bot | null>(null);
   const [drafts, setDrafts] = useState<Record<string, BotEdit>>({});
   // List state (collapsed groups, pins, order, display options) applies at once and saves behind.
   const [uiOverride, setUiOverride] = useState<BotListUi | null>(null);
   const uiRef = useRef<BotListUi | null>(null);
+  // 会话重命名采用键级乐观覆盖，避免普通侧栏操作覆盖多窗口已保存的 chatTitles。
+  const [pendingChatTitles, setPendingChatTitles] = useState<Record<string, string | null>>({});
+  const pendingChatTitlesRef = useRef<Record<string, string | null>>({});
   const paneRef = useRef<View>(null);
   const keyboardHeight = useKeyboardHeight();
   /** The home indicator on phones; the keyboard covers it while it's up. */
@@ -323,7 +327,11 @@ function BotsSurfaceContent({ theme, layout, host, navigation, params, screen = 
   }
 
   const persistedUi = settings.values.ui ?? DEFAULT_BOT_LIST_UI;
-  const listUi = uiOverride ? mergeSidebarUi(persistedUi, uiOverride) : persistedUi;
+  const mergedSidebarUi = uiOverride ? mergeSidebarUi(persistedUi, uiOverride) : persistedUi;
+  const listUi: BotListUi = {
+    ...mergedSidebarUi,
+    chatTitles: applyPendingChatTitles(mergedSidebarUi.chatTitles, pendingChatTitles),
+  };
   const columns = fitColumns(
     surfaceWidth || 1600,
     dragWidths.list ?? listUi.listWidth,
@@ -584,6 +592,42 @@ function BotsSurfaceContent({ theme, layout, host, navigation, params, screen = 
     }
   };
 
+  const saveChatTitle = async (target: { host: BotHost; chatId: string }, nextTitle: string) => {
+    const normalized = normalizeChatTitle(nextTitle);
+    const key = chatTitleKey(target.host.key, target.chatId);
+    const pendingValue = normalized || null;
+    pendingChatTitlesRef.current = { ...pendingChatTitlesRef.current, [key]: pendingValue };
+    setPendingChatTitles(pendingChatTitlesRef.current);
+
+    const clearPendingIfMatch = () => {
+      if (pendingChatTitlesRef.current[key] !== pendingValue) return;
+      const nextPending = { ...pendingChatTitlesRef.current };
+      delete nextPending[key];
+      pendingChatTitlesRef.current = nextPending;
+      setPendingChatTitles(nextPending);
+    };
+
+    const ok = await commit((values) => {
+      const latestPersisted = values.ui ?? DEFAULT_BOT_LIST_UI;
+      return {
+        ...values,
+        ui: {
+          ...latestPersisted,
+          chatTitles: setChatTitleOverride(latestPersisted.chatTitles, target.host.key, target.chatId, normalized),
+        },
+      };
+    });
+    clearPendingIfMatch();
+    if (!ok) {
+      throw new Error(t("common.unableToSave"));
+    }
+    // 可选辅助同步：若宿主机支持 entityMetadata，异步写入不阻塞 UI，失败静默忽略。
+    const agentRef = target.host.api?.agents.ref(target.chatId) as { setMetadata?: (meta: Record<string, unknown>) => Promise<unknown> } | undefined;
+    if (typeof agentRef?.setMetadata === "function") {
+      void agentRef.setMetadata({ botChatTitle: normalized || null }).catch(() => {});
+    }
+  };
+
   const openChatMenu = (bot: Bot, chat: PaseoAgent, anchor: LayoutRectangle, source: MenuSource, context: ChatMenuContext) => {
     const botHost = resolveHost(bot.hostId);
     const archived = Boolean(chat.archivedAt);
@@ -601,6 +645,7 @@ function BotsSurfaceContent({ theme, layout, host, navigation, params, screen = 
       entries: chatMenuEntries({
         pinned: context.pinned,
         archived,
+        onRename: () => setRenamingChat({ bot, host: botHost, chatId: chat.id, nativeTitle: chat.title ?? null }),
         onCopyPath: () => (chat.cwd ? copy(chat.cwd, t("chat.pathCopied")) : toast.error(t("chat.pathUnavailable"))),
         onCopyId: () => copy(chat.id, t("chat.chatIdCopied")),
         onCopyTranscript: async () => {
@@ -610,7 +655,9 @@ function BotsSurfaceContent({ theme, layout, host, navigation, params, screen = 
           }
           try {
             const entries = await fullTimeline(botHost.api, chat.id);
-            await copyText(chatTranscript({ title: displayTitle(chat.title), botName: bot.name, entries, exportedAt: new Date() }));
+            const activeTitles = applyPendingChatTitles(currentUi().chatTitles, pendingChatTitlesRef.current);
+            const resolvedTitle = resolveChatTitle({ hostKey: botHost.key, chatId: chat.id, nativeTitle: chat.title, chatTitles: activeTitles, fallback: t("chat.newChat") });
+            await copyText(chatTranscript({ title: resolvedTitle, botName: bot.name, entries, exportedAt: new Date() }));
             toast.show(t("chat.transcriptCopied"), { variant: "success" });
           } catch (error) {
             toast.error(t("chat.transcriptError", { error: errorText(error) }));
@@ -633,11 +680,12 @@ function BotsSurfaceContent({ theme, layout, host, navigation, params, screen = 
             if (selection?.chatId === chat.id && selectionRef.current === selectionKey) setSelection({ botId: bot.id, chatId: null });
             if (context.pinned) updateUi(unpin);
             await invalidateBotChatQueries(queryClient, botHost.key, bot.id);
+            const activeTitles = applyPendingChatTitles(currentUi().chatTitles, pendingChatTitlesRef.current);
             setArchiveUndo({
               bot,
               host: botHost,
               chatId: chat.id,
-              title: chat.title?.trim() ? displayTitle(chat.title) : t("chat.newChat"),
+              title: resolveChatTitle({ hostKey: botHost.key, chatId: chat.id, nativeTitle: chat.title, chatTitles: activeTitles, fallback: t("chat.newChat") }),
             });
           } catch (error) {
             toast.error(t("chat.archiveError", { error: errorText(error) }));
@@ -743,6 +791,8 @@ function BotsSurfaceContent({ theme, layout, host, navigation, params, screen = 
       visible={surfaceVisibility.visible}
       density={persistedUi.density}
       enableGenUi={persistedUi.enableGenUi}
+      chatTitles={listUi.chatTitles}
+      onRenameChat={(botHost, chatId, nativeTitle) => setRenamingChat({ bot: selectedBot, host: botHost, chatId, nativeTitle })}
       onOpenInPaseo={selection.chatId && navigation?.openAgent ? () => { openChatInPaseo(selectedBot, selection.chatId!); } : undefined}
       onBack={layout.compact && !routed ? () => setSelection(null) : undefined}
       onBotMenu={(anchor) => (anchor ? openBotMenu(selectedBot, anchor, "kebab") : openBotMenuFromPane(selectedBot))}
@@ -966,6 +1016,31 @@ function BotsSurfaceContent({ theme, layout, host, navigation, params, screen = 
         />
       ) : null}
 
+      {renamingChat ? (() => {
+        const currentCustom = listUi.chatTitles[chatTitleKey(renamingChat.host.key, renamingChat.chatId)]?.trim() ?? "";
+        const initialDisplay = resolveChatTitle({
+          hostKey: renamingChat.host.key,
+          chatId: renamingChat.chatId,
+          nativeTitle: renamingChat.nativeTitle,
+          chatTitles: listUi.chatTitles,
+          fallback: "",
+        });
+        return (
+          <RenameDialog
+            colors={colors}
+            title={t("menu.renameChat")}
+            initialValue={initialDisplay}
+            placeholder={t("dialog.renameChat.placeholder")}
+            allowEmpty
+            canReset={Boolean(currentCustom)}
+            resetLabel={t("dialog.renameChat.reset")}
+            maxLength={MAX_TITLE_CHARS}
+            onClose={() => setRenamingChat(null)}
+            onSubmit={(name) => saveChatTitle(renamingChat, name)}
+          />
+        );
+      })() : null}
+
       {exporting ? <ExportDialog colors={colors} bot={exporting} onClose={() => setExporting(null)} /> : null}
 
       {archiveUndo ? (
@@ -1089,6 +1164,8 @@ interface SelectedChatProps {
   visible: boolean;
   density: ChatDensity;
   enableGenUi: boolean;
+  chatTitles?: Readonly<Record<string, string>>;
+  onRenameChat?(botHost: BotHost, chatId: string, nativeTitle: string | null): void;
   onOpenInPaseo?(): void;
   onBack?(): void;
   onBotMenu(anchor: LayoutRectangle | null): void;
@@ -1101,7 +1178,7 @@ interface SelectedChatProps {
   onContinueArchived?(bot: Bot, botHost: BotHost, chatId: string): Promise<void>;
 }
 
-function SelectedChat({ colors, bot, library, selection, selectionIdentity, localHost, panelOpen, hostHeader, layout, keyboardOpen, typeVersion, visible, density, enableGenUi, onOpenInPaseo, onBack, onBotMenu, onTogglePanel, onStarted, onOpenChat, onOpenChatInBots, onForkedChat, onOpenBotChat, onContinueArchived }: SelectedChatProps) {
+function SelectedChat({ colors, bot, library, selection, selectionIdentity, localHost, panelOpen, hostHeader, layout, keyboardOpen, typeVersion, visible, density, enableGenUi, chatTitles, onRenameChat, onOpenInPaseo, onBack, onBotMenu, onTogglePanel, onStarted, onOpenChat, onOpenChatInBots, onForkedChat, onOpenBotChat, onContinueArchived }: SelectedChatProps) {
   const { t } = useI18n();
   const host = useBotHost(bot.hostId, localHost);
   const chat = useChat(host.api, selection.chatId, host.isLocal);
@@ -1208,6 +1285,8 @@ function SelectedChat({ colors, bot, library, selection, selectionIdentity, loca
       draftId={selection.chatId === null ? selectionIdentity : null}
       density={density}
       enableGenUi={enableGenUi}
+      chatTitles={chatTitles}
+      onRenameChat={selection.chatId && onRenameChat ? () => onRenameChat(host, selection.chatId!, chat.agent?.title ?? null) : undefined}
       onOpenInPaseo={onOpenInPaseo}
       onBack={onBack}
       onBotMenu={onBotMenu}

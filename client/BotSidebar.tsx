@@ -4,7 +4,7 @@ import { Icon, ScrollView } from "@getpaseo/plugin/client/ui";
 import { memo, useEffect, useLayoutEffect, useRef, useState, type ReactNode, type RefObject } from "react";
 import { Animated, Easing, Platform, Pressable, Text, View, type LayoutRectangle, type ScrollView as NativeScrollView } from "react-native";
 import type { Bot, BotGroup, BotListUi } from "../shared/bot";
-import { displayTitle } from "../shared/chat";
+import { resolveChatTitle } from "../shared/chat";
 import type { TeamTab } from "../shared/groups";
 import { aggregateBuckets, BUCKET_LABELS, chatBucket, orderChats, SIDEBAR_GROUP_LIMIT, type ChatBucket } from "../shared/sidebar";
 import { Avatar } from "./Avatar";
@@ -307,7 +307,7 @@ function PinnedSection(props: PinnedProps) {
   );
 }
 
-function PinnedChatRow({ colors, tokens, bot, chatId, selection, localHost, touch, onSelect, onChatMenu }: PinnedProps & { bot: Bot; chatId: string }) {
+function PinnedChatRow({ colors, tokens, bot, chatId, selection, ui: listUi, localHost, touch, onSelect, onChatMenu }: PinnedProps & { bot: Bot; chatId: string }) {
   const host = useBotHost(bot.hostId, localHost);
   const chats = useBotChats(host, bot.id);
   const chat = chats.data?.find((entry) => entry.id === chatId);
@@ -318,6 +318,8 @@ function PinnedChatRow({ colors, tokens, bot, chatId, selection, localHost, touc
       tokens={tokens}
       chat={chat}
       bot={bot}
+      hostKey={host.key}
+      chatTitles={listUi.chatTitles}
       hoisted
       touch={touch}
       selected={selection?.botId === bot.id && selection.chatId === chat.id}
@@ -364,6 +366,8 @@ function BotGroup(props: GroupProps) {
               tokens={tokens}
               chat={chat}
               bot={bot}
+              hostKey={host.key}
+              chatTitles={listUi.chatTitles}
               touch={touch}
               selected={botSelected && selection?.chatId === chat.id}
               onPress={() => onSelect({ botId: bot.id, chatId: chat.id })}
@@ -377,6 +381,8 @@ function BotGroup(props: GroupProps) {
               colors={colors}
               tokens={tokens}
               bot={bot}
+              hostKey={host.key}
+              chatTitles={listUi.chatTitles}
               touch={touch}
               selection={selection}
               expanded={archivedOpen}
@@ -397,6 +403,8 @@ function BotGroup(props: GroupProps) {
             colors={colors}
             tokens={tokens}
             bot={bot}
+            hostKey={host.key}
+            chatTitles={listUi.chatTitles}
             touch={touch}
             selection={selection}
             expanded={archivedOpen}
@@ -516,6 +524,8 @@ interface ChatRowProps {
   tokens: NativeTokens;
   chat: PaseoAgent;
   bot: Bot;
+  hostKey: string;
+  chatTitles?: Readonly<Record<string, string>>;
   selected: boolean;
   touch: boolean;
   /** Pinned rows sit outside their bot, so they lead with its avatar and name it underneath. */
@@ -525,12 +535,12 @@ interface ChatRowProps {
 }
 
 /** Paseo's workspace row (sidebar-workspace-list.tsx workspaceRow + sidebar-workspace-row-content.tsx). */
-const ChatRow = memo(function ChatRow({ colors, tokens, chat, bot, selected, touch, hoisted, onPress, onMenu }: ChatRowProps) {
+const ChatRow = memo(function ChatRow({ colors, tokens, chat, bot, hostKey, chatTitles, selected, touch, hoisted, onPress, onMenu }: ChatRowProps) {
   const { t, bi } = useI18n();
   const [hovered, setHovered] = useState(false);
   const kebabRef = useRef<View>(null);
   const bucket = chatBucket(chat);
-  const title = chat.title?.trim() ? displayTitle(chat.title) : t("chat.newChat");
+  const title = resolveChatTitle({ hostKey, chatId: chat.id, nativeTitle: chat.title, chatTitles, fallback: t("chat.newChat") });
   const showKebab = hovered || touch;
   const background = selected ? tokens.surfaceSidebarSelected : hovered ? colors.surface1 : "transparent";
   // As in BotRow: the press target sits behind the content and the ⋮ is its sibling, so a
@@ -690,6 +700,8 @@ function ArchivedChatsSection({
   colors,
   tokens,
   bot,
+  hostKey,
+  chatTitles,
   touch,
   selection,
   expanded,
@@ -702,6 +714,8 @@ function ArchivedChatsSection({
   colors: Colors;
   tokens: NativeTokens;
   bot: Bot;
+  hostKey: string;
+  chatTitles?: Readonly<Record<string, string>>;
   touch: boolean;
   selection: Selection | null;
   expanded: boolean;
@@ -766,6 +780,8 @@ function ArchivedChatsSection({
                 tokens={tokens}
                 chat={chat}
                 bot={bot}
+                hostKey={hostKey}
+                chatTitles={chatTitles}
                 touch={touch}
                 selected={selection?.botId === bot.id && selection?.chatId === chat.id}
                 onPress={() => onSelect({ botId: bot.id, chatId: chat.id })}

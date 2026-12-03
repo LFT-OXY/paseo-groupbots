@@ -1,10 +1,10 @@
-import { useRpc } from "@getpaseo/plugin/client";
+import { useRpc, useSettings } from "@getpaseo/plugin/client";
 import { copyText, Modal, SettingsAction, SettingsCard, SettingsRow, SettingsSection, SettingsSelect, useToast } from "@getpaseo/plugin/client/ui";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Fragment, useRef, useState } from "react";
 import { View } from "react-native";
-import { newRoutineId, type Bot, type Routine, type RoutineSchedule } from "../../shared/bot";
-import { displayTitle, ROUTINE_LABEL } from "../../shared/chat";
+import { botSettings, newRoutineId, type Bot, type Routine, type RoutineSchedule } from "../../shared/bot";
+import { resolveChatTitle, ROUTINE_LABEL } from "../../shared/chat";
 import { CRON_PRESETS, describeCron, describeSchedule, formatLocalDateTime, nextRun, parseLocalDateTime, scheduleToCron, upcomingRuns, validateCron, localTimeZone, validTimeZone } from "../../shared/routines";
 import { routineCancelRunRpc, routineRunNowRpc, routineStatusRpc, routineWebhookRpc, type RoutineRun } from "../../shared/rpc";
 import { relativeTime } from "../../shared/time";
@@ -345,10 +345,12 @@ function RoutineForm({ colors, bot, host, hostTimeZone, routine, onCancel, onSub
   const canSubmit = prompt.trim().length > 0 && prompt.length <= 20_000 && !cronError && !onceError && !zoneError && !intervalError;
 
   // Runs' own chats aren't offered as a results chat; a chosen chat that's gone stays listed so it can be changed.
+  const settings = useSettings(botSettings);
+  const chatTitles = settings.status === "ready" ? settings.values.ui?.chatTitles : undefined;
   const resultChats = (chats.data ?? []).filter((chat) => !chat.labels?.[ROUTINE_LABEL]);
   const resultOptions = [
     { label: "Only the run's own chat", value: OWN_CHAT },
-    ...resultChats.map((chat) => ({ label: displayTitle(chat.title), value: chat.id })),
+    ...resultChats.map((chat) => ({ label: resolveChatTitle({ hostKey: host.key, chatId: chat.id, nativeTitle: chat.title, chatTitles, fallback: "New chat" }), value: chat.id })),
     ...(resultsChatId && !resultChats.some((chat) => chat.id === resultsChatId) ? [{ label: "A chat that's no longer here", value: resultsChatId }] : []),
   ];
 

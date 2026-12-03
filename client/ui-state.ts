@@ -1,7 +1,7 @@
 import type { BotListUi } from "../shared/bot";
 import type { LanguagePreference } from "../shared/i18n";
 
-/** 合并侧栏本地 UI 变更到最新持久化 ui，绝不覆盖全局设置字段（language / openChatsInPaseo / density / enableGenUi）。 */
+/** 合并侧栏本地 UI 变更到最新持久化 ui，绝不覆盖全局设置字段与独立键级持久化的 chatTitles。 */
 export function mergeSidebarUi(persisted: BotListUi, sidebarNext: BotListUi): BotListUi {
   return {
     ...sidebarNext,
@@ -9,7 +9,24 @@ export function mergeSidebarUi(persisted: BotListUi, sidebarNext: BotListUi): Bo
     openChatsInPaseo: persisted.openChatsInPaseo,
     density: persisted.density,
     enableGenUi: persisted.enableGenUi,
+    chatTitles: persisted.chatTitles,
   };
+}
+
+/** 将本地单键乐观重命名覆盖（null 表示恢复默认删除该键）叠加到最新持久化 chatTitles 上。 */
+export function applyPendingChatTitles(
+  persisted: Readonly<Record<string, string>> | undefined,
+  pending: Readonly<Record<string, string | null>>,
+): Record<string, string> {
+  const keys = Object.keys(pending);
+  if (keys.length === 0) return { ...(persisted ?? {}) };
+  const next: Record<string, string> = { ...(persisted ?? {}) };
+  for (const key of keys) {
+    const value = pending[key];
+    if (value) next[key] = value;
+    else delete next[key];
+  }
+  return next;
 }
 
 /**

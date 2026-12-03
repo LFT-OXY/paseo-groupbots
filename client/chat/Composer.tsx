@@ -7,7 +7,7 @@ import { useEffect, useMemo, useRef, useState, type ReactNode, type RefObject } 
 import { ActivityIndicator, Platform, Pressable, Text, View, useWindowDimensions, type TextInput as NativeTextInput } from "react-native";
 import { newAttachmentId, normalizeMimeType, preflightFile, toWire, type ComposerAttachment } from "../../shared/attachments";
 import { botSettings, type Bot } from "../../shared/bot";
-import { displayTitle } from "../../shared/chat";
+import { resolveChatTitle } from "../../shared/chat";
 import { chatTransferRpc, uploadRpc } from "../../shared/rpc";
 import { expandLearn, LEARN_COMMAND } from "../../shared/skills";
 import { AttachmentPill, PendingAttachmentPill } from "../AttachmentPill";
@@ -470,7 +470,8 @@ function ChatComposer({ colors, bot, host, agentId, running, layout, keyboardOpe
         onSelect: () => setTransferTarget((current) => (current ? { ...current, targetAgentId: null, targetChatTitle: null } : null)),
       },
       ...eligibleTargetChats.slice(0, 12).map((entry) => {
-        const chatTitle = entry.title?.trim() ? displayTitle(entry.title) : t("chat.newChat");
+        const chatTitles = settings.status === "ready" ? settings.values.ui?.chatTitles : undefined;
+        const chatTitle = resolveChatTitle({ hostKey: host.key, chatId: entry.id, nativeTitle: entry.title, chatTitles, fallback: t("chat.newChat") });
         return {
           label: chatTitle,
           icon: "MessageSquare",

@@ -1,0 +1,593 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>方向 B · 现代命令面板风 — Paseo 模型选择器</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script src="./data.js"></script>
+  <style>
+    .s0 { background: var(--surface0); }
+    .s1 { background: var(--surface1); }
+    .s2 { background: var(--surface2); }
+    .s3 { background: var(--surface3); }
+    .b-hair { border: 1px solid var(--border); }
+    .b-accent { border: 1px solid var(--border-accent); }
+    .fg { color: var(--foreground); }
+    .fg-m { color: var(--foreground-muted); }
+    .fg-x { color: var(--foreground-extra-muted); }
+    .row-hover:hover { background: var(--surface2); }
+    .trigger-wrap:hover .hover-tip { opacity: 1; pointer-events: auto; transform: translateY(0); }
+    .hover-tip {
+      opacity: 0;
+      pointer-events: none;
+      transform: translateY(4px);
+      transition: opacity 140ms cubic-bezier(0.22,1,0.36,1), transform 140ms cubic-bezier(0.22,1,0.36,1);
+    }
+    .popover-shadow { box-shadow: var(--shadow-popover); }
+    .seg-active {
+      background: var(--surface1);
+      color: var(--foreground);
+      border: 1px solid var(--border-accent);
+      box-shadow: var(--inset-highlight);
+    }
+  </style>
+</head>
+<body class="min-h-screen s0 fg">
+  <div id="standalone-bar" class="hidden border-b px-5 py-2.5 flex items-center justify-between" style="border-color: var(--border); background: var(--surface1);">
+    <div class="flex items-center gap-2.5">
+      <span class="mono text-[11px] px-1.5 py-0.5 rounded b-hair fg-m">方向 B</span>
+      <span class="text-[13px] font-medium">现代命令面板风</span>
+      <span class="text-[12px] fg-m">· 搜索优先 + 服务商 Tab + 分段思考控制</span>
+    </div>
+    <button id="theme-btn" class="ease px-2.5 py-1 rounded-md text-[12px] b-hair s2 fg hover:opacity-90">切换浅/深色</button>
+  </div>
+
+  <main class="max-w-[1220px] mx-auto px-4 md:px-6 py-5 grid grid-cols-1 lg:grid-cols-[minmax(0,1fr)_320px] gap-6 items-start">
+    <!-- 左：会话主区 + Composer -->
+    <section class="rounded-xl b-hair s1 flex flex-col min-h-[640px] relative overflow-visible">
+      <header class="h-10 px-4 border-b flex items-center justify-between shrink-0 rounded-t-xl" style="border-color: var(--border);">
+        <div class="flex items-center gap-2 min-w-0">
+          <span class="w-2 h-2 rounded-full" style="background: var(--status-success);"></span>
+          <span class="text-[13px] font-medium truncate">UI/原型设计师</span>
+          <span class="text-[12px] fg-x truncate">· 模型选择器视觉方案评审</span>
+        </div>
+        <div class="flex items-center gap-2">
+          <span id="session-badge" class="text-[11px] px-2 py-0.5 rounded b-hair fg-m"></span>
+          <button id="reset-demo-btn" class="ease text-[11px] px-2 py-0.5 rounded b-hair fg-m hover:text-[var(--foreground)]">重置状态</button>
+        </div>
+      </header>
+
+      <div class="flex-1 px-5 py-5 flex flex-col justify-between gap-4">
+        <div class="space-y-4 max-w-[680px]">
+          <div class="flex justify-end">
+            <div class="rounded-lg px-3.5 py-2.5 text-[13px] max-w-[82%]" style="background: var(--surface2); border: 1px solid var(--border);">
+              当接入 4 个以上服务商、十几个模型时，平铺折叠列表翻找太慢，有没有更快定位的交互？
+            </div>
+          </div>
+          <div class="space-y-1.5">
+            <div class="flex items-center gap-2 text-[12px] fg-m">
+              <span class="font-medium fg">UI/原型设计师</span>
+              <span id="stream-meta" class="mono text-[11px] fg-x"></span>
+            </div>
+            <p class="text-[13px] leading-relaxed fg-m">
+              方向 B 采用<strong class="font-medium fg">命令面板结构</strong>：顶部搜索优先，紧接横向服务商 Tab 平级切换，底部固定分段式思考强度滑块；触发区改用轻量无框幽灵样式 + 服务商字母微标 + 独立思考徽标。
+            </p>
+          </div>
+        </div>
+
+        <div id="toast-bar" class="hidden rounded-lg px-3 py-2 text-[12px] flex items-center justify-between gap-3 b-hair" style="background: var(--surface2);">
+          <span id="toast-text" class="truncate"></span>
+          <button id="toast-close" class="fg-m hover:text-[var(--foreground)] text-[11px]">关闭</button>
+        </div>
+      </div>
+
+      <!-- 底部 Composer -->
+      <div class="px-4 pb-4 pt-1 shrink-0">
+        <div class="rounded-xl p-3 flex flex-col gap-3 relative" style="background: var(--surface0); border: 1px solid var(--border-accent);">
+          <textarea
+            rows="2"
+            placeholder="给 UI/原型设计师发消息…"
+            class="w-full bg-transparent resize-none outline-none text-[13.5px] leading-relaxed fg placeholder:text-[var(--foreground-extra-muted)]"
+          ></textarea>
+
+          <div class="flex items-center justify-between gap-2">
+            <div class="flex items-center gap-1.5 min-w-0 flex-1 relative">
+              <button title="添加附件" class="ease w-7 h-7 rounded-md flex items-center justify-center fg-m row-hover shrink-0">
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>
+              </button>
+
+              <!-- 方向 B 触发器与命令面板 Popover -->
+              <div id="picker-root" class="relative min-w-0">
+                <div class="trigger-wrap relative inline-block max-w-full">
+                  <button
+                    id="picker-trigger"
+                    type="button"
+                    class="ease h-7 max-w-[320px] px-1.5 rounded-md flex items-center gap-1.5 text-left row-hover"
+                  >
+                    <!-- 服务商单字母几何微标 -->
+                    <span id="trigger-mono" class="mono w-[18px] h-[18px] rounded-[4px] flex items-center justify-center text-[11px] font-medium shrink-0 b-hair s2 fg-m"></span>
+                    <!-- 模型主名 -->
+                    <span id="trigger-model" class="text-[12.5px] font-medium truncate fg"></span>
+                    <!-- 独立思考微徽标（flex-none 永不截断） -->
+                    <span id="trigger-think-badge" class="mono text-[11px] px-1.5 py-0.5 rounded-[5px] shrink-0"></span>
+                    <!-- 覆盖状态小点 -->
+                    <span id="trigger-override-dot" class="hidden w-1.5 h-1.5 rounded-full shrink-0" style="background: var(--accent);" title="已覆盖 Bot 默认"></span>
+                    <svg id="trigger-chevron" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" class="shrink-0 fg-x"><path d="m6 9 6 6 6-6"/></svg>
+                  </button>
+
+                  <!-- Hover Tooltip -->
+                  <div class="hover-tip absolute left-0 bottom-9 z-40 w-[290px] rounded-lg px-2.5 py-2 b-accent s1 popover-shadow">
+                    <div class="flex items-center justify-between gap-2">
+                      <span id="tip-provider" class="text-[11px] fg-m"></span>
+                      <span id="tip-status" class="text-[11px]"></span>
+                    </div>
+                    <div id="tip-full-model" class="text-[12px] font-medium fg mt-0.5 break-all"></div>
+                    <div id="tip-id" class="mono text-[11px] fg-x truncate mt-0.5"></div>
+                    <div id="tip-thinking" class="text-[11px] fg-m mt-1 pt-1 border-t" style="border-color: var(--border);"></div>
+                  </div>
+                </div>
+
+                <!-- 宽 368px 命令面板 Popover -->
+                <div
+                  id="picker-popover"
+                  class="popover-enter absolute left-0 bottom-9 z-50 w-[368px] max-w-[calc(100vw-40px)] rounded-xl s1 b-accent popover-shadow overflow-hidden flex flex-col"
+                >
+                  <!-- 顶部大视野搜索框 -->
+                  <div class="px-3 py-2.5 border-b flex items-center gap-2" style="border-color: var(--border);">
+                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" class="fg-x shrink-0"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+                    <input
+                      id="popover-search"
+                      type="text"
+                      placeholder="输入关键词快速检索模型…"
+                      class="w-full bg-transparent outline-none text-[13px] fg placeholder:text-[var(--foreground-extra-muted)]"
+                    />
+                    <span id="search-kbd" class="mono text-[11px] px-1.5 py-0.5 rounded b-hair s2 fg-x shrink-0">/</span>
+                    <button id="search-clear" class="hidden text-[11px] fg-m hover:text-[var(--foreground)] px-1 shrink-0">清除</button>
+                  </div>
+
+                  <!-- 横向服务商 Tab 切换条（搜索时隐藏，切入全局检索） -->
+                  <div id="provider-tabs-bar" class="px-2.5 pt-2 pb-1.5 border-b flex items-center gap-1 overflow-x-auto thin-scroll" style="border-color: var(--border);"></div>
+
+                  <!-- 状态/Fork 提示区 -->
+                  <div id="tab-notice" class="hidden px-3 py-2 border-b text-[11.5px] flex items-center justify-between gap-2" style="border-color: var(--border);"></div>
+
+                  <!-- 模型列表（双行信息密度：主名 + 完整 ID） -->
+                  <div id="models-scroll" class="max-h-[260px] overflow-y-auto thin-scroll p-2 space-y-0.5"></div>
+
+                  <!-- 内联 Fork 确认条 -->
+                  <div id="fork-confirm" class="hidden border-t px-3 py-2.5 space-y-2" style="border-color: var(--border); background: var(--surface2);">
+                    <div class="text-[12px] font-medium fg">携带上下文 Fork 新会话</div>
+                    <div id="fork-confirm-desc" class="text-[11.5px] fg-m leading-snug"></div>
+                    <div class="flex items-center justify-end gap-1.5">
+                      <button id="fork-cancel" class="ease px-2.5 py-1 rounded-md text-[11.5px] b-hair s1 fg-m hover:text-[var(--foreground)]">取消</button>
+                      <button id="fork-ok" class="ease px-2.5 py-1 rounded-md text-[11.5px] font-medium" style="background: var(--accent); color: var(--accent-fg);">创建续聊</button>
+                    </div>
+                  </div>
+
+                  <!-- 底部固定：分段式思考强度控制（Segmented Control） -->
+                  <div id="thinking-footer" class="border-t px-3 py-2.5 space-y-1.5" style="border-color: var(--border); background: var(--surface0);">
+                    <div class="flex items-center justify-between">
+                      <span class="text-[11.5px] font-medium fg-m">思考强度</span>
+                      <div class="flex items-center gap-2">
+                        <span id="thinking-desc" class="text-[11px] fg-x"></span>
+                        <button id="restore-default-btn" class="hidden text-[11px] font-medium hover:underline" style="color: var(--accent);">恢复 Bot 默认</button>
+                      </div>
+                    </div>
+                    <div id="thinking-seg" class="p-0.5 rounded-lg s2 grid grid-cols-5 gap-0.5 b-hair"></div>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <div class="flex items-center gap-1.5 shrink-0">
+              <div title="上下文占用 38%" class="w-7 h-7 flex items-center justify-center fg-x">
+                <svg width="16" height="16" viewBox="0 0 20 20">
+                  <circle cx="10" cy="10" r="7" fill="none" stroke="var(--border-accent)" stroke-width="2"/>
+                  <circle cx="10" cy="10" r="7" fill="none" stroke="var(--foreground-muted)" stroke-width="2" stroke-dasharray="16.7 44" transform="rotate(-90 10 10)" stroke-linecap="round"/>
+                </svg>
+              </div>
+              <button title="发送" class="ease w-7 h-7 rounded-full flex items-center justify-center" style="background: var(--accent); color: var(--accent-fg);">
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 19V5M5 12l7-7 7 7"/></svg>
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 右：320px Bot 设置面板 ModelSection（与命令面板同源：服务商分段 + 模型列表 + 思考滑块） -->
+    <aside class="w-full lg:w-[320px] rounded-xl b-hair s1 overflow-hidden">
+      <div class="h-10 px-4 border-b flex items-center justify-between" style="border-color: var(--border);">
+        <span class="text-[13px] font-medium">Bot 设置 · 模型</span>
+        <span class="mono text-[11px] fg-x">320px</span>
+      </div>
+
+      <div class="p-4 space-y-4">
+        <div class="space-y-2">
+          <div class="flex items-center justify-between">
+            <h2 class="text-[12px] font-medium fg-m">默认模型配置</h2>
+            <span class="text-[11px] fg-x">新会话生效</span>
+          </div>
+
+          <div class="rounded-lg b-hair s0 overflow-hidden">
+            <!-- 服务商横向 Tab -->
+            <div id="set-provider-tabs" class="p-1.5 border-b grid grid-cols-4 gap-1" style="border-color: var(--border);"></div>
+
+            <!-- 快速搜索 + 模型选择列表 -->
+            <div class="p-2 space-y-1.5">
+              <div class="px-2 h-7 rounded-md b-hair s1 flex items-center gap-1.5">
+                <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" class="fg-x shrink-0"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+                <input id="set-search" type="text" placeholder="筛选当前服务商模型…" class="w-full bg-transparent outline-none text-[11.5px] fg placeholder:text-[var(--foreground-extra-muted)]" />
+              </div>
+              <div id="set-models-list" class="max-h-[168px] overflow-y-auto thin-scroll space-y-0.5"></div>
+            </div>
+
+            <!-- 底部同款思考强度 Segmented Control -->
+            <div class="border-t px-2.5 py-2.5 space-y-1.5 s1" style="border-color: var(--border);">
+              <div class="flex items-center justify-between">
+                <span class="text-[11.5px] fg-m">默认思考强度</span>
+                <span id="set-thinking-val" class="mono text-[11px] fg-x"></span>
+              </div>
+              <div id="set-thinking-seg" class="p-0.5 rounded-lg s2 grid grid-cols-5 gap-0.5 b-hair"></div>
+            </div>
+          </div>
+        </div>
+
+        <!-- 高级选项（可折叠） -->
+        <div class="pt-1 border-t space-y-2.5" style="border-color: var(--border);">
+          <button id="adv-toggle" type="button" class="ease w-full py-1 flex items-center justify-between text-left fg-m hover:text-[var(--foreground)]">
+            <span class="text-[12px] font-medium">高级选项</span>
+            <span class="flex items-center gap-1 text-[11px] fg-x">
+              <span id="adv-summary">本机</span>
+              <svg id="adv-chev" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" class="ease"><path d="m9 18 6-6-6-6"/></svg>
+            </span>
+          </button>
+
+          <div id="adv-body" class="hidden rounded-lg b-hair s0 p-3 space-y-3">
+            <div class="space-y-1">
+              <label class="text-[11.5px] fg-m block">运行宿主机</label>
+              <select id="host-select" class="w-full h-8 px-2.5 rounded-md b-hair s1 fg text-[12px] outline-none"></select>
+            </div>
+            <div class="space-y-1">
+              <label class="text-[11.5px] fg-m block">代理配置预设</label>
+              <select id="profile-select" class="w-full h-8 px-2.5 rounded-md b-hair s1 fg text-[12px] outline-none"></select>
+            </div>
+          </div>
+        </div>
+      </div>
+    </aside>
+  </main>
+
+  <script>
+    const D = window.PASEO_DATA;
+    D.injectSharedCss();
+
+    const params = new URLSearchParams(window.location.search);
+    if (params.get("embed") !== "1") document.getElementById("standalone-bar").classList.remove("hidden");
+    const themeCtrl = D.initThemeSync();
+    const themeBtn = document.getElementById("theme-btn");
+    if (themeBtn) themeBtn.addEventListener("click", () => themeCtrl.toggleTheme());
+
+    let bot = structuredClone(D.INITIAL_BOT);
+    let session = structuredClone(D.INITIAL_SESSION);
+    let popoverOpen = true;
+    let activeTabProvider = session.provider;
+    let searchQuery = "";
+    let pendingFork = null;
+    let setSearch = "";
+    let advOpen = false;
+
+    const el = (id) => document.getElementById(id);
+    function showToast(msg) {
+      el("toast-text").textContent = msg;
+      el("toast-bar").classList.remove("hidden");
+    }
+    el("toast-close").addEventListener("click", () => el("toast-bar").classList.add("hidden"));
+
+    function render() {
+      const prov = D.findProvider(session.provider);
+      const model = D.findModel(session.provider, session.model);
+      const thinking = D.findThinking(model, session.thinkingOptionId);
+      const split = D.splitModelLabel(model.label);
+      const isDefault = D.isSessionBotDefault(bot, session);
+      const hasThinking = (model.thinkingOptions || []).length > 0;
+
+      el("session-badge").textContent = isDefault ? "与 Bot 默认一致" : "当前会话已临时覆盖";
+      el("session-badge").style.color = isDefault ? "var(--foreground-muted)" : "var(--accent)";
+      el("session-badge").style.borderColor = isDefault ? "var(--border)" : "var(--accent-border)";
+      el("stream-meta").textContent = `${prov.label} · ${model.label}${thinking ? " · " + thinking.label : ""}`;
+
+      // 触发器
+      el("trigger-mono").textContent = prov.monogram;
+      el("trigger-model").textContent = split.primary;
+      el("trigger-think-badge").classList.toggle("hidden", !hasThinking);
+      if (hasThinking) {
+        el("trigger-think-badge").textContent = thinking ? thinking.short : "默认";
+        el("trigger-think-badge").style.background = isDefault ? "var(--surface2)" : "var(--accent-subtle)";
+        el("trigger-think-badge").style.color = isDefault ? "var(--foreground-muted)" : "var(--accent)";
+        el("trigger-think-badge").style.border = `1px solid ${isDefault ? "var(--border)" : "var(--accent-border)"}`;
+      }
+      el("trigger-override-dot").classList.toggle("hidden", isDefault);
+      el("picker-trigger").style.background = popoverOpen ? "var(--surface2)" : "transparent";
+      el("trigger-chevron").style.transform = popoverOpen ? "rotate(180deg)" : "rotate(0deg)";
+
+      // Tooltip
+      el("tip-provider").textContent = `服务商 · ${prov.label}`;
+      el("tip-status").textContent = isDefault ? "Bot 默认" : "已临时覆盖";
+      el("tip-status").style.color = isDefault ? "var(--foreground-extra-muted)" : "var(--accent)";
+      el("tip-full-model").textContent = model.label;
+      el("tip-id").textContent = model.id;
+      el("tip-thinking").textContent = hasThinking ? `思考强度：${thinking ? thinking.label + " · " + thinking.desc : "跟随默认"}` : "无思考强度选项";
+
+      // Popover
+      el("picker-popover").classList.toggle("hidden", !popoverOpen);
+      const q = searchQuery.trim().toLowerCase();
+      el("search-kbd").classList.toggle("hidden", Boolean(q));
+      el("search-clear").classList.toggle("hidden", !q);
+      el("provider-tabs-bar").classList.toggle("hidden", Boolean(q));
+
+      // 服务商 Tab（当前服务商优先）
+      const orderedProvs = [prov, ...D.PROVIDERS.filter((p) => p.provider !== prov.provider)];
+      el("provider-tabs-bar").innerHTML = orderedProvs.map((p) => {
+        const isCurrent = p.provider === session.provider;
+        const isTabActive = p.provider === activeTabProvider;
+        return `
+          <button data-tab="${p.provider}" class="ease px-2.5 py-1 rounded-md text-[12px] flex items-center gap-1.5 shrink-0" style="background:${isTabActive ? "var(--surface2)" : "transparent"}; color:${isTabActive ? "var(--foreground)" : "var(--foreground-muted)"}; font-weight:${isTabActive ? "500" : "400"}; border:1px solid ${isTabActive ? "var(--border-accent)" : "transparent"};">
+            ${isCurrent ? `<span class="w-1.5 h-1.5 rounded-full" style="background:var(--accent);"></span>` : ""}
+            <span>${p.label}</span>
+          </button>`;
+      }).join("");
+      el("provider-tabs-bar").querySelectorAll("button").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          activeTabProvider = btn.dataset.tab;
+          pendingFork = null;
+          render();
+        });
+      });
+
+      // Tab Notice（跨服务商 Tab 顶部明确提示 Fork）
+      const isCrossTab = !q && activeTabProvider !== session.provider;
+      el("tab-notice").classList.toggle("hidden", !isCrossTab);
+      if (isCrossTab) {
+        const targetP = D.findProvider(activeTabProvider);
+        el("tab-notice").style.background = "var(--status-warning-bg)";
+        el("tab-notice").style.color = "var(--status-warning)";
+        el("tab-notice").innerHTML = `
+          <span class="flex items-center gap-1.5">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" class="shrink-0"><circle cx="6" cy="6" r="2.5"/><circle cx="18" cy="6" r="2.5"/><circle cx="12" cy="18" r="2.5"/><path d="M6 8.5v2a3 3 0 0 0 3 3h6a3 3 0 0 0 3-3v-2M12 13.5v2"/></svg>
+            切换至 ${targetP.label} 将携带上下文新建续聊（Fork）
+          </span>`;
+      }
+
+      // 列表内容：搜索模式显示全服务商匹配；否则显示当前 Tab 服务商
+      let rows = [];
+      if (q) {
+        D.PROVIDERS.forEach((p) => {
+          p.models.forEach((m) => {
+            if (m.label.toLowerCase().includes(q) || m.id.toLowerCase().includes(q) || p.label.toLowerCase().includes(q)) {
+              rows.push({ p, m });
+            }
+          });
+        });
+      } else {
+        const tp = D.findProvider(activeTabProvider);
+        rows = tp.models.map((m) => ({ p: tp, m }));
+      }
+
+      el("models-scroll").innerHTML = rows.length
+        ? rows.map(({ p, m }) => {
+            const sp = D.splitModelLabel(m.label);
+            const selected = session.provider === p.provider && session.model === m.id;
+            const isBotDef = bot.provider === p.provider && bot.model === m.id;
+            const cross = p.provider !== session.provider;
+            return `
+              <button data-p="${p.provider}" data-m="${m.id}" class="ease w-full px-2.5 py-2 rounded-lg flex items-center justify-between gap-2 text-left" style="background:${selected ? "var(--surface2)" : "transparent"};">
+                <div class="min-w-0 flex-1">
+                  <div class="flex items-center gap-1.5">
+                    <span class="text-[12.5px] truncate ${selected ? "font-medium fg" : "fg"}">${sp.primary}</span>
+                    ${q ? `<span class="text-[11px] px-1.5 py-0.5 rounded b-hair fg-m shrink-0">${p.label}</span>` : ""}
+                    ${isBotDef ? `<span class="text-[11px] px-1.5 py-0.5 rounded b-hair fg-m shrink-0">Bot 默认</span>` : ""}
+                  </div>
+                  <div class="mono text-[11px] fg-x truncate mt-0.5">${sp.secondary || m.id}</div>
+                </div>
+                <div class="shrink-0 flex items-center gap-1.5">
+                  ${cross ? `<span class="mono text-[11px] px-1.5 py-0.5 rounded b-hair fg-x">Fork</span>` : ""}
+                  ${selected ? `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="var(--accent)" stroke-width="2"><path d="M20 6 9 17l-5-5"/></svg>` : ""}
+                </div>
+              </button>`;
+          }).join("")
+        : `<div class="py-7 text-center text-[12px] fg-x">没有找到与「${searchQuery}」匹配的模型</div>`;
+
+      el("models-scroll").querySelectorAll("button").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const tp = D.findProvider(btn.dataset.p);
+          const tm = D.findModel(btn.dataset.p, btn.dataset.m);
+          if (tp.provider !== session.provider) {
+            pendingFork = { provider: tp, model: tm };
+            render();
+          } else {
+            session.model = tm.id;
+            if (session.thinkingOptionId && !(tm.thinkingOptions || []).some((t) => t.id === session.thinkingOptionId)) {
+              session.thinkingOptionId = null;
+            }
+            pendingFork = null;
+            showToast(`已原地切换模型为 ${tm.label}`);
+            render();
+          }
+        });
+      });
+
+      // Fork 确认条
+      el("fork-confirm").classList.toggle("hidden", !pendingFork);
+      if (pendingFork) {
+        el("fork-confirm-desc").textContent = `当前会话 (${prov.label}) 将保留，新会话将使用 ${pendingFork.provider.label} · ${pendingFork.model.label} 继续。`;
+      }
+
+      // 底部思考强度 Segmented Control
+      el("restore-default-btn").classList.toggle("hidden", isDefault);
+      el("thinking-footer").classList.toggle("hidden", !hasThinking);
+      if (hasThinking) {
+        el("thinking-desc").textContent = thinking ? thinking.desc : "跟随模型默认";
+        const opts = [{ id: null, short: "默认" }, ...model.thinkingOptions];
+        el("thinking-seg").innerHTML = opts.map((o) => {
+          const active = (session.thinkingOptionId || null) === o.id;
+          return `<button data-think="${o.id ?? ""}" class="ease h-7 rounded-md text-[11.5px] ${active ? "seg-active font-medium" : "fg-m hover:text-[var(--foreground)]"}">${o.short}</button>`;
+        }).join("");
+        el("thinking-seg").querySelectorAll("button").forEach((btn) => {
+          btn.addEventListener("click", () => {
+            session.thinkingOptionId = btn.dataset.think || null;
+            showToast(`思考强度已切换为「${session.thinkingOptionId ? D.findThinking(model, session.thinkingOptionId).label : "默认"}」`);
+            render();
+          });
+        });
+      }
+
+      renderSettings();
+    }
+
+    function renderSettings() {
+      const bProv = D.findProvider(bot.provider);
+      const bModel = D.findModel(bot.provider, bot.model);
+      const bThinking = D.findThinking(bModel, bot.thinkingOptionId);
+
+      // 服务商 Tab
+      el("set-provider-tabs").innerHTML = D.PROVIDERS.map((p) => {
+        const active = p.provider === bot.provider;
+        return `<button data-sp="${p.provider}" class="ease h-7 rounded-md text-[11.5px] truncate px-1 ${active ? "seg-active font-medium" : "fg-m hover:text-[var(--foreground)]"}">${p.label}</button>`;
+      }).join("");
+      el("set-provider-tabs").querySelectorAll("button").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          bot.provider = btn.dataset.sp;
+          const np = D.findProvider(bot.provider);
+          bot.model = (np.models.find((m) => m.isDefault) || np.models[0]).id;
+          bot.thinkingOptionId = null;
+          showToast(`Bot 默认服务商已切换为 ${np.label}`);
+          render();
+        });
+      });
+
+      // 模型列表
+      const sq = setSearch.trim().toLowerCase();
+      const ms = bProv.models.filter((m) => !sq || m.label.toLowerCase().includes(sq) || m.id.toLowerCase().includes(sq));
+      el("set-models-list").innerHTML = ms.length
+        ? ms.map((m) => {
+            const sel = bot.model === m.id;
+            const sp = D.splitModelLabel(m.label);
+            return `
+              <button data-sm="${m.id}" class="ease w-full px-2 py-1.5 rounded-md flex items-center justify-between gap-2 text-left" style="background:${sel ? "var(--surface2)" : "transparent"};">
+                <div class="min-w-0">
+                  <div class="text-[12px] truncate ${sel ? "font-medium fg" : "fg"}">${sp.primary}</div>
+                  ${sp.secondary ? `<div class="mono text-[11px] fg-x truncate">${sp.secondary}</div>` : ""}
+                </div>
+                ${sel ? `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="var(--accent)" stroke-width="2" class="shrink-0"><path d="M20 6 9 17l-5-5"/></svg>` : ""}
+              </button>`;
+          }).join("")
+        : `<div class="py-4 text-center text-[11.5px] fg-x">无匹配模型</div>`;
+
+      el("set-models-list").querySelectorAll("button").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          bot.model = btn.dataset.sm;
+          const nm = D.findModel(bot.provider, bot.model);
+          if (bot.thinkingOptionId && !(nm.thinkingOptions || []).some((t) => t.id === bot.thinkingOptionId)) {
+            bot.thinkingOptionId = null;
+          }
+          showToast(`Bot 默认模型已更新为 ${nm.label}`);
+          render();
+        });
+      });
+
+      // 思考强度 Segmented Control
+      const opts = bModel.thinkingOptions || [];
+      el("set-thinking-val").textContent = bThinking ? bThinking.label : "默认";
+      const allOpts = [{ id: null, short: "默认" }, ...opts];
+      el("set-thinking-seg").innerHTML = opts.length
+        ? allOpts.map((o) => {
+            const active = (bot.thinkingOptionId || null) === o.id;
+            return `<button data-st="${o.id ?? ""}" class="ease h-7 rounded-md text-[11px] ${active ? "seg-active font-medium" : "fg-m hover:text-[var(--foreground)]"}">${o.short}</button>`;
+          }).join("")
+        : `<span class="col-span-5 py-1 text-center text-[11px] fg-x">该模型无思考强度选项</span>`;
+
+      el("set-thinking-seg").querySelectorAll("button").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          bot.thinkingOptionId = btn.dataset.st || null;
+          render();
+        });
+      });
+
+      // 高级选项
+      el("adv-body").classList.toggle("hidden", !advOpen);
+      el("adv-chev").style.transform = advOpen ? "rotate(90deg)" : "rotate(0deg)";
+      const host = D.HOSTS.find((h) => h.id === bot.hostId) || D.HOSTS[0];
+      el("adv-summary").textContent = host.isLocal ? "本机" : host.label;
+      el("host-select").innerHTML = D.HOSTS.map((h) => `<option value="${h.id}" ${h.id === bot.hostId ? "selected" : ""}>${h.label}${h.status === "offline" ? " (离线)" : ""}</option>`).join("");
+      el("profile-select").innerHTML = `<option value="">自定义配置</option>` + D.PROFILES.map((pf) => `<option value="${pf.id}" ${pf.id === bot.profileId ? "selected" : ""}>${pf.name}</option>`).join("");
+    }
+
+    el("picker-trigger").addEventListener("click", (e) => {
+      e.stopPropagation();
+      popoverOpen = !popoverOpen;
+      if (popoverOpen) activeTabProvider = session.provider;
+      pendingFork = null;
+      render();
+    });
+    document.addEventListener("click", (e) => {
+      if (popoverOpen && !el("picker-root").contains(e.target)) {
+        popoverOpen = false;
+        pendingFork = null;
+        render();
+      }
+    });
+    el("popover-search").addEventListener("input", (e) => { searchQuery = e.target.value; render(); });
+    el("search-clear").addEventListener("click", () => { searchQuery = ""; el("popover-search").value = ""; render(); });
+    el("restore-default-btn").addEventListener("click", () => {
+      session.provider = bot.provider;
+      session.model = bot.model;
+      session.thinkingOptionId = bot.thinkingOptionId;
+      activeTabProvider = session.provider;
+      showToast("已恢复为 Bot 默认配置");
+      render();
+    });
+    el("fork-cancel").addEventListener("click", () => { pendingFork = null; render(); });
+    el("fork-ok").addEventListener("click", () => {
+      if (!pendingFork) return;
+      session.provider = pendingFork.provider.provider;
+      session.model = pendingFork.model.id;
+      session.thinkingOptionId = null;
+      activeTabProvider = session.provider;
+      const msg = `已携带上下文 Fork 新会话 → ${pendingFork.provider.label} · ${pendingFork.model.label}`;
+      pendingFork = null;
+      popoverOpen = false;
+      showToast(msg);
+      render();
+    });
+    el("set-search").addEventListener("input", (e) => { setSearch = e.target.value; renderSettings(); });
+    el("adv-toggle").addEventListener("click", () => { advOpen = !advOpen; renderSettings(); });
+    el("host-select").addEventListener("change", (e) => { bot.hostId = e.target.value; renderSettings(); });
+    el("profile-select").addEventListener("change", (e) => {
+      const pf = D.PROFILES.find((x) => x.id === e.target.value);
+      bot.profileId = e.target.value;
+      if (pf) {
+        bot.provider = pf.provider;
+        bot.model = pf.model;
+        bot.thinkingOptionId = pf.thinkingOptionId;
+        showToast(`已套用预设「${pf.name}」`);
+      }
+      render();
+    });
+    el("reset-demo-btn").addEventListener("click", () => {
+      bot = structuredClone(D.INITIAL_BOT);
+      session = structuredClone(D.INITIAL_SESSION);
+      activeTabProvider = session.provider;
+      popoverOpen = true;
+      searchQuery = "";
+      el("popover-search").value = "";
+      pendingFork = null;
+      el("toast-bar").classList.add("hidden");
+      render();
+    });
+
+    render();
+  </script>
+</body>
+</html>

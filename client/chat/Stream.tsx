@@ -189,6 +189,28 @@ export function ChatStream({ colors, chat, api, agentId, compact, platform, type
     if (!initialFollow.current) maybeLoadOlder();
   };
 
+  const webScrollRafRef = useRef<number | null>(null);
+  const cancelScheduledWebScroll = useCallback(() => {
+    if (webScrollRafRef.current !== null && typeof cancelAnimationFrame === "function") {
+      cancelAnimationFrame(webScrollRafRef.current);
+      webScrollRafRef.current = null;
+    }
+  }, []);
+  const scheduleWebScrollToEnd = useCallback(() => {
+    if (inverted || !visibleRef.current) return;
+    if (typeof requestAnimationFrame !== "function") {
+      scrollWebListToEnd(webList.current);
+      return;
+    }
+    if (webScrollRafRef.current !== null) return;
+    webScrollRafRef.current = requestAnimationFrame(() => {
+      webScrollRafRef.current = null;
+      if (!visibleRef.current) return;
+      if (initialFollow.current || nearBottomRef.current) scrollWebListToEnd(webList.current);
+    });
+  }, [inverted]);
+  useEffect(() => cancelScheduledWebScroll, [cancelScheduledWebScroll]);
+
   const onContentSizeChange = (_width: number, height: number) => {
     if (!inverted && !visibleRef.current) return;
     const previous = metrics.current.content;
@@ -221,22 +243,26 @@ export function ChatStream({ colors, chat, api, agentId, compact, platform, type
       anchor.prevHeight = height;
       return;
     }
-    if ((initialFollow.current || nearBottomRef.current) && height !== previous) scrollWebListToEnd(webList.current);
+    if ((initialFollow.current || nearBottomRef.current) && height !== previous) scheduleWebScrollToEnd();
   };
 
   const onLayout = (event: LayoutChangeEvent) => {
     if (!inverted && !visibleRef.current) return;
-    metrics.current.viewport = event.nativeEvent.layout.height;
-    if (!inverted && (initialFollow.current || nearBottomRef.current)) scrollWebListToEnd(webList.current);
+    const prevViewport = metrics.current.viewport;
+    const nextViewport = event.nativeEvent.layout.height;
+    metrics.current.viewport = nextViewport;
+    if (!inverted && (initialFollow.current || nearBottomRef.current) && nextViewport !== prevViewport) {
+      scheduleWebScrollToEnd();
+    }
   };
 
   useEffect(() => {
     if (inverted || chat.loading || !visible) return;
     return watchWebListSize(webList.current, () => {
       if (!visibleRef.current) return;
-      if (initialFollow.current || nearBottomRef.current) scrollWebListToEnd(webList.current);
+      if (initialFollow.current || nearBottomRef.current) scheduleWebScrollToEnd();
     });
-  }, [inverted, chat.loading, visible]);
+  }, [inverted, chat.loading, visible, scheduleWebScrollToEnd]);
 
   // Web 端从隐藏态切回可见态时，按隐藏前的状态恢复贴底或原阅读位置。
   useEffect(() => {

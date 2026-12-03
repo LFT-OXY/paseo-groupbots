@@ -192,6 +192,12 @@ interface RenameDialogProps {
   initialValue: string;
   placeholder?: string;
   submitLabel?: string;
+  /** 允许留空提交（用于清空自定义会话名并恢复默认标题）。 */
+  allowEmpty?: boolean;
+  /** 是否显示“恢复默认名称”快捷操作（仅当前存在自定义名称时展示）。 */
+  canReset?: boolean;
+  resetLabel?: string;
+  maxLength?: number;
   onClose(): void;
   onSubmit(value: string): Promise<void> | void;
 }
@@ -200,30 +206,36 @@ interface RenameDialogProps {
  * Paseo's AdaptiveRenameModal (components/rename-modal.tsx): the current name selected
  * in one input, the error inline, Cancel and Rename side by side. It stays open on errors.
  */
-export function RenameDialog({ colors, title, initialValue, placeholder, submitLabel, onClose, onSubmit }: RenameDialogProps) {
+export function RenameDialog({ colors, title, initialValue, placeholder, submitLabel, allowEmpty = false, canReset = false, resetLabel, maxLength, onClose, onSubmit }: RenameDialogProps) {
   const { t: tr } = useI18n();
   const effectiveSubmitLabel = submitLabel ?? tr("common.rename");
   const [draft, setDraft] = useState(initialValue);
   const [error, setError] = useState<string | null>(null);
   const [pending, setPending] = useState(false);
-  const invalid = !draft.trim();
-  const submitDisabled = pending || draft === initialValue || invalid;
+  const trimmed = draft.trim();
+  const invalid = !allowEmpty && !trimmed;
+  const unchanged = draft === initialValue;
+  const submitDisabled = pending || unchanged || invalid;
 
-  const submit = async () => {
-    if (pending || draft === initialValue) return;
-    if (invalid) {
-      setError(tr("common.nameRequired"));
-      return;
-    }
+  const submitValue = async (value: string) => {
     try {
       setPending(true);
-      await onSubmit(draft.trim());
+      await onSubmit(value);
       setPending(false);
       onClose();
     } catch (err) {
       setPending(false);
       setError(err instanceof Error && err.message ? err.message : tr("common.unableToSave"));
     }
+  };
+
+  const submit = async () => {
+    if (pending || unchanged) return;
+    if (invalid) {
+      setError(tr("common.nameRequired"));
+      return;
+    }
+    await submitValue(trimmed);
   };
   const cancel = () => {
     if (!pending) onClose();
@@ -236,6 +248,7 @@ export function RenameDialog({ colors, title, initialValue, placeholder, submitL
           <TextInput
             accessibilityLabel={title}
             defaultValue={initialValue}
+            maxLength={maxLength}
             onChangeText={(value) => {
               setDraft(value);
               setError(null);
@@ -260,6 +273,19 @@ export function RenameDialog({ colors, title, initialValue, placeholder, submitL
               fontSize: ui(14),
             }}
           />
+          {canReset && allowEmpty ? (
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={resetLabel ?? tr("dialog.renameChat.reset")}
+              disabled={pending}
+              onPress={() => void submitValue("")}
+              style={({ pressed }) => ({ alignSelf: "flex-start", paddingVertical: 2, opacity: pending ? 0.5 : pressed ? 0.7 : 1 })}
+            >
+              <Text style={{ fontSize: ui(12), color: colors.accent }}>
+                {resetLabel ?? tr("dialog.renameChat.reset")}
+              </Text>
+            </Pressable>
+          ) : null}
           {error ? <Text accessibilityRole="alert" style={{ color: colors.statusDanger, fontSize: ui(14) }}>{error}</Text> : null}
           <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
             <DialogButton colors={colors} label={tr("common.cancel")} disabled={pending} onPress={cancel} />
@@ -346,6 +372,7 @@ export interface ChatMenuActions {
   pinned: boolean;
   /** 已归档会话提供「恢复会话」与「携带上下文继续新聊」，隐藏置顶/排序/归档。 */
   archived?: boolean;
+  onRename?: () => void;
   onCopyPath(): void;
   onCopyId(): void;
   onCopyTranscript(): Promise<void>;
@@ -361,11 +388,15 @@ export interface ChatMenuActions {
 
 /** The chat menu, after Paseo's workspace menu (sidebar/sidebar-workspace-menu.tsx). */
 export function chatMenuEntries(actions: ChatMenuActions): MenuEntry[] {
-  const entries: MenuEntry[] = [
+  const entries: MenuEntry[] = [];
+  if (actions.onRename) {
+    entries.push({ label: t("menu.renameChat"), icon: "Pencil", onSelect: actions.onRename });
+  }
+  entries.push(
     { label: t("menu.copyPath"), icon: "Copy", onSelect: actions.onCopyPath },
     { label: t("menu.copyChatId"), icon: "Copy", onSelect: actions.onCopyId },
     { label: t("menu.copyTranscript"), icon: "FileText", pendingLabel: t("menu.copying"), onSelect: actions.onCopyTranscript },
-  ];
+  );
   if (!actions.archived) {
     entries.push({ label: actions.pinned ? t("common.unpin") : t("common.pin"), icon: actions.pinned ? "PinOff" : "Pin", onSelect: actions.onTogglePin });
     if (actions.move) {

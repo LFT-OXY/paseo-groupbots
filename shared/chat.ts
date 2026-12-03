@@ -6,11 +6,54 @@ export const ROUTINE_LABEL = "paseo-bots.routine";
 /** 跨服务商续聊（Fork）时记录来源会话 ID 的标签。 */
 export const FORKED_FROM_LABEL = "paseo-bots.forkedFrom";
 /** Longest title Paseo accepts (protocol/agent-title-limits.ts). */
-const MAX_TITLE_CHARS = 200;
+export const MAX_TITLE_CHARS = 200;
+
+/** 生成自定义会话标题的跨宿主机唯一键。 */
+export function chatTitleKey(hostKey: string, chatId: string): string {
+  return `${hostKey}:${chatId}`;
+}
+
+/** 规范化用户输入的会话标题（去除首尾空白并按 Paseo 标题上限截断）。 */
+export function normalizeChatTitle(title: string | null | undefined): string {
+  return (title ?? "").trim().slice(0, MAX_TITLE_CHARS);
+}
+
+/** 更新或清除自定义会话标题映射（空值自动删除该键以恢复默认标题）。 */
+export function setChatTitleOverride(
+  chatTitles: Readonly<Record<string, string>> | undefined,
+  hostKey: string,
+  chatId: string,
+  nextTitle: string | null | undefined,
+): Record<string, string> {
+  const key = chatTitleKey(hostKey, chatId);
+  const normalized = normalizeChatTitle(nextTitle);
+  const next: Record<string, string> = { ...(chatTitles ?? {}) };
+  if (normalized) next[key] = normalized;
+  else delete next[key];
+  return next;
+}
 
 /** Older chats were titled "[Bot Name] …"; places grouped by bot show them without the prefix. */
 export function displayTitle(title: string | null | undefined): string {
   return (title ?? "").replace(/^\[[^\]]*\]\s*/, "") || "New chat";
+}
+
+/** 统一解析会话展示标题：自定义名称（trim 非空）> 原生标题（displayTitle）> fallback。 */
+export function resolveChatTitle(input: {
+  hostKey: string;
+  chatId: string | null;
+  nativeTitle?: string | null;
+  chatTitles?: Readonly<Record<string, string>>;
+  fallback: string;
+}): string {
+  const { hostKey, chatId, nativeTitle, chatTitles, fallback } = input;
+  if (chatId) {
+    const custom = chatTitles?.[chatTitleKey(hostKey, chatId)]?.trim();
+    if (custom) return custom;
+  }
+  const native = nativeTitle?.trim();
+  if (native) return displayTitle(native);
+  return fallback;
 }
 
 /** Where a bot's chats live. */
