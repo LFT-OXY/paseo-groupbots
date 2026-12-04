@@ -44,7 +44,7 @@ import { newUuid } from "../shared/uuid";
 import { ui, useTypeScale } from "./typography";
 import { mergeBotEdit, type BotEdit } from "../shared/bot-edits";
 import { useSurfaceVisibility } from "./useSurfaceVisibility";
-import { useDraftStore, insertDraftText, clearQueuedMessages } from "./chat/composer/drafts";
+import { useDraftStore, clearQueuedMessages } from "./chat/composer/drafts";
 import { composerDraftKey } from "./chat/composer/logic";
 import { beginDraftCreation } from "./chat/composer/draft-creation";
 import { copyOptimisticTo, enqueueOptimistic, optimisticChatKey, recordDraftStarted, removeOptimistic, useDraftStartedChatId } from "./chat/optimistic";
@@ -53,6 +53,8 @@ import { applyPendingChatTitles, mergeSidebarUi } from "./ui-state";
 import { DEFAULT_GROUP_LOOP_CAP, groupDeleteRoomRpc, type GroupRoomSummary } from "../shared/group-room";
 import { GROUP_ROOMS_QUERY_KEY, groupRoomQueryKey, useGroupActions, useGroupRoomSnapshot, useGroupRooms } from "./group/data";
 import { StreamSidebar } from "./group/StreamSidebar";
+import { useGroupUnread } from "./group/unread";
+import { loadConversationContext, stripConversationContext } from "./chat/composer/conversation-context";
 import { TalentDirectoryView } from "./group/TalentDirectoryView";
 import { GroupChatPane } from "./group/GroupChatPane";
 import { bindViewMemoryStorage, isGroupListSettled, getLastActiveView, setLastActiveView, resolveLastActiveView, clearGroupViewMemory, clearDirectViewMemory } from "./lib/view-memory";
@@ -168,6 +170,7 @@ function BotsSurfaceContent({ theme, layout, host, navigation, params, screen = 
   const [creating, setCreating] = useState(false);
   /** The team map replaces the chat pane while open. */
   const [teamMap, setTeamMap] = useState(screen === "bot-teams");
+  const groupUnread = useGroupUnread(deviceStorage, host.id, groupRoomsQuery.data ?? [], surfaceVisibility.visible && !teamMap && !talentOpen ? activeGroupRoomId : null);
   const [editingTeam, setEditingTeam] = useState<BotGroup | "new" | null>(null);
   const [teamFile, setTeamFile] = useState(false);
   /** Skills & Tools replaces the bot list and chat while open; `target` is its page (null: the list, on compact). */
@@ -597,11 +600,14 @@ function BotsSurfaceContent({ theme, layout, host, navigation, params, screen = 
   const continueGroupIn1v1 = async (roomId: string, targetBotId: string) => {
     const targetBot = allBots.find((b) => b.id === targetBotId);
     if (!targetBot) return;
-    const { draftText } = await groupActions.handoffSummary({ roomId, targetBotId });
     const botHost = resolveHost(targetBot.hostId);
+    const key = composerDraftKey(botHost.key, targetBot.id, null);
+    const loading = loadConversationContext(draftStore, key, activeGroupQuery.data?.room.name ?? "", async () => {
+      const result = await groupActions.handoffSummary({ roomId, targetBotId });
+      return { source: result.roomName, summary: result.summaryText ?? result.draftText };
+    });
     select({ botId: targetBot.id, chatId: null }, { open: false, section: null }, { forceEmbedded: true });
-    await insertDraftText(draftStore, composerDraftKey(botHost.key, targetBot.id, null), draftText);
-    toast.show(t("group.continue1v1.toast", { name: targetBot.name }), { variant: "success" });
+    await loading;
   };
 
   const openPanel = (bot: Bot, section: SectionId | null) => {
@@ -1021,6 +1027,7 @@ function BotsSurfaceContent({ theme, layout, host, navigation, params, screen = 
       colors={colors}
       bots={allBots}
       rooms={groupRoomsQuery.data ?? []}
+      unreadCounts={groupUnread}
       ui={listUi}
       localHost={localHost}
       activeGroupRoomId={activeGroupRoomId}
@@ -1252,6 +1259,7 @@ function BotsSurfaceContent({ theme, layout, host, navigation, params, screen = 
       onSteerThread={async (threadId, text) => {
         await groupActions.steerThread({ roomId: activeGroupRoomId, threadId, text });
       }}
+      onStopMainTurn={async (target) => { await groupActions.stopMainTurn({ roomId: activeGroupRoomId, ...target }); }}
       onStopThread={async (threadId) => {
         await groupActions.stopThread({ roomId: activeGroupRoomId, threadId });
       }}
@@ -1744,6 +1752,7 @@ function SelectedChat({ colors, bot, library, selection, selectionIdentity, loca
       // The plugin's tools and connected apps go through this host's relay, so only bots here get them.
       const agentId = newUuid();
       const plugin = host.isLocal ? await mountServers({ botId: bot.id, agentId }) : {};
+      const visiblePrompt = stripConversationContext(message.text);
       const id = await startBotChat(host.api, {
         bot,
         library,
@@ -1751,7 +1760,7 @@ function SelectedChat({ colors, bot, library, selection, selectionIdentity, loca
         plugin,
         placement,
         prompt: message.text,
-        title,
+        title: title ?? (visiblePrompt.attached ? normalizeChatTitle(visiblePrompt.text) || t("chat.newChat") : undefined),
         systemPrompt,
         images: message.images,
         attachments: message.attachments,

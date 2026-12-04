@@ -523,64 +523,82 @@ describe("P1-01 等待子孙线程的停止入口", () => {
     return { parent, threads };
   }
 
-  for (const surface of ["主消息流", "右侧抽屉"] as const) {
-    it.each([
-      ["running", false],
-      ["permission", false],
-      ["running", true],
-      ["permission", true],
-    ] as const)(`${surface}：子孙 %s（多层=%s）时可停止父线程，结束后隐藏`, async (status, nested) => {
-      const { parent, threads } = makeTree(status, nested);
-      const snapshot = makeSnapshot({ threads });
-      snapshot.messages = [{
-        id: "parent-card", roomId: "room-v6", seq: 1, kind: "thread_card",
-        senderBotId: null, text: "", mentions: [], threadId: parent.id,
-        attachments: [], createdAt: parent.createdAt,
-      }];
-      const onStopThread = vi.fn(async () => {});
-      const renderSurface = () => surface === "主消息流"
-        ? createElement(GroupChatPane, { ...basePaneProps(snapshot), onStopThread })
-        : createElement(GroupRightDrawer, {
-          colors, mode: "threads", room: snapshot.room, threads: snapshot.threads,
-          delegations: [], library: [], botsById, teamNameByBotId: new Map(),
-          expandedThreadId: parent.id, compact: false, readOnly: !!snapshot.room.archivedAt,
-          onClose: vi.fn(), onInviteMembers: vi.fn(), onSetPrimary: vi.fn(),
-          onToggleMemberStatus: vi.fn(), onContinue1v1: vi.fn(), onRemoveMember: vi.fn(),
-          onFocusThread: vi.fn(), onSteerThread: vi.fn(async () => {}), onStopThread,
-        });
-      const stopButtons = () => tree!.root.findAllByType("Pressable" as never)
-        .filter((node) => node.findAllByType("Text" as never)
-          .some((text) => ["Stop", "停止"].includes(String(text.props.children))));
-      await act(async () => { tree = create(renderSurface()); });
-      if (surface === "主消息流") {
-        const card = tree!.root.findAllByType("Pressable" as never)
-          .find((node) => node.findAllByType("Text" as never)
-            .some((text) => text.props.children === parent.title));
-        expect(card).toBeTruthy();
-        await act(async () => { card!.props.onPress(); });
-      }
-      expect(stopButtons()).toHaveLength(1);
-      expect(stopButtons()[0]!.props.disabled).toBe(false);
-      await act(async () => { stopButtons()[0]!.props.onPress(); });
-      expect(onStopThread).toHaveBeenCalledExactlyOnceWith(parent.id);
+  it.each([
+    ["running", false],
+    ["permission", false],
+    ["running", true],
+    ["permission", true],
+  ] as const)("主消息流：子孙 %s（多层=%s）时微胶囊直达独立会话，停止由右侧抽屉承担", async (status, nested) => {
+    const { parent, threads } = makeTree(status, nested);
+    const snapshot = makeSnapshot({ threads });
+    snapshot.messages = [{
+      id: "parent-card", roomId: "room-v6", seq: 1, kind: "thread_card",
+      senderBotId: null, text: "", mentions: [], threadId: parent.id,
+      attachments: [], createdAt: parent.createdAt,
+    }];
+    const onStopThread = vi.fn(async () => {});
+    const onOpenAgentSession = vi.fn();
+    const stopButtons = () => tree!.root.findAllByType("Pressable" as never)
+      .filter((node) => node.findAllByType("Text" as never)
+        .some((text) => ["Stop", "停止"].includes(String(text.props.children))));
 
-      // 取消、错误和归档不能因仍有活跃子孙而出现停止入口。
-      for (const parentStatus of ["canceled", "error"] as const) {
-        snapshot.threads = snapshot.threads.map((thread) => thread.id === parent.id ? { ...thread, status: parentStatus } : thread);
-        await act(async () => { tree!.update(renderSurface()); });
-        expect(stopButtons()).toHaveLength(0);
-      }
-      snapshot.threads = snapshot.threads.map((thread) => thread.id === parent.id ? { ...thread, status: "finished" } : thread);
-      snapshot.room.archivedAt = "2026-12-04T11:00:00.000Z";
-      await act(async () => { tree!.update(renderSurface()); });
-      expect(stopButtons()).toHaveLength(0);
-
-      snapshot.room.archivedAt = null;
-      snapshot.threads = snapshot.threads.map((thread) => ({ ...thread, status: "finished" }));
-      await act(async () => { tree!.update(renderSurface()); });
-      expect(stopButtons()).toHaveLength(0);
+    await act(async () => {
+      tree = create(createElement(GroupChatPane, { ...basePaneProps(snapshot), onStopThread, onOpenAgentSession }));
     });
-  }
+    const pill = tree!.root.findAllByType("Pressable" as never)
+      .find((node) => node.findAllByType("Text" as never)
+        .some((text) => text.props.children === parent.title));
+    expect(pill).toBeTruthy();
+    await act(async () => { pill!.props.onPress(); });
+    expect(onOpenAgentSession).toHaveBeenCalledExactlyOnceWith(parent.targetBotId, parent.agentId);
+    expect(stopButtons()).toHaveLength(0);
+    expect(onStopThread).not.toHaveBeenCalled();
+    expect(canStopGroupThread(parent, snapshot.threads, snapshot.room)).toBe(true);
+  });
+
+  it.each([
+    ["running", false],
+    ["permission", false],
+    ["running", true],
+    ["permission", true],
+  ] as const)("右侧抽屉：子孙 %s（多层=%s）时可停止父线程，结束后隐藏", async (status, nested) => {
+    const { parent, threads } = makeTree(status, nested);
+    const snapshot = makeSnapshot({ threads });
+    const onStopThread = vi.fn(async () => {});
+    const renderDrawer = () => createElement(GroupRightDrawer, {
+      colors, mode: "threads", room: snapshot.room, threads: snapshot.threads,
+      delegations: [], library: [], botsById, teamNameByBotId: new Map(),
+      expandedThreadId: parent.id, compact: false, readOnly: !!snapshot.room.archivedAt,
+      onClose: vi.fn(), onInviteMembers: vi.fn(), onSetPrimary: vi.fn(),
+      onToggleMemberStatus: vi.fn(), onContinue1v1: vi.fn(), onRemoveMember: vi.fn(),
+      onFocusThread: vi.fn(), onSteerThread: vi.fn(async () => {}), onStopThread,
+    });
+    const stopButtons = () => tree!.root.findAllByType("Pressable" as never)
+      .filter((node) => node.findAllByType("Text" as never)
+        .some((text) => ["Stop", "停止"].includes(String(text.props.children))));
+
+    await act(async () => { tree = create(renderDrawer()); });
+    expect(stopButtons()).toHaveLength(1);
+    expect(stopButtons()[0]!.props.disabled).toBe(false);
+    await act(async () => { stopButtons()[0]!.props.onPress(); });
+    expect(onStopThread).toHaveBeenCalledExactlyOnceWith(parent.id);
+
+    // 取消、错误和归档不能因仍有活跃子孙而出现停止入口。
+    for (const parentStatus of ["canceled", "error"] as const) {
+      snapshot.threads = snapshot.threads.map((thread) => thread.id === parent.id ? { ...thread, status: parentStatus } : thread);
+      await act(async () => { tree!.update(renderDrawer()); });
+      expect(stopButtons()).toHaveLength(0);
+    }
+    snapshot.threads = snapshot.threads.map((thread) => thread.id === parent.id ? { ...thread, status: "finished" } : thread);
+    snapshot.room.archivedAt = "2026-12-04T11:00:00.000Z";
+    await act(async () => { tree!.update(renderDrawer()); });
+    expect(stopButtons()).toHaveLength(0);
+
+    snapshot.room.archivedAt = null;
+    snapshot.threads = snapshot.threads.map((thread) => ({ ...thread, status: "finished" }));
+    await act(async () => { tree!.update(renderDrawer()); });
+    expect(stopButtons()).toHaveLength(0);
+  });
 
   it("异常父子环不会无限遍历，无关活跃线程不影响父线程", () => {
     const { parent, threads } = makeTree("finished");

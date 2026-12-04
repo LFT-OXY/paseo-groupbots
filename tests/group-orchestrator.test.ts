@@ -161,6 +161,9 @@ describe("协作群服务端", () => {
     await f.orchestrator.send({ roomId: f.roomId, text: "插话" });
     release(); await f.orchestrator.idle();
     expect(f.start).toHaveBeenCalledTimes(1);
+    expect(f.sends).toHaveLength(0);
+    const lead = [...f.agents.values()][0]!;
+    await f.finish(lead.id, "首轮完成");
     expect(f.sends).toHaveLength(1);
     expect(f.sends[0]!.text).toContain("插话");
   });
@@ -195,6 +198,7 @@ describe("协作群服务端", () => {
     expect(s.messages.filter(m => m.kind === "loop_cap_alert")).toHaveLength(1);
     await expect(f.orchestrator.delegateThread({ botId: "lead", agentId: lead.id }, { bot: "dev", title: "越界", brief: "不允许" })).rejects.toThrow("上限");
     const sendsBefore = f.sends.length;
+    await f.finish(lead.id, "本轮已结束");
     await f.orchestrator.loopContinue({ roomId: f.roomId, prompt: "继续" }); await f.orchestrator.idle();
     s = (await f.store.get(f.roomId))!;
     expect(s.room.relayChain).toMatchObject({ depth: 0, capped: false });
@@ -386,6 +390,8 @@ describe("协作群服务端", () => {
     await f.send("@开发 入群后的新任务");
     const prompt = f.start.mock.calls.at(-1)![3].prompt;
     expect(prompt).toContain("入群后的新任务"); expect(prompt).not.toMatch(/入群前|机密|secret/);
+    const dev = [...f.agents.values()].find(a => a.labels[BOT_LABEL] === "dev")!;
+    await f.finish(dev.id, "已完成入群后任务");
     await f.orchestrator.update({ roomId: f.roomId, memberStatus: { botId: "dev", status: "sleeping" } });
     await f.send("@开发 再次唤醒的新任务");
     expect(f.sends.at(-1)!.text).not.toMatch(/入群前|机密|secret/);
@@ -504,12 +510,17 @@ describe("协作群服务端", () => {
   it("一次恢复按时间顺序补齐多个漏掉的回合且重复恢复不重发", async () => {
     const f = await fixture(); await f.send("首个任务"); const lead = [...f.agents.values()][0]!;
     const firstPrompt = lead.entries[0]!.item.text;
-    await f.send("第二个任务"); const secondPrompt = f.sends.at(-1)!.text;
+    await f.send("第二个任务");
+    expect(f.sends).toHaveLength(0);
     lead.status = "idle";
     const first = [{ turnId: "lost-1", item: { type: "user_message", text: firstPrompt } }, { turnId: "lost-1", item: { type: "assistant_message", text: "首个恢复结果" } }];
+    f.timelinePages.set(lead.id, [first]);
+    await f.orchestrator.refresh(); await f.orchestrator.idle();
+    const secondPrompt = f.sends.at(-1)!.text;
     const second = [{ turnId: "lost-2", item: { type: "user_message", text: secondPrompt } }, { turnId: "lost-2", item: { type: "assistant_message", text: "第二个恢复结果" } }];
+    lead.status = "idle";
     f.timelinePages.set(lead.id, [first, second]);
-    await f.orchestrator.refresh(); await f.orchestrator.refresh();
+    await f.orchestrator.refresh(); await f.orchestrator.idle(); await f.orchestrator.refresh();
     const s = (await f.store.get(f.roomId))!;
     expect(s.messages.filter(m => m.kind === "bot").map(m => m.text)).toEqual(["首个恢复结果", "第二个恢复结果"]);
     expect(s.runningBotIds).toEqual([]); expect(s.messages.some(m => m.pending)).toBe(false);

@@ -198,6 +198,7 @@ describe("v6.0 单入口全自动编排专项单测", () => {
         { botId: "tech", agentId: techAgentId },
         { bot: "be", title: "核心模块", brief: "实现核心模块" },
       );
+      await f.finish(techAgentId, "已派发核心模块，等待交付");
 
       // 中途把主控人从 pm 切换为 qa
       await f.orchestrator.update({ roomId: f.roomId, primaryBotId: "qa" });
@@ -224,6 +225,7 @@ describe("v6.0 单入口全自动编排专项单测", () => {
       );
       expect(techThread.parentThreadId).toBeNull();
       expect(techThread.relayRound).toBe(1);
+      await f.finish(pmAgentId, "已派发研发统筹，等待交付");
 
       // 第 2 轮：技术总管父线程并行派发后端 + 前端子线程
       const beThread = await f.orchestrator.delegateThread(
@@ -352,6 +354,7 @@ describe("v6.0 单入口全自动编排专项单测", () => {
       const t1 = await f.orchestrator.delegateThread({ botId: "pm", agentId: pmAgentId }, { bot: "be", title: "后端", brief: "写接口" });
       const t2 = await f.orchestrator.delegateThread({ botId: "pm", agentId: pmAgentId }, { bot: "fe", title: "前端", brief: "写页面" });
       expect(t1.batchId).toBe(t2.batchId);
+      await f.finish(pmAgentId, "已并行派发，等待交付");
 
       const botMsgCountBefore = (await f.store.get(f.roomId))!.messages.filter(m => m.kind === "bot").length;
 
@@ -384,6 +387,7 @@ describe("v6.0 单入口全自动编排专项单测", () => {
       const pmAgentId = (await f.store.get(f.roomId))!.room.members.find(m => m.botId === "pm")!.agentId!;
       const t1 = await f.orchestrator.delegateThread({ botId: "pm", agentId: pmAgentId }, { bot: "be", title: "后端", brief: "任务1" });
       const t2 = await f.orchestrator.delegateThread({ botId: "pm", agentId: pmAgentId }, { bot: "fe", title: "前端", brief: "任务2" });
+      await f.finish(pmAgentId, "已并行派发，等待交付");
 
       await f.finish(t1.agentId, "", "t1", "failed", "数据库连接超时");
       expect(f.sends.filter(send => send.id === pmAgentId)).toHaveLength(0);
@@ -402,6 +406,7 @@ describe("v6.0 单入口全自动编排专项单测", () => {
       const pmAgentId = (await f.store.get(f.roomId))!.room.members.find(m => m.botId === "pm")!.agentId!;
       const t1 = await f.orchestrator.delegateThread({ botId: "pm", agentId: pmAgentId }, { bot: "be", title: "后端", brief: "需权限" });
       const t2 = await f.orchestrator.delegateThread({ botId: "pm", agentId: pmAgentId }, { bot: "fe", title: "前端", brief: "普通" });
+      await f.finish(pmAgentId, "已并行派发，等待交付");
 
       // t1 进入 permission 态
       f.agents.get(t1.agentId)!.pendingPermissions = [{ id: "perm-1" }];
@@ -427,6 +432,7 @@ describe("v6.0 单入口全自动编排专项单测", () => {
       const batched = await f.orchestrator.delegateThread({ botId: "pm", agentId: pmAgentId }, { bot: "be", title: "常规批次", brief: "慢任务" });
       const solo = await f.orchestrator.delegateThread({ botId: "pm", agentId: pmAgentId }, { bot: "fe", title: "加急任务", brief: "即时回报", wait_for_batch: false });
       expect(solo.batchId).not.toBe(batched.batchId);
+      await f.finish(pmAgentId, "已派发常规和加急任务");
 
       // solo 完成立刻回流，不等 batched
       await f.finish(solo.agentId, "加急已完成");
@@ -474,6 +480,7 @@ describe("v6.0 单入口全自动编排专项单测", () => {
       await f.send("开始工作");
       const pmAgentId = (await f.store.get(f.roomId))!.room.members.find(m => m.botId === "pm")!.agentId!;
       const t1 = await f.orchestrator.delegateThread({ botId: "pm", agentId: pmAgentId }, { bot: "be", title: "暂停测试", brief: "开发" });
+      await f.finish(pmAgentId, "已派发，等待交付");
 
       // 暂停自动接力
       await f.orchestrator.update({ roomId: f.roomId, autoRelayPaused: true });
@@ -600,6 +607,7 @@ describe("v6.0 单入口全自动编排专项单测", () => {
       expect(threadGroupSection).toContain("产品总管");
       expect(threadGroupSection).toContain("后端工程师");
       expect(threadGroupSection).not.toContain("前端工程师");
+      await f.finish(pmAgentId, "已派发研发执行");
 
       // 3. 线程完工回流主线：行动导向回执包含最新花名册、full_auto 且严禁诱导手动 @
       await f.finish(thread.agentId, "研发已交付");

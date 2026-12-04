@@ -1,0 +1,615 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="light">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>方向 A · 单行微胶囊列表 — Paseo GroupBots v6.2</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet" />
+  <style>
+    :root, [data-theme="light"] {
+      --surface-0: #ffffff;
+      --surface-1: #f7f8fa;
+      --surface-2: #eff1f5;
+      --surface-3: #e5e8ee;
+      --border: rgba(15, 23, 42, 0.09);
+      --border-strong: rgba(15, 23, 42, 0.16);
+      --fg: #111827;
+      --fg-secondary: #4b5563;
+      --fg-muted: #6b7280;
+      --accent: #2563eb;
+      --accent-soft: rgba(37, 99, 235, 0.08);
+      --accent-border: rgba(37, 99, 235, 0.28);
+      --status-running: #268ae0;
+      --status-running-bg: rgba(38, 138, 224, 0.09);
+      --status-success: #299f51;
+      --status-success-bg: rgba(41, 159, 81, 0.09);
+      --status-warning: #b37824;
+      --status-warning-bg: rgba(179, 120, 36, 0.10);
+      --status-danger: #e12d39;
+      --status-danger-bg: rgba(225, 45, 57, 0.09);
+      --user-bubble: #eff4ff;
+      --user-bubble-border: rgba(37, 99, 235, 0.16);
+      --quote-bg: rgba(15, 23, 42, 0.035);
+      --highlight-flash: rgba(37, 99, 235, 0.14);
+      --shadow-float: 0 8px 24px rgba(15, 23, 42, 0.08);
+    }
+    [data-theme="dark"] {
+      --surface-0: #111318;
+      --surface-1: #171a21;
+      --surface-2: #1f232c;
+      --surface-3: #282d38;
+      --border: rgba(255, 255, 255, 0.08);
+      --border-strong: rgba(255, 255, 255, 0.15);
+      --fg: #eef1f6;
+      --fg-secondary: #a8b0be;
+      --fg-muted: #788292;
+      --accent: #5caaf6;
+      --accent-soft: rgba(92, 170, 246, 0.12);
+      --accent-border: rgba(92, 170, 246, 0.32);
+      --status-running: #5caaf6;
+      --status-running-bg: rgba(92, 170, 246, 0.13);
+      --status-success: #35c264;
+      --status-success-bg: rgba(53, 194, 100, 0.12);
+      --status-warning: #db932e;
+      --status-warning-bg: rgba(219, 147, 46, 0.14);
+      --status-danger: #f7796d;
+      --status-danger-bg: rgba(247, 121, 109, 0.13);
+      --user-bubble: #1b2538;
+      --user-bubble-border: rgba(92, 170, 246, 0.22);
+      --quote-bg: rgba(255, 255, 255, 0.045);
+      --highlight-flash: rgba(92, 170, 246, 0.20);
+      --shadow-float: 0 10px 28px rgba(0, 0, 0, 0.36);
+    }
+
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: "Inter", -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+      background: var(--surface-0);
+      color: var(--fg);
+      font-variant-numeric: tabular-nums;
+      -webkit-font-smoothing: antialiased;
+    }
+    .mono { font-family: "JetBrains Mono", SFMono-Regular, Menlo, monospace; }
+    .ease-ui {
+      transition: background-color 140ms cubic-bezier(0.22,1,0.36,1),
+                  border-color 140ms cubic-bezier(0.22,1,0.36,1),
+                  color 140ms cubic-bezier(0.22,1,0.36,1),
+                  opacity 140ms cubic-bezier(0.22,1,0.36,1);
+    }
+    .line-clamp-2 {
+      display: -webkit-box;
+      -webkit-line-clamp: 2;
+      -webkit-box-orient: vertical;
+      overflow: hidden;
+    }
+    .line-clamp-1 {
+      display: -webkit-box;
+      -webkit-line-clamp: 1;
+      -webkit-box-orient: vertical;
+      overflow: hidden;
+    }
+    @keyframes spin-slow { to { transform: rotate(360deg); } }
+    .spin-live { animation: spin-slow 1.1s linear infinite; }
+
+    @keyframes flash-msg {
+      0% { background-color: var(--highlight-flash); }
+      100% { background-color: transparent; }
+    }
+    .msg-flash { animation: flash-msg 1.2s ease-out; border-radius: 10px; }
+
+    /* 自定义紧凑滚动条 */
+    ::-webkit-scrollbar { width: 6px; height: 6px; }
+    ::-webkit-scrollbar-thumb { background: var(--border-strong); border-radius: 999px; }
+    ::-webkit-scrollbar-track { background: transparent; }
+
+    /* 胶囊悬浮提示 */
+    .pill-wrap { position: relative; }
+    .pill-tooltip {
+      position: absolute;
+      left: 0;
+      bottom: calc(100% + 6px);
+      min-width: 240px;
+      max-width: 320px;
+      background: var(--surface-0);
+      border: 1px solid var(--border-strong);
+      box-shadow: var(--shadow-float);
+      border-radius: 10px;
+      padding: 8px 10px;
+      opacity: 0;
+      pointer-events: none;
+      transform: translateY(4px);
+      transition: opacity 130ms ease, transform 130ms ease;
+      z-index: 30;
+    }
+    .pill-wrap:hover .pill-tooltip,
+    .pill-wrap:focus-within .pill-tooltip {
+      opacity: 1;
+      transform: translateY(0);
+    }
+  </style>
+</head>
+<body class="h-screen w-screen flex flex-col overflow-hidden text-[14px]">
+
+  <!-- 顶部控制条（原型导航 + 场景切换 + 浅深色） -->
+  <header class="shrink-0 h-12 px-4 flex items-center justify-between gap-3 border-b" style="background: var(--surface-1); border-color: var(--border);">
+    <div class="flex items-center gap-2.5 min-w-0">
+      <span class="mono text-[11px] font-medium px-2 py-0.5 rounded-md border" style="background: var(--surface-0); border-color: var(--border-strong); color: var(--fg);">方向 A</span>
+      <span class="font-medium text-[13px] truncate">单行微胶囊列表 · Compact Pill</span>
+      <span class="hidden md:inline text-[12px]" style="color: var(--fg-muted);">单行 32px 胶囊，点击直达完整会话</span>
+    </div>
+
+    <div class="flex items-center gap-2">
+      <!-- 场景切换：群聊主视图 / 1v1 续聊上下文视图 -->
+      <div class="flex items-center p-0.5 rounded-lg border text-[12px]" style="background: var(--surface-2); border-color: var(--border);">
+        <button id="scene-group" onclick="switchScene('group')" class="h-7 px-2.5 rounded-md font-medium ease-ui">群聊流（委派 + 引用）</button>
+        <button id="scene-dm" onclick="switchScene('dm')" class="h-7 px-2.5 rounded-md font-medium ease-ui">1v1 续聊（上下文条）</button>
+      </div>
+
+      <!-- 浅色 / 深色切换 -->
+      <button onclick="toggleTheme()" id="themeBtn" class="h-8 px-2.5 rounded-lg border flex items-center gap-1.5 text-[12px] ease-ui" style="background: var(--surface-0); border-color: var(--border); color: var(--fg-secondary);">
+        <svg id="themeIcon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>
+        <span id="themeLabel">深色</span>
+      </button>
+    </div>
+  </header>
+
+  <!-- 主工作区：左侧聊天流 + 右侧模拟「完整会话抽屉」（点击委派胶囊时打开） -->
+  <div class="flex-1 flex min-h-0 overflow-hidden">
+
+    <!-- 聊天流主区域 -->
+    <main class="flex-1 flex flex-col min-w-0">
+
+      <!-- 会话顶栏 -->
+      <div class="shrink-0 h-12 px-5 flex items-center justify-between border-b" style="background: var(--surface-0); border-color: var(--border);">
+        <div class="flex items-center gap-2.5 min-w-0">
+          <div id="roomAvatar" class="w-7 h-7 rounded-lg flex items-center justify-center text-[12px] font-medium shrink-0" style="background: var(--surface-2); color: var(--fg);">群</div>
+          <div class="min-w-0">
+            <div id="roomTitle" class="text-[14px] font-medium leading-tight truncate">paseo-groupbots 开发群</div>
+            <div id="roomSub" class="text-[11px] truncate" style="color: var(--fg-muted);">7 名成员 · 主控：产品总管 · 节点确认后全自动</div>
+          </div>
+        </div>
+        <div class="flex items-center gap-2 text-[12px]">
+          <button id="simStateBtn" onclick="cycleDemoStates()" class="h-7 px-2.5 rounded-md border text-[12px] ease-ui hover:opacity-80" style="background: var(--surface-1); border-color: var(--border); color: var(--fg-secondary);">切换委派四态演示</button>
+        </div>
+      </div>
+
+      <!-- 场景 1：群聊消息流（展示痛点 1 委派极简胶囊 + 痛点 2 AI 回复引用条） -->
+      <div id="groupStream" class="flex-1 overflow-y-auto px-5 py-6">
+        <div class="max-w-[780px] mx-auto space-y-5">
+
+          <!-- 用户消息 1 -->
+          <div id="msg-u1" class="flex justify-end p-1">
+            <div class="max-w-[72%] rounded-2xl rounded-tr-sm px-3.5 py-2.5 border" style="background: var(--user-bubble); border-color: var(--user-bubble-border);">
+              <div class="text-[14px] leading-relaxed">v6.2 我们先把主群委派大卡片压缩成一行，顺便解决连发多条消息时 AI 回复错位的问题。</div>
+              <div class="mt-1 text-right mono text-[10px]" style="color: var(--fg-muted);">15:42</div>
+            </div>
+          </div>
+
+          <!-- 用户连发消息 2 -->
+          <div id="msg-u2" class="flex justify-end p-1">
+            <div class="max-w-[72%] rounded-2xl rounded-tr-sm px-3.5 py-2.5 border" style="background: var(--user-bubble); border-color: var(--user-bubble-border);">
+              <div class="text-[14px] leading-relaxed">另外从群聊转 1v1 私聊时，不要把几百字摘要塞进输入框了，太脏了，给个轻量的已加载提示条就行。</div>
+              <div class="mt-1 text-right mono text-[10px]" style="color: var(--fg-muted);">15:43</div>
+            </div>
+          </div>
+
+          <!-- 产品总管回复 + 单个委派胶囊示例 -->
+          <div class="flex items-start gap-3">
+            <div class="w-7 h-7 rounded-full shrink-0 flex items-center justify-center text-[11px] font-medium border mt-0.5" style="background: var(--surface-2); border-color: var(--border); color: var(--fg);">产</div>
+            <div class="flex-1 min-w-0 space-y-2.5">
+              <div class="flex items-center gap-2">
+                <span class="text-[13px] font-medium">产品总管</span>
+                <span class="mono text-[11px]" style="color: var(--fg-muted);">15:43</span>
+              </div>
+
+              <!-- 痛点 2：AI 回复气泡内嵌引用用户原话（针对消息 1） -->
+              <div class="rounded-xl px-3.5 py-3 border space-y-2.5 max-w-[680px]" style="background: var(--surface-1); border-color: var(--border);">
+                <button onclick="jumpToMsg('msg-u1')" class="w-full text-left flex items-start gap-2 px-2.5 py-1.5 rounded-lg ease-ui hover:opacity-85" style="background: var(--quote-bg); border-left: 2px solid var(--accent);">
+                  <div class="min-w-0 flex-1">
+                    <div class="flex items-center gap-1.5 text-[11px]" style="color: var(--fg-muted);">
+                      <span>回复 你</span>
+                      <span class="mono">15:42</span>
+                    </div>
+                    <div class="text-[12px] line-clamp-1 mt-0.5" style="color: var(--fg-secondary);">v6.2 我们先把主群委派大卡片压缩成一行，顺便解决连发多条消息时 AI 回复错位的问题。</div>
+                  </div>
+                </button>
+                <div class="text-[14px] leading-relaxed">
+                  收到，先拆成 3 个体验打磨项并由 UI 设计师出 3 套独立小样，确认后再给前端落地。已先派发单个调研任务核对现有主题 Token：
+                </div>
+              </div>
+
+              <!-- 痛点 1（单个派发）：单行微胶囊 -->
+              <div class="flex items-center gap-2 flex-wrap pt-0.5">
+                <span class="text-[11px] shrink-0" style="color: var(--fg-muted);">委派任务</span>
+                <div class="pill-wrap">
+                  <button onclick="openSessionDrawer('t-single')" class="h-8 px-2.5 rounded-full border flex items-center gap-2 text-[12px] ease-ui hover:brightness-95" style="background: var(--surface-0); border-color: var(--border-strong);">
+                    <span class="w-2 h-2 rounded-full shrink-0" style="background: var(--status-success);"></span>
+                    <span class="w-[18px] h-[18px] rounded-full flex items-center justify-center text-[10px] font-medium shrink-0" style="background: var(--surface-2); color: var(--fg);">研</span>
+                    <span class="font-medium shrink-0">技术与竞品调研员</span>
+                    <span style="color: var(--fg-muted);">·</span>
+                    <span class="max-w-[240px] truncate" style="color: var(--fg-secondary);">核对 Paseo 浅/深色语义 Token 与 Stream 宽度</span>
+                    <span class="text-[11px] shrink-0" style="color: var(--status-success);">已完成</span>
+                    <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="color: var(--fg-muted);"><path d="M7 17L17 7M7 7h10v10"/></svg>
+                  </button>
+                  <div class="pill-tooltip">
+                    <div class="flex items-center justify-between text-[11px] mb-1">
+                      <span class="font-medium">技术与竞品调研员</span>
+                      <span class="mono" style="color: var(--status-success);">已完成 · 18s</span>
+                    </div>
+                    <div class="text-[12px] leading-snug mb-1.5" style="color: var(--fg-secondary);">核对 Paseo 浅/深色语义 Token 与 Stream 宽度（client/native.ts）</div>
+                    <div class="text-[11px]" style="color: var(--accent);">点击直接查看完整后台会话 ↗</div>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- 产品总管第二条回复（引用消息 2）+ 并行 3 个委派胶囊（展示运行中/待审批/失败/已完成四态） -->
+          <div class="flex items-start gap-3">
+            <div class="w-7 h-7 rounded-full shrink-0 flex items-center justify-center text-[11px] font-medium border mt-0.5" style="background: var(--surface-2); border-color: var(--border); color: var(--fg);">产</div>
+            <div class="flex-1 min-w-0 space-y-2.5">
+              <div class="flex items-center gap-2">
+                <span class="text-[13px] font-medium">产品总管</span>
+                <span class="mono text-[11px]" style="color: var(--fg-muted);">15:44</span>
+              </div>
+
+              <!-- 痛点 2：AI 回复气泡内嵌引用（针对消息 2，展示 2 行截断） -->
+              <div class="rounded-xl px-3.5 py-3 border space-y-2.5 max-w-[680px]" style="background: var(--surface-1); border-color: var(--border);">
+                <button onclick="jumpToMsg('msg-u2')" class="w-full text-left flex items-start gap-2 px-2.5 py-1.5 rounded-lg ease-ui hover:opacity-85" style="background: var(--quote-bg); border-left: 2px solid var(--accent);">
+                  <div class="min-w-0 flex-1">
+                    <div class="flex items-center gap-1.5 text-[11px]" style="color: var(--fg-muted);">
+                      <span>回复 你</span>
+                      <span class="mono">15:43</span>
+                    </div>
+                    <div class="text-[12px] line-clamp-2 mt-0.5" style="color: var(--fg-secondary);">另外从群聊转 1v1 私聊时，不要把几百字摘要塞进输入框了，太脏了，给个轻量的已加载提示条就行。</div>
+                  </div>
+                </button>
+                <div class="text-[14px] leading-relaxed">
+                  已纳入 v6.2 范围。本批并行派发 3 项后台任务，点击任意胶囊可直接进入该成员的完整会话：
+                </div>
+              </div>
+
+              <!-- 痛点 1（并行 3 个派发）：多胶囊自动换行簇，覆盖运行中 / 需审批 / 失败 / 已完成 -->
+              <div class="space-y-1.5 pt-0.5">
+                <div class="flex items-center gap-2 text-[11px]" style="color: var(--fg-muted);">
+                  <span>并行委派 · 3 项</span>
+                  <span>·</span>
+                  <span>点击胶囊查看完整会话</span>
+                </div>
+                <div id="parallelPills" class="flex flex-wrap items-center gap-2">
+                  <!-- 由 JS 渲染，支持一键切换状态 -->
+                </div>
+              </div>
+            </div>
+          </div>
+
+        </div>
+      </div>
+
+      <!-- 场景 2：1v1 续聊消息流（展示痛点 3 已加载上下文轻量状态条） -->
+      <div id="dmStream" class="hidden flex-1 overflow-y-auto px-5 py-6">
+        <div class="max-w-[780px] mx-auto space-y-5">
+          <div class="rounded-xl p-4 border text-[13px] flex items-start gap-3" style="background: var(--surface-1); border-color: var(--border);">
+            <svg class="shrink-0 mt-0.5" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" style="color: var(--accent);"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4M12 8h.01"/></svg>
+            <div class="space-y-1">
+              <div class="font-medium">已从「paseo-groupbots 开发群」转入与「前端工程师」的 1v1 续聊</div>
+              <div class="text-[12px]" style="color: var(--fg-muted);">对话摘要已作为后台上下文挂载在下方状态条，不再填入输入框。你可以直接输入本次指令，或随时点击状态条预览/移除。</div>
+            </div>
+          </div>
+
+          <div class="flex justify-center">
+            <div class="flex items-center gap-2 text-[12px]">
+              <span style="color: var(--fg-muted);">上下文条四态模拟：</span>
+              <button onclick="setCtxState('ready')" class="px-2 py-1 rounded border text-[11px] ease-ui" style="background: var(--surface-1); border-color: var(--border);">已加载</button>
+              <button onclick="setCtxState('loading')" class="px-2 py-1 rounded border text-[11px] ease-ui" style="background: var(--surface-1); border-color: var(--border);">摘要生成中</button>
+              <button onclick="setCtxState('error')" class="px-2 py-1 rounded border text-[11px] ease-ui" style="background: var(--surface-1); border-color: var(--border);">加载失败</button>
+              <button onclick="setCtxState('removed')" class="px-2 py-1 rounded border text-[11px] ease-ui" style="background: var(--surface-1); border-color: var(--border);">已移除</button>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- 底部输入区（在 1v1 场景附着痛点 3 的一体化上下文状态条） -->
+      <div class="shrink-0 px-5 pb-4 pt-2" style="background: var(--surface-0);">
+        <div class="max-w-[780px] mx-auto">
+
+          <!-- 痛点 3（方向 A）：贴在输入框正上方的一体化附着状态条 -->
+          <div id="contextBarWrap" class="hidden">
+            <!-- 状态条本体 -->
+            <div id="contextBar" class="rounded-t-xl border border-b-0 px-3 py-2 flex items-center justify-between gap-2 text-[12px] ease-ui" style="background: var(--surface-1); border-color: var(--border-strong);">
+              <!-- JS 动态渲染四态 -->
+            </div>
+            <!-- 可展开的上下文全文预览抽屉 -->
+            <div id="contextPreview" class="hidden border border-b-0 px-3.5 py-2.5 text-[12px] leading-relaxed max-h-40 overflow-y-auto" style="background: var(--surface-2); border-color: var(--border-strong); color: var(--fg-secondary);">
+              <div class="flex items-center justify-between mb-1.5">
+                <span class="font-medium text-[11px]" style="color: var(--fg);">将随首条消息发送的上下文摘要（只读）</span>
+                <span class="mono text-[11px]" style="color: var(--fg-muted);">412 字 · 最近 8 条</span>
+              </div>
+              <p class="m-0">1. 已确认 v6.2 三项体验打磨：主群委派胶囊化、AI 回复引用用户原话、1v1 续聊上下文状态条。<br/>2. 视觉方向对齐 Paseo 浅/深色语义 Token（client/native.ts），主内容列宽 820px。<br/>3. 待前端工程师核实 GroupChatPane.tsx 的 ThreadCard 替换方案与 Composer 附着条高度。</p>
+            </div>
+          </div>
+
+          <!-- 干净的输入框 -->
+          <div id="composerBox" class="rounded-xl border px-3.5 py-2.5 flex flex-col gap-2" style="background: var(--surface-1); border-color: var(--border-strong);">
+            <textarea id="composerInput" rows="2" placeholder="输入消息，直接写你本次要说的话…" class="w-full resize-none bg-transparent outline-none text-[14px] leading-relaxed" style="color: var(--fg);"></textarea>
+            <div class="flex items-center justify-between">
+              <div class="flex items-center gap-2 text-[12px]" style="color: var(--fg-muted);">
+                <span class="px-2 py-0.5 rounded-md border text-[11px]" style="background: var(--surface-0); border-color: var(--border);">Claude Sonnet 4</span>
+                <span id="composerHint" class="text-[11px]">Enter 发送 · Shift+Enter 换行</span>
+              </div>
+              <button class="h-7 px-3 rounded-lg text-[12px] font-medium text-white ease-ui hover:opacity-90" style="background: var(--accent);">发送</button>
+            </div>
+          </div>
+        </div>
+      </div>
+
+    </main>
+
+    <!-- 右侧模拟：点击胶囊后直接跳转进入的「完整后台会话」抽屉 -->
+    <aside id="sessionDrawer" class="hidden w-[340px] shrink-0 border-l flex flex-col" style="background: var(--surface-1); border-color: var(--border);">
+      <div class="h-12 px-4 flex items-center justify-between border-b shrink-0" style="border-color: var(--border);">
+        <div class="flex items-center gap-2 min-w-0">
+          <span id="drawerDot" class="w-2 h-2 rounded-full shrink-0"></span>
+          <span id="drawerBot" class="text-[13px] font-medium truncate"></span>
+        </div>
+        <button onclick="closeSessionDrawer()" class="w-7 h-7 rounded-md flex items-center justify-center hover:opacity-75" style="color: var(--fg-muted);">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 6L6 18M6 6l12 12"/></svg>
+        </button>
+      </div>
+      <div class="p-4 flex-1 overflow-y-auto space-y-3 text-[13px]">
+        <div class="rounded-lg p-3 border space-y-1" style="background: var(--surface-0); border-color: var(--border);">
+          <div class="text-[11px]" style="color: var(--fg-muted);">委派任务标题</div>
+          <div id="drawerTitle" class="font-medium leading-snug"></div>
+          <div id="drawerMeta" class="mono text-[11px] pt-1" style="color: var(--fg-muted);"></div>
+        </div>
+        <div id="drawerBody" class="rounded-lg p-3 border leading-relaxed text-[12px]" style="background: var(--surface-0); border-color: var(--border); color: var(--fg-secondary);"></div>
+        <div id="drawerActionArea" class="hidden pt-1"></div>
+      </div>
+    </aside>
+
+  </div>
+
+  <script>
+    const tasksData = {
+      't-single': {
+        bot: '技术与竞品调研员', short: '研',
+        title: '核对 Paseo 浅/深色语义 Token 与 Stream 宽度',
+        status: 'done', duration: '18s',
+        body: '已核对 client/native.ts 与 client/theme.ts：CONTENT_MAX_WIDTH = 820px；running/success/warning/danger 四色在浅/深色下均有明确定义，可直接复用。'
+      },
+      't-1': {
+        bot: 'UI/原型设计师', short: '设',
+        title: '输出 v6.2 三套交互原型小样并落盘 design/',
+        status: 'running', duration: '42s',
+        body: '正在生成方向 A（单行微胶囊）、方向 B（横向头像芯片组）、方向 C（紧凑任务流水条）三个独立 HTML 文件，已完成浅/深色 Token 映射。'
+      },
+      't-2': {
+        bot: '前端工程师', short: '前',
+        title: '评估 GroupChatPane 委派区替换与引用条渲染',
+        status: 'permission', duration: '等待审批',
+        body: '需要执行本地 dev 服务脚本校验 React Native Web 下的 flex-wrap 换行表现，等待用户审批终端命令。'
+      },
+      't-3': {
+        bot: '审查与测试员', short: '测',
+        title: '在隔离环境 127.0.0.1:6799 跑通续聊回归用例',
+        status: 'error', duration: '失败 · 11s',
+        body: '连接隔离 Paseo Dev (127.0.0.1:6799) 超时：目标实例未启动。请启动隔离实例后重试。'
+      }
+    };
+
+    const statusConfig = {
+      running:    { label: '运行中', color: 'var(--status-running)', bg: 'var(--status-running-bg)', border: 'var(--status-running)' },
+      done:       { label: '已完成', color: 'var(--status-success)', bg: 'var(--status-success-bg)', border: 'var(--border-strong)' },
+      permission: { label: '需审批', color: 'var(--status-warning)', bg: 'var(--status-warning-bg)', border: 'var(--status-warning)' },
+      error:      { label: '失败',   color: 'var(--status-danger)',  bg: 'var(--status-danger-bg)',  border: 'var(--status-danger)' }
+    };
+
+    let demoPhase = 0;
+    const demoMatrix = [
+      ['running', 'permission', 'error'],
+      ['done', 'running', 'done'],
+      ['done', 'done', 'done']
+    ];
+
+    function renderParallelPills() {
+      const wrap = document.getElementById('parallelPills');
+      const ids = ['t-1', 't-2', 't-3'];
+      wrap.innerHTML = ids.map(id => {
+        const item = tasksData[id];
+        const st = statusConfig[item.status];
+        const isLive = item.status === 'running';
+        const isAlert = item.status === 'permission' || item.status === 'error';
+        const indicator = isLive
+          ? `<svg class="spin-live shrink-0" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="${st.color}" stroke-width="2.4"><path d="M21 12a9 9 0 1 1-6.219-8.56"/></svg>`
+          : `<span class="w-2 h-2 rounded-full shrink-0" style="background: ${st.color};"></span>`;
+
+        return `
+          <div class="pill-wrap">
+            <button onclick="openSessionDrawer('${id}')" class="h-8 px-2.5 rounded-full border flex items-center gap-2 text-[12px] ease-ui hover:brightness-95"
+              style="background: ${isAlert ? st.bg : 'var(--surface-0)'}; border-color: ${isAlert ? st.border : 'var(--border-strong)'};">
+              ${indicator}
+              <span class="w-[18px] h-[18px] rounded-full flex items-center justify-center text-[10px] font-medium shrink-0" style="background: var(--surface-2); color: var(--fg);">${item.short}</span>
+              <span class="font-medium shrink-0">${item.bot}</span>
+              <span style="color: var(--fg-muted);">·</span>
+              <span class="max-w-[168px] truncate" style="color: var(--fg-secondary);">${item.title}</span>
+              <span class="text-[11px] font-medium shrink-0" style="color: ${st.color};">${st.label}</span>
+              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="color: var(--fg-muted);"><path d="M7 17L17 7M7 7h10v10"/></svg>
+            </button>
+            <div class="pill-tooltip">
+              <div class="flex items-center justify-between text-[11px] mb-1">
+                <span class="font-medium">${item.bot}</span>
+                <span class="mono" style="color: ${st.color};">${st.label} · ${item.duration}</span>
+              </div>
+              <div class="text-[12px] leading-snug mb-1.5" style="color: var(--fg-secondary);">${item.title}</div>
+              <div class="text-[11px]" style="color: var(--accent);">点击直接进入完整会话 ↗</div>
+            </div>
+          </div>
+        `;
+      }).join('');
+    }
+
+    function cycleDemoStates() {
+      demoPhase = (demoPhase + 1) % demoMatrix.length;
+      const [s1, s2, s3] = demoMatrix[demoPhase];
+      tasksData['t-1'].status = s1;
+      tasksData['t-2'].status = s2;
+      tasksData['t-3'].status = s3;
+      renderParallelPills();
+    }
+
+    function openSessionDrawer(id) {
+      const item = tasksData[id];
+      const st = statusConfig[item.status];
+      document.getElementById('sessionDrawer').classList.remove('hidden');
+      document.getElementById('drawerDot').style.background = st.color;
+      document.getElementById('drawerBot').textContent = item.bot + ' · 完整会话';
+      document.getElementById('drawerTitle').textContent = item.title;
+      document.getElementById('drawerMeta').textContent = `状态：${st.label} · ${item.duration}`;
+      document.getElementById('drawerBody').textContent = item.body;
+      const actionArea = document.getElementById('drawerActionArea');
+      if (item.status === 'permission') {
+        actionArea.classList.remove('hidden');
+        actionArea.innerHTML = `<div class="flex gap-2"><button onclick="approveTask('${id}')" class="flex-1 h-8 rounded-lg text-[12px] font-medium text-white" style="background: var(--accent);">允许执行</button><button onclick="closeSessionDrawer()" class="h-8 px-3 rounded-lg border text-[12px]" style="border-color: var(--border-strong);">稍后</button></div>`;
+      } else {
+        actionArea.classList.add('hidden');
+      }
+    }
+    function approveTask(id) {
+      tasksData[id].status = 'running';
+      tasksData[id].duration = '刚恢复';
+      renderParallelPills();
+      openSessionDrawer(id);
+    }
+    function closeSessionDrawer() {
+      document.getElementById('sessionDrawer').classList.add('hidden');
+    }
+
+    function jumpToMsg(id) {
+      const el = document.getElementById(id);
+      if (!el) return;
+      el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      el.classList.remove('msg-flash');
+      void el.offsetWidth;
+      el.classList.add('msg-flash');
+    }
+
+    // 痛点 3：上下文状态条四态
+    let ctxState = 'ready';
+    let ctxPreviewOpen = false;
+
+    function setCtxState(state) {
+      ctxState = state;
+      if (state !== 'ready') ctxPreviewOpen = false;
+      renderContextBar();
+    }
+
+    function toggleCtxPreview() {
+      ctxPreviewOpen = !ctxPreviewOpen;
+      renderContextBar();
+    }
+
+    function renderContextBar() {
+      const wrap = document.getElementById('contextBarWrap');
+      const bar = document.getElementById('contextBar');
+      const preview = document.getElementById('contextPreview');
+      const composer = document.getElementById('composerBox');
+
+      if (currentScene !== 'dm') {
+        wrap.classList.add('hidden');
+        composer.classList.add('rounded-xl');
+        composer.classList.remove('rounded-b-xl', 'rounded-t-none');
+        return;
+      }
+
+      wrap.classList.remove('hidden');
+      composer.classList.remove('rounded-xl');
+      composer.classList.add('rounded-b-xl', 'rounded-t-none');
+      preview.classList.toggle('hidden', !(ctxState === 'ready' && ctxPreviewOpen));
+
+      if (ctxState === 'ready') {
+        bar.innerHTML = `
+          <div class="flex items-center gap-2 min-w-0">
+            <svg class="shrink-0" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" style="color: var(--accent);"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>
+            <span class="font-medium shrink-0">已加载主会话上下文</span>
+            <span class="truncate" style="color: var(--fg-muted);">来自「paseo-groupbots 开发群」· 8 条摘要</span>
+          </div>
+          <div class="flex items-center gap-1.5 shrink-0">
+            <button onclick="toggleCtxPreview()" class="px-2 py-0.5 rounded hover:opacity-80 font-medium" style="color: var(--accent);">${ctxPreviewOpen ? '收起预览' : '点击预览'}</button>
+            <button onclick="setCtxState('removed')" class="w-5 h-5 rounded flex items-center justify-center hover:opacity-75" title="移除上下文" style="color: var(--fg-muted);">×</button>
+          </div>
+        `;
+      } else if (ctxState === 'loading') {
+        bar.innerHTML = `
+          <div class="flex items-center gap-2 min-w-0">
+            <svg class="spin-live shrink-0" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" style="color: var(--status-running);"><path d="M21 12a9 9 0 1 1-6.219-8.56"/></svg>
+            <span style="color: var(--fg-secondary);">正在整理「paseo-groupbots 开发群」最近讨论作为上下文…</span>
+          </div>
+          <button onclick="setCtxState('removed')" class="text-[11px] shrink-0" style="color: var(--fg-muted);">取消</button>
+        `;
+      } else if (ctxState === 'error') {
+        bar.innerHTML = `
+          <div class="flex items-center gap-2 min-w-0">
+            <span class="w-2 h-2 rounded-full shrink-0" style="background: var(--status-danger);"></span>
+            <span style="color: var(--status-danger);">上下文摘要加载失败</span>
+            <span class="truncate" style="color: var(--fg-muted);">不影响直接发消息</span>
+          </div>
+          <div class="flex items-center gap-2 shrink-0">
+            <button onclick="setCtxState('ready')" class="font-medium" style="color: var(--accent);">重试</button>
+            <button onclick="setCtxState('removed')" style="color: var(--fg-muted);">关闭</button>
+          </div>
+        `;
+      } else {
+        bar.innerHTML = `
+          <div class="flex items-center gap-2 min-w-0" style="color: var(--fg-muted);">
+            <span>已移除群聊上下文，当前为纯净 1v1 新对话</span>
+          </div>
+          <button onclick="setCtxState('ready')" class="font-medium shrink-0" style="color: var(--accent);">撤销</button>
+        `;
+      }
+    }
+
+    let currentScene = 'group';
+    function switchScene(scene) {
+      currentScene = scene;
+      const isGroup = scene === 'group';
+      document.getElementById('groupStream').classList.toggle('hidden', !isGroup);
+      document.getElementById('dmStream').classList.toggle('hidden', isGroup);
+      document.getElementById('simStateBtn').classList.toggle('hidden', !isGroup);
+
+      const gBtn = document.getElementById('scene-group');
+      const dBtn = document.getElementById('scene-dm');
+      gBtn.style.background = isGroup ? 'var(--surface-0)' : 'transparent';
+      gBtn.style.color = isGroup ? 'var(--fg)' : 'var(--fg-muted)';
+      dBtn.style.background = !isGroup ? 'var(--surface-0)' : 'transparent';
+      dBtn.style.color = !isGroup ? 'var(--fg)' : 'var(--fg-muted)';
+
+      document.getElementById('roomAvatar').textContent = isGroup ? '群' : '前';
+      document.getElementById('roomTitle').textContent = isGroup ? 'paseo-groupbots 开发群' : '前端工程师 · 1v1 续聊';
+      document.getElementById('roomSub').textContent = isGroup ? '7 名成员 · 主控：产品总管 · 节点确认后全自动' : '已携带主群上下文 · 输入框仅填写本次指令';
+      renderContextBar();
+    }
+
+    function toggleTheme() {
+      const root = document.documentElement;
+      const next = root.getAttribute('data-theme') === 'dark' ? 'light' : 'dark';
+      root.setAttribute('data-theme', next);
+      document.getElementById('themeLabel').textContent = next === 'dark' ? '浅色' : '深色';
+    }
+
+    // 接收来自 index.html 的主题同步消息
+    window.addEventListener('message', (e) => {
+      if (e.data && e.data.type === 'set-theme') {
+        document.documentElement.setAttribute('data-theme', e.data.theme);
+        document.getElementById('themeLabel').textContent = e.data.theme === 'dark' ? '浅色' : '深色';
+      }
+    });
+
+    renderParallelPills();
+    switchScene('group');
+  </script>
+</body>
+</html>

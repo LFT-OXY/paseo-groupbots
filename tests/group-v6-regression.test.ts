@@ -130,6 +130,7 @@ async function fixture() {
   }
   await send("开始");
   const pm = (await store.get(roomId))!.room.members.find(member => member.botId === "pm")!.agentId!;
+  await finish(pm, "已启动");
   const delegate = (botId: string, agentId: string, bot: string, title: string) =>
     orchestrator.delegateThread({ botId, agentId }, { bot, title, brief: title });
   const rootThread = (bot: string) => delegate("pm", pm, bot, bot);
@@ -289,6 +290,7 @@ describe("v6 服务端独立验收反例回归", () => {
     await f.finish(c.agentId, "休眠期间的交付");
     expect(f.promptsFor("tech").filter(prompt => prompt.includes("【父线程降级回流】"))).toHaveLength(0);
     await f.orchestrator.update({ roomId: f.roomId, memberStatus: { botId: "tech", status: "active" } });
+    await f.orchestrator.idle();
     await f.restart();
     const receipts = f.promptsFor("tech").filter(prompt => prompt.includes("【父线程降级回流】"));
     expect(receipts).toHaveLength(1);

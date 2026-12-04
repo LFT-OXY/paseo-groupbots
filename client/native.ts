@@ -102,6 +102,11 @@ export interface NativeTokens {
   statusDotSuccess: string;
   statusDotWarning: string;
   statusDotDanger: string;
+  statusTextRunning: string;
+  statusTextSuccess: string;
+  statusTextWarning: string;
+  statusTextDanger: string;
+  statusTextCanceled: string;
 }
 
 const cache = new WeakMap<Colors, NativeTokens>();
@@ -125,6 +130,12 @@ export function nativeTokens(colors: Colors): NativeTokens {
     statusDotSuccess: dark ? "#35c264" : "#299f51",
     statusDotWarning: dark ? "#db932e" : "#b37824",
     statusDotDanger: dark ? "#f7796d" : "#f12e2f",
+    // 小号状态文字与装饰圆点分色，保证浅深主题的文字对比度。
+    statusTextRunning: dark ? "#5caaf6" : "#1d4ed8",
+    statusTextSuccess: dark ? "#35c264" : "#166534",
+    statusTextWarning: dark ? "#f5b041" : "#92400e",
+    statusTextDanger: dark ? "#f7796d" : "#b91c1c",
+    statusTextCanceled: dark ? "#a8b0be" : "#4b5563",
   };
   cache.set(colors, tokens);
   return tokens;

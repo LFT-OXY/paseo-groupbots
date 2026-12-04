@@ -17,6 +17,7 @@ import {
   groupSetMemberModelRpc,
   groupThreadSteerRpc,
   groupThreadStopRpc,
+  groupStopMainTurnRpc,
   groupUpdateRpc,
   type GroupAutonomyMode,
   type GroupRoomSnapshot,
@@ -91,6 +92,7 @@ export function useGroupActions() {
   const setMemberModelRpc = useRpc(groupSetMemberModelRpc);
   const threadSteerRpc = useRpc(groupThreadSteerRpc);
   const threadStopRpc = useRpc(groupThreadStopRpc);
+  const stopMainTurnRpc = useRpc(groupStopMainTurnRpc);
   const loopContinueRpc = useRpc(groupLoopContinueRpc);
   const promoteRpc = useRpc(groupPromoteRpc);
   const handoffSummaryRpc = useRpc(groupHandoffSummaryRpc);
@@ -180,6 +182,11 @@ export function useGroupActions() {
         invalidateRoom(input.roomId);
         return result.thread;
       },
+      stopMainTurn: async (input: { roomId: string; botId?: string; messageId?: string }) => {
+        const result = await stopMainTurnRpc(input);
+        syncSnapshot(result.snapshot);
+        return result;
+      },
       stopThread: async (input: { roomId: string; threadId: string }) => {
         const result = await threadStopRpc(input);
         invalidateRoom(input.roomId);
@@ -217,6 +224,7 @@ export function useGroupActions() {
       setMemberModelRpc,
       threadSteerRpc,
       threadStopRpc,
+      stopMainTurnRpc,
       loopContinueRpc,
       promoteRpc,
       handoffSummaryRpc,

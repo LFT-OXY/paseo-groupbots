@@ -74,6 +74,8 @@ describe("v6.1 服务端场景隔离", () => {
     const state = (await f.store.get(f.roomId))!.room.meta!.groupRuntime as { jobs: { prompt: string }[] };
     expect(state.jobs[0]!.prompt).toBe(original.prompt);
     expect(send).not.toHaveBeenCalled();
+    await f.orchestrator.finished({ agent: { id: original.agentId! } as never, turnId: "initial", outcome: { kind: "canceled", reason: "首轮已结束" } });
+    await f.orchestrator.idle();
     await f.orchestrator.send({ roomId: f.roomId, text: "清空后的消息" }); await f.orchestrator.idle();
     expect(send.mock.lastCall![0]).toContain("以本条为准）：\n（当前未设置）");
   });

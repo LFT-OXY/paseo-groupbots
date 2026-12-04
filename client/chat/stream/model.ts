@@ -37,6 +37,7 @@ import {
 import { appSignIns } from "../../../shared/apps";
 import { proposalIdOf } from "../../../shared/proposals";
 import { extractToolSources } from "../../../shared/tool-results";
+import { stripConversationContext } from "../composer/conversation-context";
 import { segmentGenUiMessage } from "../../genui/inspect";
 
 /** The fields of a projected timeline entry the stream reads. */
@@ -94,6 +95,7 @@ export type StreamRow =
   | (RowBase & {
       kind: "user";
       text: string;
+      contextAttached?: boolean;
       messageId?: string;
       clientMessageId?: string;
       cardReply?: string;
@@ -212,7 +214,8 @@ export function buildRows(entries: readonly StreamEntry[], running: boolean, opt
     const isLast = index === entries.length - 1;
     switch (item.type) {
       case "user_message": {
-        const text = String(item.text ?? "");
+        const display = stripConversationContext(String(item.text ?? ""));
+        const text = display.text;
         const messageIds = [item.messageId, item.clientMessageId].filter((id): id is string => typeof id === "string");
         const card = messageIds[0] ? interactions.get(messageIds[0]) : undefined;
         const cardReply = card ? interactionReplySummary(card, text, messageIds) : null;
@@ -227,6 +230,7 @@ export function buildRows(entries: readonly StreamEntry[], running: boolean, opt
           key,
           kind: "user",
           text,
+          ...(display.attached ? { contextAttached: true } : {}),
           ...(cardReply === null ? {} : { cardReply }),
           ...(typeof item.messageId === "string" ? { messageId: item.messageId } : {}),
           ...(typeof item.clientMessageId === "string" ? { clientMessageId: item.clientMessageId } : {}),

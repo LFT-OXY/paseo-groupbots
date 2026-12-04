@@ -1,0 +1,297 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="light">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Paseo GroupBots v6.2 体验打磨 · 3 套交互视觉方案对比</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet" />
+  <style>
+    :root, [data-theme="light"] {
+      --surface-0: #ffffff;
+      --surface-1: #f7f8fa;
+      --surface-2: #eff1f5;
+      --border: rgba(15, 23, 42, 0.09);
+      --border-strong: rgba(15, 23, 42, 0.16);
+      --fg: #111827;
+      --fg-secondary: #4b5563;
+      --fg-muted: #6b7280;
+      --accent: #2563eb;
+      --accent-soft: rgba(37, 99, 235, 0.08);
+      --status-running: #268ae0;
+      --status-success: #299f51;
+      --status-warning: #b37824;
+      --status-danger: #e12d39;
+    }
+    [data-theme="dark"] {
+      --surface-0: #111318;
+      --surface-1: #171a21;
+      --surface-2: #1f232c;
+      --border: rgba(255, 255, 255, 0.08);
+      --border-strong: rgba(255, 255, 255, 0.15);
+      --fg: #eef1f6;
+      --fg-secondary: #a8b0be;
+      --fg-muted: #788292;
+      --accent: #5caaf6;
+      --accent-soft: rgba(92, 170, 246, 0.12);
+      --status-running: #5caaf6;
+      --status-success: #35c264;
+      --status-warning: #db932e;
+      --status-danger: #f7796d;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: "Inter", -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+      background: var(--surface-1);
+      color: var(--fg);
+      font-variant-numeric: tabular-nums;
+      -webkit-font-smoothing: antialiased;
+    }
+    .mono { font-family: "JetBrains Mono", SFMono-Regular, Menlo, monospace; }
+    .ease-ui {
+      transition: background-color 140ms cubic-bezier(0.22,1,0.36,1),
+                  border-color 140ms cubic-bezier(0.22,1,0.36,1),
+                  color 140ms cubic-bezier(0.22,1,0.36,1);
+    }
+  </style>
+</head>
+<body class="h-screen w-screen flex flex-col overflow-hidden text-[14px]">
+
+  <!-- 顶部切换导航 -->
+  <header class="shrink-0 px-5 py-2.5 border-b flex items-center justify-between gap-4 flex-wrap" style="background: var(--surface-0); border-color: var(--border);">
+    <div class="flex items-center gap-3 min-w-0">
+      <div class="w-7 h-7 rounded-lg flex items-center justify-center mono text-[12px] font-medium shrink-0" style="background: var(--fg); color: var(--surface-0);">P</div>
+      <div class="min-w-0">
+        <h1 class="text-[14px] font-medium leading-tight truncate">Paseo GroupBots v6.2 体验打磨 · 3 套原型选型</h1>
+        <p class="text-[12px] truncate" style="color: var(--fg-muted);">主群委派极简展示 · AI 回复引用用户原话 · 1v1 续聊上下文轻量状态条</p>
+      </div>
+    </div>
+
+    <div class="flex items-center p-0.5 rounded-lg border text-[12px]" style="background: var(--surface-2); border-color: var(--border);">
+      <button id="tab-overview" onclick="setView('overview')" class="h-7 px-3 rounded-md font-medium ease-ui">总览对比</button>
+      <button id="tab-a" onclick="setView('a')" class="h-7 px-3 rounded-md font-medium ease-ui">A · 微胶囊列表</button>
+      <button id="tab-b" onclick="setView('b')" class="h-7 px-3 rounded-md font-medium ease-ui">B · 头像芯片组</button>
+      <button id="tab-c" onclick="setView('c')" class="h-7 px-3 rounded-md font-medium ease-ui">C · 任务流水条</button>
+    </div>
+
+    <div class="flex items-center gap-2">
+      <button onclick="toggleTheme()" class="h-8 px-2.5 rounded-lg border flex items-center gap-1.5 text-[12px] ease-ui" style="background: var(--surface-1); border-color: var(--border); color: var(--fg-secondary);">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>
+        <span id="themeLabel">深色</span>
+      </button>
+      <a id="openNewTab" href="./option-a.html" target="_blank" class="hidden h-8 px-2.5 rounded-lg border text-[12px] items-center gap-1 ease-ui" style="background: var(--surface-1); border-color: var(--border); color: var(--fg-secondary);">
+        <span>独立打开</span>
+        <span class="mono text-[11px]">↗</span>
+      </a>
+    </div>
+  </header>
+
+  <!-- 视图 1：总览对比矩阵 -->
+  <main id="overviewView" class="flex-1 overflow-y-auto px-6 py-7">
+    <div class="max-w-6xl mx-auto space-y-6">
+
+      <div class="grid grid-cols-1 lg:grid-cols-3 gap-5">
+        <!-- 卡片 A -->
+        <article class="rounded-2xl border flex flex-col overflow-hidden" style="background: var(--surface-0); border-color: var(--border-strong);">
+          <div class="p-4 border-b space-y-2.5" style="background: var(--surface-1); border-color: var(--border);">
+            <div class="flex items-center justify-between">
+              <span class="mono text-[11px] font-medium px-2 py-0.5 rounded border" style="background: var(--surface-0); border-color: var(--border-strong);">Option A · 推荐</span>
+              <span class="text-[11px]" style="color: var(--fg-muted);">均衡克制 · Paseo 原生感</span>
+            </div>
+            <!-- 微缩示意图 -->
+            <div class="flex flex-wrap gap-1.5 pt-1">
+              <span class="h-6 px-2 rounded-full border text-[11px] inline-flex items-center gap-1.5" style="background: var(--surface-0); border-color: var(--border-strong);">
+                <span class="w-1.5 h-1.5 rounded-full" style="background: var(--status-running);"></span>
+                <span>设计师 · 输出小样</span>
+              </span>
+              <span class="h-6 px-2 rounded-full border text-[11px] inline-flex items-center gap-1.5" style="background: var(--surface-0); border-color: var(--status-warning);">
+                <span class="w-1.5 h-1.5 rounded-full" style="background: var(--status-warning);"></span>
+                <span>前端 · 需审批</span>
+              </span>
+            </div>
+          </div>
+          <div class="p-5 flex-1 flex flex-col justify-between gap-4">
+            <div class="space-y-2.5">
+              <h2 class="text-[15px] font-medium">方向 A：单行微胶囊列表</h2>
+              <ul class="text-[12px] space-y-1.5 pl-4 list-disc leading-relaxed" style="color: var(--fg-secondary);">
+                <li><strong>委派展示：</strong>32px 单行微胶囊自动换行簇，单任务直出标题，异常态微着色描边，悬停看耗时，点击直达完整会话。</li>
+                <li><strong>回复引用：</strong>气泡顶部内嵌左竖线浅底引用条（最多 2 行），点击高亮原消息。</li>
+                <li><strong>上下文条：</strong>与输入框一体附着在正上方（34px），支持展开只读预览与一键移除/撤销。</li>
+              </ul>
+            </div>
+            <div class="flex items-center gap-2 pt-2">
+              <button onclick="setView('a')" class="flex-1 h-8 rounded-lg text-[12px] font-medium text-white ease-ui hover:opacity-90" style="background: var(--accent);">交互预览 A</button>
+              <a href="./option-a.html" target="_blank" class="h-8 px-3 rounded-lg border text-[12px] flex items-center" style="border-color: var(--border-strong); color: var(--fg-secondary);">独立页 ↗</a>
+            </div>
+          </div>
+        </article>
+
+        <!-- 卡片 B -->
+        <article class="rounded-2xl border flex flex-col overflow-hidden" style="background: var(--surface-0); border-color: var(--border-strong);">
+          <div class="p-4 border-b space-y-2.5" style="background: var(--surface-1); border-color: var(--border);">
+            <div class="flex items-center justify-between">
+              <span class="mono text-[11px] font-medium px-2 py-0.5 rounded border" style="background: var(--surface-0); border-color: var(--border-strong);">Option B</span>
+              <span class="text-[11px]" style="color: var(--fg-muted);">极致紧凑 · 多并行不刷屏</span>
+            </div>
+            <div class="pt-1">
+              <div class="inline-flex items-center gap-1.5 h-7 px-2 rounded-lg border text-[11px]" style="background: var(--surface-0); border-color: var(--border);">
+                <span style="color: var(--fg-muted);">委派 3</span>
+                <span class="px-1.5 py-0.5 rounded border" style="border-color: var(--border);">设</span>
+                <span class="px-1.5 py-0.5 rounded border" style="border-color: var(--status-warning); color: var(--status-warning);">前 需审批</span>
+                <span class="px-1.5 py-0.5 rounded border" style="border-color: var(--status-danger); color: var(--status-danger);">测 失败</span>
+              </div>
+            </div>
+          </div>
+          <div class="p-5 flex-1 flex flex-col justify-between gap-4">
+            <div class="space-y-2.5">
+              <h2 class="text-[15px] font-medium">方向 B：横向头像芯片组</h2>
+              <ul class="text-[12px] space-y-1.5 pl-4 list-disc leading-relaxed" style="color: var(--fg-secondary);">
+                <li><strong>委派展示：</strong>同批并行收敛为一条 36px 横向芯片条，正常态只露头像+简称，悬停浮层看完整标题，异常态自动展开状态词。</li>
+                <li><strong>回复引用：</strong>气泡外置上方 L 型细引线 + 单行回复标，正文气泡 100% 纯净。</li>
+                <li><strong>上下文条：</strong>收纳为输入框内部左上角「附件芯片」，点击弹出浮层预览，零外框增高。</li>
+              </ul>
+            </div>
+            <div class="flex items-center gap-2 pt-2">
+              <button onclick="setView('b')" class="flex-1 h-8 rounded-lg border text-[12px] font-medium ease-ui" style="background: var(--surface-1); border-color: var(--border-strong);">交互预览 B</button>
+              <a href="./option-b.html" target="_blank" class="h-8 px-3 rounded-lg border text-[12px] flex items-center" style="border-color: var(--border-strong); color: var(--fg-secondary);">独立页 ↗</a>
+            </div>
+          </div>
+        </article>
+
+        <!-- 卡片 C -->
+        <article class="rounded-2xl border flex flex-col overflow-hidden" style="background: var(--surface-0); border-color: var(--border-strong);">
+          <div class="p-4 border-b space-y-2.5" style="background: var(--surface-1); border-color: var(--border);">
+            <div class="flex items-center justify-between">
+              <span class="mono text-[11px] font-medium px-2 py-0.5 rounded border" style="background: var(--surface-0); border-color: var(--border-strong);">Option C</span>
+              <span class="text-[11px]" style="color: var(--fg-muted);">零悬停门槛 · 最易读</span>
+            </div>
+            <div class="rounded-md border overflow-hidden text-[11px]" style="background: var(--surface-0); border-color: var(--border-strong);">
+              <div class="px-2 py-1 flex justify-between border-b" style="border-color: var(--border);"><span>设计师 · 输出三套小样</span><span style="color: var(--status-running);">运行中</span></div>
+              <div class="px-2 py-1 flex justify-between"><span>前端 · 评估委派区替换</span><span style="color: var(--status-warning);">需审批</span></div>
+            </div>
+          </div>
+          <div class="p-5 flex-1 flex flex-col justify-between gap-4">
+            <div class="space-y-2.5">
+              <h2 class="text-[15px] font-medium">方向 C：紧凑任务流水条</h2>
+              <ul class="text-[12px] space-y-1.5 pl-4 list-disc leading-relaxed" style="color: var(--fg-secondary);">
+                <li><strong>委派展示：</strong>单列 34px 严格对齐流水行，带 28px 并行汇总眉栏，无需悬停即可扫清每条任务标题、状态与入口。</li>
+                <li><strong>回复引用：</strong>全宽浅底圆角引用块 + 回复图标，层级最明确。</li>
+                <li><strong>上下文条：</strong>吸顶于会话顶栏下方（与输入框完全解耦），滚动消息仍可见当前继承背景。</li>
+              </ul>
+            </div>
+            <div class="flex items-center gap-2 pt-2">
+              <button onclick="setView('c')" class="flex-1 h-8 rounded-lg border text-[12px] font-medium ease-ui" style="background: var(--surface-1); border-color: var(--border-strong);">交互预览 C</button>
+              <a href="./option-c.html" target="_blank" class="h-8 px-3 rounded-lg border text-[12px] flex items-center" style="border-color: var(--border-strong); color: var(--fg-secondary);">独立页 ↗</a>
+            </div>
+          </div>
+        </article>
+      </div>
+
+      <!-- 对比维度表 -->
+      <section class="rounded-2xl border overflow-hidden" style="background: var(--surface-0); border-color: var(--border-strong);">
+        <div class="px-5 py-3 border-b text-[13px] font-medium" style="background: var(--surface-1); border-color: var(--border);">
+          3 套方案核心维度对比（均已覆盖浅/深色、单个与 3 并行派发、运行中/已完成/失败/需审批四态）
+        </div>
+        <div class="overflow-x-auto">
+          <table class="w-full text-left text-[12px] border-collapse">
+            <thead>
+              <tr class="border-b" style="border-color: var(--border); color: var(--fg-muted);">
+                <th class="py-2.5 px-4 font-medium w-32">维度</th>
+                <th class="py-2.5 px-4 font-medium">方向 A · 单行微胶囊</th>
+                <th class="py-2.5 px-4 font-medium">方向 B · 横向头像芯片组</th>
+                <th class="py-2.5 px-4 font-medium">方向 C · 紧凑任务流水条</th>
+              </tr>
+            </thead>
+            <tbody class="divide-y" style="border-color: var(--border); color: var(--fg-secondary);">
+              <tr>
+                <td class="py-2.5 px-4 font-medium" style="color: var(--fg);">3 并行垂直高度</td>
+                <td class="py-2.5 px-4 mono">~68–84px（1~2 行折行）</td>
+                <td class="py-2.5 px-4 mono">~38px（极致省空间）</td>
+                <td class="py-2.5 px-4 mono">~130px（较原大卡片省 55%）</td>
+              </tr>
+              <tr>
+                <td class="py-2.5 px-4 font-medium" style="color: var(--fg);">新手可读性</td>
+                <td class="py-2.5 px-4">高（直接可见角色+短标题+状态）</td>
+                <td class="py-2.5 px-4">中（正常态需 Hover 看标题；触摸屏偏弱）</td>
+                <td class="py-2.5 px-4">最高（表格级列对齐，零悬停门槛）</td>
+              </tr>
+              <tr>
+                <td class="py-2.5 px-4 font-medium" style="color: var(--fg);">回复引用风格</td>
+                <td class="py-2.5 px-4">气泡内嵌左竖线浅底条</td>
+                <td class="py-2.5 px-4">气泡外置 L 型回复引线</td>
+                <td class="py-2.5 px-4">气泡内全宽浅底圆角条</td>
+              </tr>
+              <tr>
+                <td class="py-2.5 px-4 font-medium" style="color: var(--fg);">上下文条位置</td>
+                <td class="py-2.5 px-4">输入框上方一体附着条</td>
+                <td class="py-2.5 px-4">输入框内部左上角附件芯片</td>
+                <td class="py-2.5 px-4">会话顶栏下方吸顶横幅</td>
+              </tr>
+              <tr>
+                <td class="py-2.5 px-4 font-medium" style="color: var(--fg);">适配移动端/窄屏</td>
+                <td class="py-2.5 px-4">优秀（胶囊天然流式换行）</td>
+                <td class="py-2.5 px-4">一般（移动端无 Hover 提示）</td>
+                <td class="py-2.5 px-4">良好（单列截断，需隐藏次要列）</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+    </div>
+  </main>
+
+  <!-- 视图 2：内嵌 iframe 全屏交互预览 -->
+  <iframe id="previewFrame" class="hidden flex-1 w-full border-0" src=""></iframe>
+
+  <script>
+    const files = { a: './option-a.html', b: './option-b.html', c: './option-c.html' };
+    let currentView = 'overview';
+
+    function setView(view) {
+      currentView = view;
+      const isOverview = view === 'overview';
+      document.getElementById('overviewView').classList.toggle('hidden', !isOverview);
+      const frame = document.getElementById('previewFrame');
+      frame.classList.toggle('hidden', isOverview);
+      const openLink = document.getElementById('openNewTab');
+      openLink.classList.toggle('hidden', isOverview);
+      openLink.classList.toggle('flex', !isOverview);
+
+      ['overview', 'a', 'b', 'c'].forEach(k => {
+        const btn = document.getElementById('tab-' + k);
+        const active = k === view;
+        btn.style.background = active ? 'var(--surface-0)' : 'transparent';
+        btn.style.color = active ? 'var(--fg)' : 'var(--fg-muted)';
+      });
+
+      if (!isOverview) {
+        frame.src = files[view];
+        openLink.href = files[view];
+        frame.onload = () => syncThemeToFrame();
+      }
+    }
+
+    function syncThemeToFrame() {
+      const frame = document.getElementById('previewFrame');
+      const theme = document.documentElement.getAttribute('data-theme');
+      if (frame && frame.contentWindow) {
+        frame.contentWindow.postMessage({ type: 'set-theme', theme }, '*');
+      }
+    }
+
+    function toggleTheme() {
+      const root = document.documentElement;
+      const next = root.getAttribute('data-theme') === 'dark' ? 'light' : 'dark';
+      root.setAttribute('data-theme', next);
+      document.getElementById('themeLabel').textContent = next === 'dark' ? '浅色' : '深色';
+      syncThemeToFrame();
+    }
+
+    setView('overview');
+  </script>
+</body>
+</html>

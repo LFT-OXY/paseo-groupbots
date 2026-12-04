@@ -41,6 +41,10 @@ export const RoomMemberSchema = z.object({
   joinedAt: z.string(),
   /** 该成员在当前协作群内的独立模型/思考深度覆盖（null 表示沿用 Bot 全局默认，不影响其他会话）。 */
   modelOverride: ChatModelOverrideSchema.nullable().default(null),
+  /** 已同步过群滚动摘要的主线 Agent ID（避免同长驻 Agent 每轮重复注入 16K 滚动摘要）。 */
+  summarySyncedForAgentId: z.string().min(1).nullable().optional(),
+  /** 已向当前主线 Agent 同步过的产出库条数（用于增量注入 Library 引用）。 */
+  lastSyncedLibraryCount: z.number().int().nonnegative().optional(),
   /** Phase 2 预留：是否为临时特聘角色。 */
   temporary: z.boolean().optional(),
 });
@@ -87,6 +91,8 @@ export const GroupRoomSchema = z.object({
   promotedFrom: PromotedFromSchema.nullable().default(null),
   pinned: z.boolean().default(false),
   archivedAt: z.string().nullable().default(null),
+  /** 单调递增的未读事件水位（用于 pending 完成或线程状态变更时产生高于原 seq 的未读事件）。 */
+  unreadRevision: z.number().int().nonnegative().optional(),
   createdAt: z.string(),
   updatedAt: z.string(),
   /** Phase 2 预留扩展位（如智能组局目标与临时角色元数据）。 */
@@ -106,6 +112,12 @@ export const GroupRoomSummarySchema = z.object({
   needsYou: z.boolean().default(false),
   needsYouReason: NeedsYouReasonSchema.nullable().default(null),
   lastMessagePreview: z.string().max(300).default(""),
+  /** 群内最新消息 seq（用于未读水位初始化与已读推进）。 */
+  latestSeq: z.number().int().nonnegative().optional(),
+  /** 最新非 pending Bot/重要系统状态消息 seq。 */
+  latestBotMessageSeq: z.number().int().nonnegative().optional(),
+  /** 最近可计入未读的 Bot/重要系统状态消息 seq 列表（最多保留 100 条）。 */
+  unreadCandidateSeqs: z.array(z.number().int().positive()).optional(),
   pinned: z.boolean().default(false),
   archivedAt: z.string().nullable().default(null),
   createdAt: z.string(),
@@ -150,6 +162,8 @@ export const GroupThreadSchema = z.object({
   /** 每次线程内 steer 递增的执行代次，防止晚到旧回执覆盖新 steer。 */
   steerGeneration: z.number().int().nonnegative().default(0),
   sourceMessageId: z.string().nullable().default(null),
+  /** 线程进入需关注状态（error / permission）时分配的未读事件水位。 */
+  attentionUnreadSeq: z.number().int().positive().optional(),
   createdAt: z.string(),
   updatedAt: z.string(),
   endedAt: z.string().nullable().default(null),
@@ -198,6 +212,10 @@ export const GroupMessageSchema = z.object({
   pending: z.boolean().optional(),
   /** 当 kind === "bot" 时产生该消息的真实来源 Agent ID（用于成员换模后旧降级卡精准溯源）。 */
   sourceAgentId: z.string().min(1).nullable().optional(),
+  /** 当 kind === "bot" 时该回复所对应的源用户消息 ID（用于 AI 气泡顶部引用原话）。 */
+  replyToMessageId: z.string().min(1).max(120).nullable().optional(),
+  /** 本条消息进入可计入未读态（如 pending 收敛完成、thread_card 转入异常/审批）时分配的单调未读水位。 */
+  unreadSeq: z.number().int().positive().optional(),
   /** 客户端乐观消息去重键。 */
   clientMessageId: z.string().max(120).optional(),
   /** 本条消息携带的附件（图片/文本/文件），供用户气泡渲染与历史回显。 */
@@ -300,6 +318,31 @@ export function toGroupRoomSummary(
     : lastVisible && (lastVisible.attachments?.length ?? 0) > 0
       ? `[${lastVisible.attachments.length} attachment${lastVisible.attachments.length > 1 ? "s" : ""}]`
       : "";
+  const unreadCandidateSeqs = Array.from(
+    new Set(
+      messages
+        .filter((m) => {
+          if (m.pending) return false;
+          if (m.kind === "bot" || m.kind === "loop_cap_alert") return true;
+          if (m.kind === "thread_card" && m.threadId) {
+            const thread = threads.find((t) => t.id === m.threadId);
+            return thread?.status === "error" || thread?.status === "permission";
+          }
+          return false;
+        })
+        .map((m) => {
+          if (m.kind === "thread_card" && m.threadId) {
+            const thread = threads.find((t) => t.id === m.threadId);
+            return Math.max(m.unreadSeq ?? m.seq, thread?.attentionUnreadSeq ?? 0);
+          }
+          return m.unreadSeq ?? m.seq;
+        }),
+    ),
+  )
+    .sort((a, b) => a - b)
+    .slice(-100);
+  const latestBotMessageSeq = unreadCandidateSeqs.at(-1) ?? 0;
+  const latestSeq = Math.max(messages.at(-1)?.seq ?? 0, room.unreadRevision ?? 0, latestBotMessageSeq);
   return {
     id: room.id,
     name: room.name,
@@ -311,6 +354,9 @@ export function toGroupRoomSummary(
     needsYou: room.needsYou,
     needsYouReason: room.needsYouReason,
     lastMessagePreview: previewRaw.replace(/\s+/g, " ").trim().slice(0, 140),
+    latestSeq,
+    latestBotMessageSeq,
+    unreadCandidateSeqs,
     pinned: room.pinned,
     archivedAt: room.archivedAt,
     createdAt: room.createdAt,
@@ -446,6 +492,22 @@ export const groupThreadStopRpc = defineRpc({
   output: z.object({ ok: z.literal(true), thread: GroupThreadSchema }),
 });
 
+/** 中止协作群中正在执行的主线成员响应，并立即收敛对应 pending 气泡与排队 job。 */
+export const groupStopMainTurnRpc = defineRpc({
+  name: "bots.groups.stop-main-turn",
+  input: z.object({
+    roomId: RoomIdSchema,
+    botId: BotIdRefSchema.optional(),
+    messageId: z.string().min(1).max(120).optional(),
+  }),
+  output: z.object({
+    ok: z.literal(true),
+    stoppedBotIds: z.array(BotIdRefSchema),
+    stoppedMessageIds: z.array(z.string()),
+    snapshot: GroupRoomSnapshotSchema,
+  }),
+});
+
 /** Loop Cap 熔断后，由用户拍板重置本轮计数并解除 Needs you。 */
 export const groupLoopContinueRpc = defineRpc({
   name: "bots.groups.loop-continue",
@@ -469,7 +531,7 @@ export const groupPromoteRpc = defineRpc({
   output: z.object({ snapshot: GroupRoomSnapshotSchema }),
 });
 
-/** 协作群「Continue with a Bot」：提取群末段决策摘要供 1v1 私聊输入框预填。 */
+/** 协作群「Continue with a Bot」：提取群末段决策摘要供 1v1 续聊上下文状态条挂载。 */
 export const groupHandoffSummaryRpc = defineRpc({
   name: "bots.groups.handoff-summary",
   input: z.object({
@@ -479,6 +541,10 @@ export const groupHandoffSummaryRpc = defineRpc({
   output: z.object({
     roomName: z.string(),
     draftText: z.string(),
+    /** 纯净结构化摘要文本（不含旧输入框前后缀模板），供 v6.2 上下文状态条展示与发送时隐式附带。 */
+    summaryText: z.string().optional(),
+    /** 摘要覆盖的消息条数。 */
+    messageCount: z.number().int().nonnegative().optional(),
   }),
 });
 

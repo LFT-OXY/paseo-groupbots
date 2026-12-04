@@ -66,6 +66,8 @@ import { useSendBehavior } from "./composer/storage";
 import { tooltip } from "../ui/Tooltip";
 import type { ChatModelOverride } from "../../shared/bot";
 import type { RefreshAgentResult } from "../useChat";
+import { ConversationContextBar } from "./composer/ConversationContextBar";
+import { attachConversationContext, consumeConversationContext, getConversationContext, invalidateContextRequests, useConversationContext, waitForContextReady } from "./composer/conversation-context";
 import { enqueueOptimistic, optimisticChatKey, removeOptimistic } from "./optimistic";
 import { ModelPicker } from "./composer/ModelPicker";
 
@@ -138,6 +140,7 @@ function ChatComposer({ colors, bot, host, agentId, running, layout, keyboardOpe
   const tokens = nativeTokens(colors);
   const { height: windowHeight } = useWindowDimensions();
   const drafts = useDraftStore();
+  const conversationContext = useConversationContext(drafts, draftKey);
   const deletedKeys = useDeletedChatKeys();
   const canWriteDraft = () => !isChatSendBlocked(draftKey) && (!agentId || (
     !isChatDeletionPending(host.key, agentId) && !isChatDeleted([...deletedKeys(), ...getLatestDeletedChatKeys(host.key, queryClient)], host.key, agentId)
@@ -384,7 +387,11 @@ function ChatComposer({ colors, bot, host, agentId, running, layout, keyboardOpe
   const deliver = async (message: { text: string; attachments: ComposerAttachment[] }, deliverOptions?: { userInitiated?: boolean }) => runChatSend(draftKey, async () => {
     const typed = message.text.trim();
     // /learn only works where the plugin's tools are mounted (bots on this host).
-    const outgoing = (agentId && host.isLocal ? expandLearn(typed) : null) ?? (typed || "See the attached files.");
+    let context = getConversationContext(drafts, draftKey);
+    if (context?.status === "loading") context = await waitForContextReady(drafts, draftKey);
+    // 降级发送前先作废请求，迟到摘要不能污染后续空草稿。
+    if (context && context.status !== "ready") invalidateContextRequests(drafts, draftKey, context);
+    const outgoing = attachConversationContext((agentId && host.isLocal ? expandLearn(typed) : null) ?? (typed || "See the attached files."), context);
     const messageId = newMessageId();
     const wire = toWire(message.attachments);
     const optKey = optimisticChatKey(host.key, bot.id, agentId, draftId);
@@ -421,6 +428,7 @@ function ChatComposer({ colors, bot, host, agentId, running, layout, keyboardOpe
           ...(modelOverride ? { modelOverride } : {}),
         });
       }
+      if (context?.status === "ready") consumeConversationContext(drafts, draftKey, context);
     } catch (error) {
       removeOptimistic(optKey, messageId);
       forgetSent(messageId);
@@ -978,6 +986,7 @@ function ChatComposer({ colors, bot, host, agentId, running, layout, keyboardOpe
               paddingHorizontal: layout.compact ? 12 : 16,
             }}
           >
+            {conversationContext ? <View style={{ marginTop: -(layout.compact ? 8 : 16), marginHorizontal: -(layout.compact ? 12 : 16) }}><ConversationContextBar colors={colors} store={drafts} draftKey={draftKey} /></View> : null}
             {attachments.length > 0 || pending.length > 0 ? (
               <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
                 {attachments.map((attachment) => (

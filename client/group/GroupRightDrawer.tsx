@@ -2,7 +2,7 @@ import type { PluginTheme } from "@getpaseo/plugin";
 import { useRpc } from "@getpaseo/plugin/client";
 import { useQuery } from "@tanstack/react-query";
 import { copyText, Icon, ScrollView, useToast } from "@getpaseo/plugin/client/ui";
-import { useMemo, useRef, useState } from "react";
+import { useMemo, useRef, useState, type ReactNode } from "react";
 import { Linking, Pressable, Text, TextInput, View } from "react-native";
 import { groupLibraryPreviewRpc, ROOM_INSTRUCTIONS_MAX } from "../../shared/group-room";
 import type { Bot, ChatModelOverride } from "../../shared/bot";
@@ -168,9 +168,36 @@ export function resolveMemberWorkState(input: {
   return { kind: "idle", activeTaskCount: 0, mainRunning: false, targetSession: fallbackSession };
 }
 
-export type AggregatedThreadItem =
+export type AggregatedThreadItem = (
   | { kind: "thread"; id: string; status: GroupThreadStatus; updatedAt: string; thread: GroupThread }
-  | { kind: "delegation"; id: string; status: GroupThreadStatus; updatedAt: string; delegation: GroupDelegation };
+  | { kind: "delegation"; id: string; status: GroupThreadStatus; updatedAt: string; delegation: GroupDelegation }
+) & { children?: AggregatedThreadItem[] };
+
+export function threadTreeHasStatus(item: AggregatedThreadItem, status: GroupThreadStatus): boolean {
+  return item.status === status || (item.children ?? []).some((child) => threadTreeHasStatus(child, status));
+}
+
+export function threadSubtaskCount(item: AggregatedThreadItem): number {
+  return (item.children ?? []).reduce((sum, child) => sum + 1 + threadSubtaskCount(child), 0);
+}
+
+export function ThreadTreeBranch({ colors, item, renderCard }: { colors: Colors; item: AggregatedThreadItem; renderCard(item: AggregatedThreadItem): ReactNode }) {
+  const { t } = useI18n();
+  const active = threadTreeHasStatus(item, "running") || threadTreeHasStatus(item, "permission");
+  const [choice, setChoice] = useState<{ active: boolean; expanded: boolean } | null>(null);
+  const expanded = choice?.active === active ? choice.expanded : active;
+  const count = threadSubtaskCount(item);
+  return <View style={{ gap: 6 }}>
+    {renderCard(item)}
+    {count > 0 ? <>
+      <Pressable accessibilityRole="button" accessibilityState={{ expanded }} onPress={() => setChoice({ active, expanded: !expanded })} style={{ flexDirection: "row", alignItems: "center", gap: 4, padding: 6 }}>
+        <Icon name={expanded ? "ChevronDown" : "ChevronRight"} size={12} color={colors.foregroundMuted} />
+        <Text style={{ fontSize: ui(11), color: colors.foregroundMuted }}>{t("group.thread.subtasksBadge", { count })}</Text>
+      </Pressable>
+      {expanded ? <View style={{ marginLeft: 12, gap: 6 }}>{item.children?.map((child) => <ThreadTreeBranch key={child.id} colors={colors} item={child} renderCard={renderCard} />)}</View> : null}
+    </> : null}
+  </View>;
+}
 
 export interface GroupedThreadItems {
   running: AggregatedThreadItem[];
@@ -189,7 +216,7 @@ export function groupThreadsAndDelegations(
   threads: readonly GroupThread[],
   delegations: readonly GroupDelegation[],
 ): GroupedThreadItems {
-  const items: AggregatedThreadItem[] = [
+  const candidates: AggregatedThreadItem[] = [
     ...threads.map(
       (thread): AggregatedThreadItem => ({
         kind: "thread",
@@ -210,14 +237,36 @@ export function groupThreadsAndDelegations(
     ),
   ];
 
+  const unique = new Map<string, AggregatedThreadItem>();
+  for (const item of candidates) {
+    const agentId = item.kind === "thread" ? item.thread.agentId : item.delegation.agentId;
+    if (!unique.has(agentId)) unique.set(agentId, item);
+  }
+  const items = [...unique.values()];
   items.sort((a, b) => parseTimestampMs(b.updatedAt) - parseTimestampMs(a.updatedAt));
+  const byThreadId = new Map<string, AggregatedThreadItem>();
+  // 去重前的 ID 也映射到保留项，让子任务仍能找到父级。
+  for (const thread of threads) byThreadId.set(thread.id, unique.get(thread.agentId)!);
+  const parents = new Map<AggregatedThreadItem, AggregatedThreadItem>();
+  for (const item of items) {
+    if (item.kind !== "thread" || !item.thread.parentThreadId) continue;
+    const parent = byThreadId.get(item.thread.parentThreadId);
+    if (!parent || parent === item) continue;
+    let cursor: AggregatedThreadItem | undefined = parent;
+    const visited = new Set<AggregatedThreadItem>([item]);
+    while (cursor && !visited.has(cursor)) { visited.add(cursor); cursor = parents.get(cursor); }
+    if (cursor) continue;
+    parents.set(item, parent);
+    (parent.children ??= []).push(item);
+  }
 
   const running: AggregatedThreadItem[] = [];
   const attention: AggregatedThreadItem[] = [];
   const done: AggregatedThreadItem[] = [];
   for (const item of items) {
-    if (item.status === "running") running.push(item);
-    else if (item.status === "permission") attention.push(item);
+    if (parents.has(item)) continue;
+    if (threadTreeHasStatus(item, "permission")) attention.push(item);
+    else if (threadTreeHasStatus(item, "running")) running.push(item);
     else done.push(item);
   }
   return { running, attention, done };
@@ -1168,14 +1217,7 @@ function ThreadsDrawerBody({
     }
   };
 
-  const renderGroup = (label: string, items: readonly AggregatedThreadItem[]) => {
-    if (items.length === 0) return null;
-    return (
-      <View style={{ gap: 8 }}>
-        <Text style={{ fontSize: ui(11), fontWeight: "600", color: colors.foregroundMuted }}>
-          {`${label} (${items.length})`}
-        </Text>
-        {items.map((item) => {
+  const renderCard = (item: AggregatedThreadItem) => {
           if (item.kind === "delegation") {
             const { delegation } = item;
             const requesterBot = botsById.get(delegation.requesterBotId);
@@ -1407,10 +1449,13 @@ function ThreadsDrawerBody({
               ) : null}
             </View>
           );
-        })}
-      </View>
-    );
   };
+  const renderGroup = (label: string, items: readonly AggregatedThreadItem[]) => items.length ? (
+    <View style={{ gap: 8 }}>
+      <Text style={{ fontSize: ui(11), fontWeight: "600", color: colors.foregroundMuted }}>{`${label} (${items.length})`}</Text>
+      {items.map((item) => <ThreadTreeBranch key={item.id} colors={colors} item={item} renderCard={renderCard} />)}
+    </View>
+  ) : null;
 
   return (
     <ScrollView style={{ flex: 1 }} contentContainerStyle={{ padding: 12, gap: 14 }}>

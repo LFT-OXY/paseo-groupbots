@@ -43,7 +43,7 @@ import { GroupInteractionCard } from "./GroupInteractionCard";
 import { GroupProposalCard } from "./GroupProposalCard";
 import { TransferProposalCard } from "../chat/stream/TransferProposalCard";
 import { groupRoomQueryKey } from "./data";
-import { threadTimelineSummary } from "./timeline";
+import { DelegationPill, ReplyQuote, StopMainTurnButton } from "./MessageExtras";
 import { groupDraftKey, groupDrafts, useGroupDraft } from "./drafts";
 import { PermissionCard } from "../chat/Permission";
 import { Avatar } from "../Avatar";
@@ -78,7 +78,6 @@ import {
 import { useSendBehavior } from "../chat/composer/storage";
 import { measureAnchor, useMenu, type MenuEntry } from "../ui/Menu";
 import { tooltip } from "../ui/Tooltip";
-import { useChat } from "../useChat";
 import {
   canRenderWebIframe,
   mountSandboxedAppIframe,
@@ -93,7 +92,7 @@ import {
   type FileHandle,
 } from "../web";
 import { InviteMembersDialog } from "./GroupDialogs";
-import { canStopGroupThread, countActiveWorkItems, GroupRightDrawer, toggleRightDrawer, type GroupDrawerTab } from "./GroupRightDrawer";
+import { countActiveWorkItems, GroupRightDrawer, toggleRightDrawer, type GroupDrawerTab } from "./GroupRightDrawer";
 
 type Colors = PluginTheme["colors"];
 const isWeb = Platform.OS === "web";
@@ -145,6 +144,7 @@ export interface GroupChatPaneProps {
   ): Promise<{ notice?: string | null; partialWarning?: string | null }>;
   onContinue1v1(botId: string): Promise<void>;
   onSteerThread(threadId: string, text: string): Promise<void>;
+  onStopMainTurn?(target: { messageId?: string; botId?: string }): Promise<void>;
   onStopThread(threadId: string): Promise<void>;
   onContinueLoop(): Promise<void>;
   onChangeAutonomyMode?(mode: GroupAutonomyMode): Promise<void>;
@@ -183,6 +183,7 @@ function GroupChatPaneContent({
   onContinue1v1,
   onSteerThread,
   onStopThread,
+  onStopMainTurn,
   onContinueLoop,
   onChangeAutonomyMode,
   onSaveInstructions,
@@ -333,6 +334,7 @@ function GroupChatPaneContent({
     Boolean(snapshot && !snapshot.room.archivedAt),
   );
 
+  const userMessagesById = useMemo(() => new Map((snapshot?.messages ?? []).filter((message) => message.kind === "user").map((message) => [message.id, message])), [snapshot?.messages]);
   const botsById = useMemo(() => new Map(bots.map((bot) => [bot.id, bot])), [bots]);
   const teamNameByBotId = useMemo(() => {
     const map = new Map<string, string>();
@@ -1120,7 +1122,7 @@ function GroupChatPaneContent({
           ) : null}
 
 
-          {messages.map((message) => {
+          {messages.map((message, messageIndex) => {
             const alignment = resolveBubbleAlignment(message.kind);
 
             if (message.kind === "system") {
@@ -1197,24 +1199,18 @@ function GroupChatPaneContent({
             }
 
             if (message.kind === "thread_card") {
-              const thread = message.threadId ? threadsById.get(message.threadId) ?? null : null;
-              if (!thread) return null;
-              return (
-                <ThreadCollapseCard
-                  key={message.id}
-                  colors={colors}
-                  thread={thread}
-                  canStop={canStopGroupThread(thread, threads, room)}
-                  targetBot={botsById.get(thread.targetBotId)}
-                  readOnly={readOnly}
-                  localApi={localApi}
-                  expanded={expandedThreadId === thread.id}
-                  onToggle={() => setExpandedThreadId((prev) => (prev === thread.id ? null : thread.id))}
-                  onSteer={(text) => onSteerThread(thread.id, text)}
-                  onStop={() => onStopThread(thread.id)}
-                  onOpenAgentSession={onOpenAgentSession}
-                />
-              );
+              if (messages[messageIndex - 1]?.kind === "thread_card") return null;
+              const batch: GroupThread[] = [];
+              for (let i = messageIndex; i < messages.length && messages[i]?.kind === "thread_card"; i++) {
+                const id = messages[i]?.threadId;
+                const thread = id ? threadsById.get(id) : undefined;
+                if (thread && !batch.some((item) => item.agentId === thread.agentId)) batch.push(thread);
+              }
+              if (!batch.length) return null;
+              return <View key={message.id} style={{ maxWidth: 640, width: "100%", flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 8 }}>
+                <Text style={{ fontSize: ui(11), color: colors.foregroundMuted }}>{batch.length === 1 ? t("group.delegation.singleLabel") : t("group.delegation.batchLabel", { count: batch.length })}</Text>
+                {batch.map((thread) => <DelegationPill key={thread.agentId} colors={colors} thread={thread} bot={botsById.get(thread.targetBotId)} onOpenAgentSession={onOpenAgentSession} />)}
+              </View>;
             }
 
             if (alignment === "right") {
@@ -1239,7 +1235,7 @@ function GroupChatPaneContent({
                     borderWidth: 1,
                     borderRadius: 14,
                     borderColor: highlightedTurnId === message.id ? colors.accent : "transparent",
-                    ...(isWeb && !isReducedMotion() ? { transition: "border-color 1.2s ease-out" } : {}),
+                    backgroundColor: highlightedTurnId === message.id ? withAlpha(colors.accent, 0.12) : "transparent",
                   }}
                 >
                   {messageAttachments.length > 0 ? (
@@ -1301,6 +1297,9 @@ function GroupChatPaneContent({
                 key={message.id}
                 colors={colors}
                 message={message}
+                replyTo={message.replyToMessageId ? userMessagesById.get(message.replyToMessageId) : undefined}
+                onJumpToMessage={jumpToTurn}
+                onStopMainTurn={onStopMainTurn}
                 bot={message.senderBotId ? botsById.get(message.senderBotId) : undefined}
                 teamName={message.senderBotId ? teamNameByBotId.get(message.senderBotId) : undefined}
                 isPrimary={Boolean(message.senderBotId && message.senderBotId === room.primaryBotId)}
@@ -1368,6 +1367,7 @@ function GroupChatPaneContent({
           }}
         >
           <View style={{ maxWidth: GROUP_CONTENT_MAX_WIDTH, width: "100%", gap: 10 }}>
+            {(snapshot.runningBotIds.length > 0 || messages.some((message) => message.kind === "bot" && message.pending)) && onStopMainTurn ? <StopMainTurnButton colors={colors} label={t("group.stopMainTurnAction")} onStop={() => onStopMainTurn({})} /> : null}
             <View style={{ position: "relative" }}>
               {/* @mention 成员选择浮层：实时筛选 + 上下键导航 + 键盘/鼠标 hover 互斥防打架 */}
               {mentionsVisible ? (
@@ -1625,7 +1625,7 @@ function GroupChatPaneContent({
             </View>
           </View>
         </View>
-        </> : <Text style={{ color: colors.foregroundMuted, padding: 12 }}>已归档 · 只读浏览，可打开 Library 查看产出物</Text>}
+        </> : <Text style={{ color: colors.foregroundMuted, padding: 12 }}>{t("group.archivedReadOnly")}</Text>}
       </View>
 
       {/* 右侧抽屉：宽屏并排显示，紧凑屏覆盖显示 */}
@@ -1690,13 +1690,16 @@ function BotMessageBubble({
   teamName,
   isPrimary,
   onOpenBotMenu,
-  enableGenUi, hostId, roomId, compact, agentId, readOnly, onSendPrompt, onOpenAgentSession,
+  enableGenUi, hostId, roomId, compact, agentId, readOnly, onSendPrompt, onOpenAgentSession, replyTo, onJumpToMessage, onStopMainTurn,
 }: {
   colors: Colors;
   message: GroupMessage;
   bot: Bot | undefined;
   teamName: string | undefined;
   isPrimary: boolean;
+  replyTo?: GroupMessage;
+  onJumpToMessage(id: string): void;
+  onStopMainTurn?(target: { messageId?: string; botId?: string }): Promise<void>;
   onOpenBotMenu(botId: string, anchor: LayoutRectangle): void;
   enableGenUi: boolean;
   hostId: string;
@@ -1776,6 +1779,7 @@ function BotMessageBubble({
           </Text>
         </Pressable>
 
+        {message.pending && !readOnly && onStopMainTurn ? <StopMainTurnButton colors={colors} label={t("group.stopMainTurn")} onStop={() => onStopMainTurn({ messageId: message.id, botId: message.senderBotId ?? undefined })} /> : null}
         {/* 消息正文气泡 */}
         <View
           style={{
@@ -1791,6 +1795,7 @@ function BotMessageBubble({
             borderColor: colors.border,
           }}
         >
+          {replyTo ? <ReplyQuote colors={colors} message={replyTo} onPress={() => onJumpToMessage(replyTo.id)} /> : null}
           {message.pending && !message.text.trim() ? (
             <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
               <ActivityIndicator size="small" color={colors.foregroundMuted} />
@@ -1834,325 +1839,6 @@ function BotMessageBubble({
           )}
         </View>
       </View>
-    </View>
-  );
-}
-
-// ---------------------------------------------------------------- Thread 折叠卡片与按需 Timeline 检查器
-
-function ThreadCollapseCard({
-  colors,
-  thread,
-  canStop,
-  targetBot,
-  readOnly,
-  localApi,
-  expanded,
-  onToggle,
-  onSteer,
-  onStop,
-  onOpenAgentSession,
-}: {
-  colors: Colors;
-  thread: GroupThread;
-  canStop: boolean;
-  targetBot: Bot | undefined;
-  readOnly: boolean;
-  localApi: PaseoApi | null;
-  expanded: boolean;
-  onToggle(): void;
-  onSteer(text: string): Promise<void>;
-  onStop(): Promise<void>;
-  onOpenAgentSession?(botId: string, agentId: string): void;
-}) {
-  const { t } = useI18n();
-  const tokens = nativeTokens(colors);
-  const toast = useToast();
-  const [steerText, setSteerText] = useState("");
-  const [busy, setBusy] = useState(false);
-
-  const statusColor =
-    thread.status === "running"
-      ? tokens.statusDotRunning
-      : thread.status === "permission"
-        ? tokens.statusDotWarning
-        : thread.status === "error"
-          ? colors.statusDanger
-          : tokens.statusDotSuccess;
-
-  const statusText =
-    thread.status === "running"
-      ? t("group.thread.groupRunning")
-      : thread.status === "permission"
-        ? t("group.thread.groupAttention")
-        : t("group.thread.groupDone");
-
-  return (
-    <View
-      style={{
-        alignSelf: "flex-start",
-        width: "100%",
-        maxWidth: 640,
-        borderRadius: 12,
-        borderWidth: 1,
-        borderColor: expanded ? colors.accent : colors.border,
-        backgroundColor: colors.surface1,
-        overflow: "hidden",
-      }}
-    >
-      <Pressable
-        accessibilityRole="button"
-        onPress={onToggle}
-        style={({ pressed }) => ({
-          padding: 12,
-          gap: 6,
-          backgroundColor: pressed ? colors.surface2 : "transparent",
-        })}
-      >
-        <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
-          {targetBot ? <Avatar avatar={targetBot.avatar} size={22} /> : <Icon name="GitBranch" size={16} color={colors.accent} />}
-          <Text numberOfLines={1} style={{ flex: 1, fontSize: ui(13), fontWeight: "600", color: colors.foreground }}>
-            {thread.title}
-          </Text>
-          <View
-            style={{
-              paddingHorizontal: 6,
-              paddingVertical: 2,
-              borderRadius: 999,
-              backgroundColor: colors.surface2,
-              borderWidth: 1,
-              borderColor: statusColor,
-            }}
-          >
-            <Text style={{ fontSize: ui(10), fontWeight: "600", color: colors.foreground }}>{statusText}</Text>
-          </View>
-          <Icon name={expanded ? "ChevronUp" : "ChevronDown"} size={14} color={colors.foregroundMuted} />
-        </View>
-
-        <View style={{ flexDirection: "row", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-          <Text style={{ fontSize: ui(11), color: colors.foregroundMuted }}>
-            {targetBot?.name ?? thread.targetBotId}
-          </Text>
-          <View style={{ paddingHorizontal: 6, paddingVertical: 1, borderRadius: 4, backgroundColor: colors.surface2 }}>
-            <Text style={{ fontSize: ui(10), color: colors.foregroundMuted }}>{t("group.thread.briefLabel")}</Text>
-          </View>
-          <Text style={{ fontSize: ui(11), color: colors.foreground }}>
-            {expanded ? t("group.thread.collapse") : t("group.thread.expand")}
-          </Text>
-          {onOpenAgentSession ? (
-            <Pressable
-              accessibilityRole="button"
-              accessibilityLabel={t("group.thread.openFullSession")}
-              onPress={(event) => {
-                event?.stopPropagation?.();
-                onOpenAgentSession(thread.targetBotId, thread.agentId);
-              }}
-              style={({ pressed }) => ({
-                marginLeft: "auto",
-                flexDirection: "row",
-                alignItems: "center",
-                gap: 4,
-                paddingHorizontal: 7,
-                paddingVertical: 2,
-                borderRadius: 6,
-                borderWidth: 1,
-                borderColor: withAlpha(colors.accent, 0.45),
-                backgroundColor: pressed ? withAlpha(colors.accent, 0.18) : colors.surface2,
-              })}
-            >
-              <Text style={{ fontSize: ui(11), fontWeight: "600", color: colors.foreground }}>
-                {t("group.thread.openFullSession")}
-              </Text>
-              <Icon name="ExternalLink" size={11} color={colors.accent} />
-            </Pressable>
-          ) : null}
-        </View>
-
-        {!expanded && thread.summaryReply ? (
-          <Text numberOfLines={2} style={{ fontSize: ui(12), color: colors.foregroundMuted }}>
-            {thread.summaryReply}
-          </Text>
-        ) : null}
-      </Pressable>
-
-      {/* 仅在展开时按需挂载 ThreadDetailInspector 拉取独立 Agent 的 timeline 步骤日志 */}
-      {expanded ? (
-        <View style={{ borderTopWidth: 1, borderTopColor: colors.border, padding: 12, gap: 10, backgroundColor: colors.surface0 }}>
-          {thread.brief ? (
-            <View style={{ gap: 4 }}>
-              <Text style={{ fontSize: ui(11), fontWeight: "600", color: colors.foregroundMuted }}>
-                {t("group.thread.briefLabel")}
-              </Text>
-              <Text style={{ fontSize: ui(12), color: colors.foregroundMuted }}>{thread.brief}</Text>
-            </View>
-          ) : null}
-
-          <ThreadDetailInspector colors={colors} api={localApi} agentId={thread.agentId} />
-
-          {thread.summaryReply ? (
-            <View
-              style={{
-                padding: 8,
-                borderRadius: 8,
-                backgroundColor: colors.surface1,
-                borderWidth: 1,
-                borderColor: colors.border,
-              }}
-            >
-              <Markdown colors={colors} text={thread.summaryReply} />
-            </View>
-          ) : null}
-
-          {/* 线程内异步插话纠偏与中止 */}
-          {!readOnly ? <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
-            <TextInput
-              value={steerText}
-              onChangeText={setSteerText}
-              placeholder={t("group.thread.steerPlaceholder")}
-              placeholderTextColor={colors.foregroundMuted}
-              style={{
-                flex: 1,
-                minWidth: 0,
-                fontSize: ui(12),
-                color: colors.foreground,
-                backgroundColor: colors.surface1,
-                borderWidth: 1,
-                borderColor: colors.border,
-                borderRadius: 8,
-                paddingHorizontal: 10,
-                paddingVertical: 6,
-              }}
-            />
-            <Pressable
-              accessibilityRole="button"
-              disabled={!steerText.trim() || busy}
-              onPress={() => {
-                const text = steerText.trim();
-                if (!text) return;
-                setBusy(true);
-                void onSteer(text)
-                  .then(() => setSteerText(""))
-                  .catch((err: unknown) => toast.error(errorText(err)))
-                  .finally(() => setBusy(false));
-              }}
-              style={({ pressed }) => ({
-                height: 30,
-                paddingHorizontal: 10,
-                borderRadius: 8,
-                alignItems: "center",
-                justifyContent: "center",
-                backgroundColor: colors.accent,
-                opacity: !steerText.trim() || busy ? 0.4 : pressed ? 0.85 : 1,
-              })}
-            >
-              <Icon name="Send" size={12} color={colors.accentForeground} />
-            </Pressable>
-            {canStop ? (
-              <Pressable
-                accessibilityRole="button"
-                disabled={busy}
-                onPress={() => {
-                  setBusy(true);
-                  void onStop()
-                    .catch((err: unknown) => toast.error(errorText(err)))
-                    .finally(() => setBusy(false));
-                }}
-                style={({ pressed }) => ({
-                  height: 30,
-                  paddingHorizontal: 10,
-                  borderRadius: 8,
-                  flexDirection: "row",
-                  alignItems: "center",
-                  gap: 4,
-                  borderWidth: 1,
-                  borderColor: withAlpha(colors.statusDanger, 0.4),
-                  backgroundColor: pressed ? colors.surface2 : colors.surface1,
-                })}
-              >
-                <Icon name="Square" size={10} color={colors.statusDanger} />
-                <Text style={{ fontSize: ui(11), fontWeight: "600", color: colors.foreground }}>
-                  {t("group.thread.stop")}
-                </Text>
-              </Pressable>
-            ) : null}
-          </View> : null}
-        </View>
-      ) : null}
-    </View>
-  );
-}
-
-/** 按需挂载：仅在展开某 Thread 卡片时订阅并拉取对应 Paseo Agent 的 timeline 日志。 */
-function ThreadDetailInspector({
-  colors,
-  api,
-  agentId,
-}: {
-  colors: Colors;
-  api: PaseoApi | null;
-  agentId: string;
-}) {
-  const { t, bi } = useI18n();
-  const tokens = nativeTokens(colors);
-  const chat = useChat(api, agentId, false);
-
-  if (chat.loading && chat.entries.length === 0) {
-    return (
-      <View style={{ flexDirection: "row", alignItems: "center", gap: 6, paddingVertical: 4 }}>
-        <ActivityIndicator size="small" color={colors.foregroundMuted} />
-        <Text style={{ fontSize: ui(11), color: colors.foregroundMuted }}>{t("common.loading")}</Text>
-      </View>
-    );
-  }
-
-  if (chat.error) {
-    return <Text style={{ fontSize: ui(11), color: colors.statusDanger }}>{chat.error}</Text>;
-  }
-
-  const recentEntries = chat.entries;
-  if (recentEntries.length === 0) {
-    return (
-      <Text style={{ fontSize: ui(11), color: colors.foregroundMuted }}>
-        {bi("Waiting for specialist timeline steps…", "等待专员步骤日志…")}
-      </Text>
-    );
-  }
-
-  return (
-    <View style={{ gap: 4 }}>
-      {chat.hasOlder ? <Pressable accessibilityRole="button" disabled={chat.loadingOlder} onPress={chat.loadOlder} style={{ padding: 8 }}>
-        <Text style={{ color: colors.foreground }}>{chat.loadingOlder ? t("common.loading") : bi("Load older steps", "加载更早步骤")}</Text>
-      </Pressable> : null}
-      {recentEntries.map((entry, idx) => {
-        const summary = threadTimelineSummary(entry);
-        return (
-          <View
-            key={`${agentId}-${idx}`}
-            style={{
-              flexDirection: "row",
-              alignItems: "flex-start",
-              gap: 6,
-              paddingHorizontal: 8,
-              paddingVertical: 4,
-              borderRadius: 6,
-              backgroundColor: colors.surface1,
-            }}
-          >
-            <View
-              style={{
-                width: 5,
-                height: 5,
-                borderRadius: 3,
-                marginTop: 6,
-                backgroundColor: colors.foregroundMuted,
-              }}
-            />
-            <Text selectable style={{ flex: 1, fontSize: ui(12), color: colors.foreground }}>
-              {summary}
-            </Text>
-          </View>
-        );
-      })}
     </View>
   );
 }

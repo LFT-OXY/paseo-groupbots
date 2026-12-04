@@ -86,6 +86,7 @@ export function RowContent({ row, context, compactBottom }: { row: StreamRow; co
           compact={context.compact}
           text={row.text}
           cardReply={row.cardReply}
+          contextAttached={row.contextAttached}
           optimisticStatus={row.optimisticStatus}
           timestamp={row.timestamp}
           attachments={context.attachmentsFor(row)}
@@ -233,6 +234,7 @@ const UserMessage = memo(function UserMessage({
   compact,
   text,
   cardReply,
+  contextAttached,
   optimisticStatus,
   timestamp,
   attachments,
@@ -242,6 +244,7 @@ const UserMessage = memo(function UserMessage({
   compact: boolean;
   text: string;
   cardReply?: string;
+  contextAttached?: boolean;
   optimisticStatus?: "sending" | "starting";
   timestamp: number;
   attachments: ComposerAttachment[];
@@ -469,6 +472,7 @@ const UserMessage = memo(function UserMessage({
           </View>
         ) : null}
 
+        {contextAttached ? <Text style={{ fontSize: ui(10), color: colors.foregroundMuted, marginTop: 4 }}>{t("chat.contextBar.attachedBadge")}</Text> : null}
         {hasText || actions || statusText ? (
           // 用 paddingTop 桥接气泡与操作栏，避免热区断层；不切换 pointerEvents 彻底杜绝闪烁死循环。
           <View

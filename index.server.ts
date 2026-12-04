@@ -40,6 +40,7 @@ import {
   groupSetMemberModelRpc,
   groupThreadSteerRpc,
   groupThreadStopRpc,
+  groupStopMainTurnRpc,
   groupLoopContinueRpc,
   groupPromoteRpc,
   groupHandoffSummaryRpc,
@@ -188,6 +189,10 @@ export default function contribute(server: PluginServerContext) {
   server.handle(groupThreadStopRpc, (input, context) => {
     attach(context);
     return groups.threadStop(input);
+  });
+  server.handle(groupStopMainTurnRpc, (input, context) => {
+    attach(context);
+    return groups.stopMainTurn(input);
   });
   server.handle(groupLoopContinueRpc, (input, context) => {
     attach(context);

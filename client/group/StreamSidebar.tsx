@@ -170,6 +170,7 @@ export interface GroupMenuContext {
 }
 
 export interface StreamSidebarProps {
+  unreadCounts?: Readonly<Record<string, number>>;
   colors: Colors;
   bots: readonly Bot[];
   rooms: readonly GroupRoomSummary[];
@@ -198,6 +199,7 @@ export function StreamSidebar({
   bots,
   rooms,
   ui: listUi,
+  unreadCounts = {},
   localHost,
   activeGroupRoomId,
   selection,
@@ -332,6 +334,7 @@ export function StreamSidebar({
         colors={colors}
         item={item}
         selected={selected}
+        unreadCount={item.kind === "group" ? unreadCounts[item.room.id] ?? 0 : 0}
         onPress={() => {
           if (item.kind === "group") onSelectGroup(item.room.id);
           else onSelectDirect({ botId: item.bot.id, chatId: item.chat.id });
@@ -520,6 +523,7 @@ export function StreamSidebar({
 }
 
 function StreamRow({
+  unreadCount,
   colors,
   item,
   selected,
@@ -528,6 +532,7 @@ function StreamRow({
 }: {
   colors: Colors;
   item: UnifiedStreamItem;
+  unreadCount: number;
   selected: boolean;
   onPress(): void;
   onMenu(anchor: LayoutRectangle, source: MenuSource): void;
@@ -672,6 +677,7 @@ function StreamRow({
           </View>
         </View>
 
+        {unreadCount > 0 ? <View accessibilityLabel={`${unreadCount}`} style={{ minWidth: 18, height: 18, borderRadius: 9, paddingHorizontal: 4, alignItems: "center", justifyContent: "center", backgroundColor: colors.statusDanger }}><Text style={{ color: colors.accentForeground, fontSize: ui(10) }}>{unreadCount > 99 ? "99+" : unreadCount}</Text></View> : null}
         {/* 悬停省略号菜单按钮 */}
         <View ref={kebabRef} collapsable={false} style={{ opacity: hovered || selected ? 1 : 0 }}>
           <Pressable
