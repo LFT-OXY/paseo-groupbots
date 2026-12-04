@@ -147,6 +147,10 @@ function makeThread(overrides: Partial<GroupThread> & { id: string; targetBotId:
   return {
     roomId: "room-v52",
     requesterBotId: "bot-lead",
+    requesterAgentId: null,
+    parentThreadId: null,
+    batchId: null,
+    relayRound: 0,
     title: `Thread ${overrides.id}`,
     brief: "brief",
     artifactRefs: [],

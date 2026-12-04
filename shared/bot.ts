@@ -261,8 +261,8 @@ export const BotListUiSchema = z.object({
   chatTitles: z.record(z.string(), z.string()).default({}),
   /** 界面模式灰度开关：classic（原版按 Bot 分组）或 stream（v5 融合会话流与协作群）。 */
   workspaceMode: z.enum(["classic", "stream"]).default("classic"),
-  /** 协作群内 Bot 间连续自动接力的熔断上限（默认 3 轮）。 */
-  groupLoopCap: z.number().int().min(1).max(10).default(3),
+  /** 协作群内 Bot 间连续自动接力的熔断上限（默认 8 轮，最高 20 轮，与 shared/group-room.ts 对齐）。 */
+  groupLoopCap: z.number().int().min(1).max(20).default(8),
   /** 会话流模式下置顶的协作群 ID 列表。 */
   pinnedRooms: z.array(z.string()).default([]),
   /** 融合会话流左侧边栏持久化的筛选 Tab。 */

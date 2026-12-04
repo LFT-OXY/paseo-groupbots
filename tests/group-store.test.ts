@@ -118,7 +118,7 @@ describe("GroupStore", () => {
     await store.create(room("room-archived"));
     await store.mutate("room-one", (snapshot) => {
       store.append(snapshot, { kind: "bot", text: "working", senderBotId: "bot-one", pending: true });
-      snapshot.threads.push({ id: "thread-one", roomId: "room-one", requesterBotId: null, targetBotId: "bot-one", agentId: "agent-one", title: "Research", brief: "Brief", artifactRefs: [], status: "running", summaryReply: "", error: null, stepCount: 0, steerGeneration: 0, sourceMessageId: null, createdAt: NOW, updatedAt: NOW, endedAt: null });
+      snapshot.threads.push({ id: "thread-one", roomId: "room-one", requesterBotId: null, requesterAgentId: null, parentThreadId: null, batchId: null, relayRound: 0, targetBotId: "bot-one", agentId: "agent-one", title: "Research", brief: "Brief", artifactRefs: [], status: "running", summaryReply: "", error: null, stepCount: 0, steerGeneration: 0, sourceMessageId: null, createdAt: NOW, updatedAt: NOW, endedAt: null });
       snapshot.library.push({ id: "artifact-one", roomId: "room-one", kind: "doc", title: "Result", pathOrUrl: "", previewSnippet: "", authorBotId: "bot-one", sourceMessageId: null, sourceThreadId: "thread-one", createdAt: NOW });
     });
     await store.mutate("room-archived", (snapshot) => { snapshot.room.archivedAt = NOW; });

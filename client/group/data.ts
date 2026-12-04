@@ -18,6 +18,7 @@ import {
   groupThreadSteerRpc,
   groupThreadStopRpc,
   groupUpdateRpc,
+  type GroupAutonomyMode,
   type GroupRoomSnapshot,
   type GroupRoomSummary,
   type RoomMemberStatus,
@@ -112,7 +113,12 @@ export function useGroupActions() {
 
   return useMemo(
     () => ({
-      createRoom: async (input: { name: string; memberBotIds: string[]; primaryBotId?: string | null }) => {
+      createRoom: async (input: {
+        name: string;
+        memberBotIds: string[];
+        primaryBotId?: string | null;
+        autonomyMode?: GroupAutonomyMode;
+      }) => {
         const result = await createRpc(input);
         await cacheCreatedGroupRoom(queryClient, result.snapshot);
         syncSnapshot(result.snapshot);
@@ -123,6 +129,8 @@ export function useGroupActions() {
         name?: string;
         primaryBotId?: string;
         memberStatus?: { botId: string; status: RoomMemberStatus };
+        autonomyMode?: GroupAutonomyMode;
+        autoRelayPaused?: boolean;
         pinned?: boolean;
         archived?: boolean;
       }) => {

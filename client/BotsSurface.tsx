@@ -1258,6 +1258,12 @@ function BotsSurfaceContent({ theme, layout, host, navigation, params, screen = 
       onContinueLoop={async () => {
         await groupActions.continueLoop({ roomId: activeGroupRoomId });
       }}
+      onChangeAutonomyMode={async (autonomyMode) => {
+        await groupActions.updateRoom({ roomId: activeGroupRoomId, autonomyMode });
+      }}
+      onToggleAutoRelayPaused={async (autoRelayPaused) => {
+        await groupActions.updateRoom({ roomId: activeGroupRoomId, autoRelayPaused });
+      }}
       onOpenNativeAgentSession={(botId, agentId) => {
         const bot = allBots.find((entry) => entry.id === botId);
         if (!bot || !openChatInPaseo(bot, agentId)) toast.error(t("common.hostNotConnected"));
@@ -1521,8 +1527,8 @@ function BotsSurfaceContent({ theme, layout, host, navigation, params, screen = 
           bots={allBots}
           groups={groups}
           onClose={() => setCreatingGroup(false)}
-          onSubmit={async ({ name, memberBotIds, primaryBotId }) => {
-            const snapshot = await groupActions.createRoom({ name, memberBotIds, primaryBotId });
+          onSubmit={async ({ name, memberBotIds, primaryBotId, autonomyMode }) => {
+            const snapshot = await groupActions.createRoom({ name, memberBotIds, primaryBotId, autonomyMode });
             selectGroup(snapshot.room.id);
           }}
         />

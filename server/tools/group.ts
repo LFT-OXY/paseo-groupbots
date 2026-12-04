@@ -34,6 +34,7 @@ export const groupDelegate = defineTool({
     brief: z.string().trim().min(1).max(20_000).describe("任务、必要上下文与预期交付物。"),
     artifact_refs: z.array(z.string().trim().min(1).max(2_000)).max(50).optional().describe("明确指定的相关产出物引用。"),
     idempotency_key: z.string().trim().min(1).max(200).optional().describe("同一委派重试时复用此键，避免创建重复工作线程。"),
+    wait_for_batch: z.boolean().default(true).optional().describe("同回合多次派发是否等待本批全部完成后再统一回流（默认 true）。"),
   }),
   available: isGroupCaller,
   async run(input, caller) {

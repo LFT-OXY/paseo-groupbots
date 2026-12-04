@@ -3,6 +3,7 @@ import { Icon, Modal, SettingsCard, SettingsSwitch, TextInput, useToast } from "
 import { useMemo, useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import type { Bot, BotGroup } from "../../shared/bot";
+import type { GroupAutonomyMode } from "../../shared/group-room";
 import { Avatar, TeamLogo } from "../Avatar";
 import { useI18n } from "../i18n";
 import { errorText, nativeTokens, withAlpha } from "../native";
@@ -24,7 +25,12 @@ export function CreateGroupDialog({
   bots: readonly Bot[];
   groups: readonly BotGroup[];
   onClose(): void;
-  onSubmit(input: { name: string; memberBotIds: string[]; primaryBotId: string | null }): Promise<void>;
+  onSubmit(input: {
+    name: string;
+    memberBotIds: string[];
+    primaryBotId: string | null;
+    autonomyMode: GroupAutonomyMode;
+  }): Promise<void>;
 }) {
   const { t, bi } = useI18n();
   const toast = useToast();
@@ -32,6 +38,7 @@ export function CreateGroupDialog({
   const [name, setName] = useState("");
   const [selectedIds, setSelectedIds] = useState<string[]>(() => (activeBots[0] ? [activeBots[0].id] : []));
   const [primaryBotId, setPrimaryBotId] = useState<string | null>(() => activeBots[0]?.id ?? null);
+  const [autonomyMode, setAutonomyMode] = useState<GroupAutonomyMode>("milestone_auto");
   const [submitting, setSubmitting] = useState(false);
 
   const toggleBot = (botId: string) => {
@@ -150,6 +157,72 @@ export function CreateGroupDialog({
             </View>
           ) : null}
 
+          <View style={{ gap: 6 }}>
+            <Text style={{ fontSize: ui(12), fontWeight: "600", color: colors.foregroundMuted }}>
+              {t("group.autonomy.label")}
+            </Text>
+            <View
+              accessibilityRole="radiogroup"
+              accessibilityLabel={t("group.autonomy.label")}
+              style={{
+                flexDirection: "row",
+                gap: 6,
+                padding: 3,
+                borderRadius: 10,
+                borderWidth: 1,
+                borderColor: colors.border,
+                backgroundColor: colors.surface1,
+              }}
+            >
+              {(
+                [
+                  { mode: "milestone_auto" as const, label: t("group.autonomy.milestoneFull") },
+                  { mode: "full_auto" as const, label: t("group.autonomy.fullFull") },
+                ] as const
+              ).map((option) => {
+                const selected = autonomyMode === option.mode;
+                return (
+                  <Pressable
+                    key={option.mode}
+                    accessibilityRole="radio"
+                    accessibilityState={{ checked: selected }}
+                    aria-checked={selected}
+                    onPress={() => setAutonomyMode(option.mode)}
+                    style={({ pressed }) => ({
+                      flex: 1,
+                      alignItems: "center",
+                      justifyContent: "center",
+                      paddingHorizontal: 10,
+                      paddingVertical: 7,
+                      borderRadius: 7,
+                      borderWidth: 1,
+                      borderColor: selected ? colors.accent : "transparent",
+                      backgroundColor: selected
+                        ? withAlpha(colors.accent, 0.14)
+                        : pressed
+                          ? colors.surface2
+                          : "transparent",
+                    })}
+                  >
+                    <Text
+                      numberOfLines={1}
+                      style={{
+                        fontSize: ui(12),
+                        fontWeight: selected ? "600" : "400",
+                        color: selected ? colors.foreground : colors.foregroundMuted,
+                      }}
+                    >
+                      {option.label}
+                    </Text>
+                  </Pressable>
+                );
+              })}
+            </View>
+            <Text style={{ fontSize: ui(11), color: colors.foregroundMuted }}>
+              {autonomyMode === "full_auto" ? t("group.autonomy.fullHint") : t("group.autonomy.milestoneHint")}
+            </Text>
+          </View>
+
           <SheetFooter>
             <Button colors={colors} variant="secondary" label={t("common.cancel")} onPress={onClose} style={{ flex: 1 }} />
             <Button
@@ -165,6 +238,7 @@ export function CreateGroupDialog({
                   name: name.trim(),
                   memberBotIds: selectedIds,
                   primaryBotId: primaryBotId ?? selectedIds[0] ?? null,
+                  autonomyMode,
                 })
                   .then(() => onClose())
                   .catch((err: unknown) => toast.error(errorText(err)))

@@ -6,7 +6,7 @@ import type { PluginHookEvents, PluginServerContext } from "@getpaseo/plugin/ser
 import { z } from "zod";
 import { lastTurn } from "../shared/activity";
 import { WireAttachmentSchema, WireImageSchema, wireToComposerAttachments, type WireAttachment, type WireImage } from "../shared/attachments";
-import { applyModelOverride, BOT_LABEL, type Bot, type ChatModelOverride } from "../shared/bot";
+import { applyModelOverride, BOT_LABEL, type Bot, type BotGroup, type ChatModelOverride } from "../shared/bot";
 import { ASKED_BY_LABEL, ASKED_IN_LABEL } from "../shared/handoff";
 import * as groups from "../shared/group-room";
 import type { GroupRoomSnapshot, GroupThread } from "../shared/group-room";
@@ -23,12 +23,28 @@ import { forkChatWithModel, setChatModel } from "./session-model";
 const now = () => new Date().toISOString();
 const INITIAL_MESSAGE_LABEL = "paseo-bots.room-initial-message";
 const ATTACHMENT_FALLBACK_TEXT = "See the attached files.";
+function inferLegacyJobKind(prompt: string, jobId: string): "user" | "auto_relay" {
+  const prefix = `群任务标识：${jobId}\n\n`;
+  const body = prompt.startsWith(prefix) ? prompt.slice(prefix.length) : prompt;
+  if (
+    /^工作线程「[\s\S]*?」已(?:finished|error|canceled)，请汇总：/.test(body)
+    || /^(?:【父线程降级回流】|本批次并行委派的 \d+ 个工作线程已全部结束：|委派工作线程「)/.test(body)
+  ) {
+    return "auto_relay";
+  }
+  return "user";
+}
 const JobSchema = z.object({
   id: z.string(), botId: z.string(), agentId: z.string(), prompt: z.string(), seq: z.number(),
   chainId: z.string(), sent: z.boolean().default(false), canceled: z.boolean().default(false),
+  kind: z.enum(["user", "auto_relay"]).optional(),
+  promptTail: z.string().optional(),
   images: z.array(WireImageSchema).optional(),
   attachments: z.array(WireAttachmentSchema).optional(),
-});
+}).transform(job => ({
+  ...job,
+  kind: job.kind ?? inferLegacyJobKind(job.prompt, job.id),
+}));
 const CompletionSchema = z.object({
   id: z.string(), agentId: z.string(), turnId: z.string().nullable(),
   outcome: z.discriminatedUnion("kind", [
@@ -36,6 +52,17 @@ const CompletionSchema = z.object({
     z.object({ kind: z.literal("failed"), error: z.object({ message: z.string() }) }),
     z.object({ kind: z.literal("canceled"), reason: z.string() }),
   ]),
+});
+const ParentContinuationSchema = z.object({
+  id: z.string(),
+  parentThreadId: z.string(),
+  batchId: z.string(),
+  prompt: z.string(),
+  generation: z.number().int().nonnegative().optional(),
+  receipt: z.string().optional(),
+  chainId: z.string(),
+  sent: z.boolean().default(false),
+  canceled: z.boolean().default(false),
 });
 const RuntimeSchema = z.object({
   jobs: z.array(JobSchema).default([]),
@@ -47,7 +74,29 @@ const RuntimeSchema = z.object({
   threadReservations: z.record(z.string(), z.boolean()).default({}),
   completions: z.array(CompletionSchema).default([]),
   retiredAgentIds: z.array(z.string()).default([]),
-}).default(() => ({ jobs: [], turns: [], threadChains: {}, threadDispatched: {}, threadInputs: {}, threadRequests: {}, threadReservations: {}, completions: [], retiredAgentIds: [] }));
+  pendingArchiveAgentIds: z.array(z.string()).default([]),
+  activeBatches: z.record(z.string(), z.string()).default({}),
+  dispatchedBatches: z.record(z.string(), z.boolean()).default({}),
+  pendingLegacyThreads: z.record(z.string(), z.boolean()).default({}),
+  batchRounds: z.record(z.string(), z.number().int().nonnegative()).default({}),
+  parentContinuations: z.array(ParentContinuationSchema).default([]),
+}).default(() => ({
+  jobs: [],
+  turns: [],
+  threadChains: {},
+  threadDispatched: {},
+  threadInputs: {},
+  threadRequests: {},
+  threadReservations: {},
+  completions: [],
+  retiredAgentIds: [],
+  pendingArchiveAgentIds: [],
+  activeBatches: {},
+  dispatchedBatches: {},
+  pendingLegacyThreads: {},
+  batchRounds: {},
+  parentContinuations: [],
+}));
 function runtime(snapshot: GroupRoomSnapshot) {
   const existing = snapshot.room.meta?.groupRuntime;
   const value = RuntimeSchema.parse(existing);
@@ -102,6 +151,8 @@ function summary(snapshot: GroupRoomSnapshot) {
 }
 function resetChain(snapshot: GroupRoomSnapshot) {
   snapshot.room.relayChain = { chainId: randomUUID(), depth: 0, capped: false, cappedAt: null };
+  snapshot.room.autoRelayPaused = false;
+  runtime(snapshot).activeBatches = {};
   if (snapshot.room.needsYouReason === "loop_cap") {
     snapshot.room.needsYou = false;
     snapshot.room.needsYouReason = null;
@@ -114,6 +165,7 @@ function requireOpen(snapshot: GroupRoomSnapshot) {
 /** 群状态落盘先于外部派发；未确认的派发保留在群内 outbox，重载后可恢复。 */
 export class GroupOrchestrator {
   private readonly locks = new Map<string, Promise<unknown>>();
+  private readonly dispatchGates = new Map<string, Promise<unknown>>();
   private readonly tasks = new Set<Promise<unknown>>();
   private readonly deletedRooms = new Set<string>();
   private readonly deletions = new Map<string, Promise<void>>();
@@ -135,6 +187,14 @@ export class GroupOrchestrator {
   private requireBridge(): LocalDaemonBridge {
     if (!this.bridge) throw new Error("本机守护进程桥接未初始化，无法切换模型。");
     return this.bridge;
+  }
+
+  /** 每群发件门控：仅串行「二次校验+发件」与群状态变更（暂停/切链/归档），绝不跨 ref.refresh()。 */
+  private dispatchGate<T>(roomId: string, work: () => Promise<T>): Promise<T> {
+    const next = (this.dispatchGates.get(roomId) ?? Promise.resolve()).catch(() => {}).then(work);
+    this.dispatchGates.set(roomId, next);
+    void next.finally(() => { if (this.dispatchGates.get(roomId) === next) this.dispatchGates.delete(roomId); }).catch(() => {});
+    return next;
   }
 
   private exclusive<T>(key: string, work: () => Promise<T>): Promise<T> {
@@ -177,7 +237,7 @@ export class GroupOrchestrator {
     void task.catch(error => console.error("协作群异步派发失败，保留恢复记录", error)).finally(() => this.tasks.delete(task));
   }
 
-  async stop() { this.stopped = true; await Promise.allSettled([...this.tasks, ...this.locks.values(), ...this.deletions.values(), ...[...this.roomTasks.values()].flatMap(tasks => [...tasks]), ...(this.refreshing ? [this.refreshing] : [])]); }
+  async stop() { this.stopped = true; await Promise.allSettled([...this.tasks, ...this.locks.values(), ...this.dispatchGates.values(), ...this.deletions.values(), ...[...this.roomTasks.values()].flatMap(tasks => [...tasks]), ...(this.refreshing ? [this.refreshing] : [])]); }
   async idle() { while (this.tasks.size) await Promise.allSettled([...this.tasks]); }
 
   private async bot(id: string): Promise<Bot> {
@@ -203,14 +263,14 @@ export class GroupOrchestrator {
     return { snapshot: { ...snapshot, delegations, permissionBotIds } };
   }
 
-  private async archiveAgent(agentId: string): Promise<void> {
+  private async archiveAgent(agentId: string, reason = "协作群已永久删除。"): Promise<void> {
     try {
       const ref = this.host.requirePaseo().agents.ref(agentId);
       const agent = (await ref.refresh())?.agent;
       if (!agent || agent.archivedAt) return;
       try {
         const permission = agent.pendingPermissions?.[0];
-        if (permission) await ref.respondToPermission({ requestId: permission.id, response: { behavior: "deny", interrupt: true, message: "协作群已永久删除。" } });
+        if (permission) await ref.respondToPermission({ requestId: permission.id, response: { behavior: "deny", interrupt: true, message: reason } });
         else if (agent.status === "running" || agent.status === "initializing") await ref.reload();
       } finally {
         await ref.archive();
@@ -233,7 +293,8 @@ export class GroupOrchestrator {
     this.deletingRoomIds.add(roomId);
     const deletion = (async () => {
       const locks = [...this.locks].filter(([key]) => key.split(":")[1] === roomId);
-      await Promise.allSettled([...(this.roomTasks.get(roomId) ?? []), ...locks.map(([, task]) => task)]);
+      const gate = this.dispatchGates.get(roomId);
+      await Promise.allSettled([...(this.roomTasks.get(roomId) ?? []), ...locks.map(([, task]) => task), ...(gate ? [gate] : [])]);
       // 在途换模型必须先登记新 Agent，再冻结持久化，否则删除会漏掉新会话。
       const existingDeletion = await this.store.getDeletion(roomId);
       let deletion = existingDeletion;
@@ -388,15 +449,55 @@ export class GroupOrchestrator {
     const primary = input.primaryBotId ?? ids[0]!;
     if (!ids.includes(primary)) throw new Error("主控人必须是群成员。");
     const at = now();
-    const room = groups.GroupRoomSchema.parse({ id: groups.newRoomId(), name: input.name, primaryBotId: primary,
-      members: ids.map(botId => ({ botId, joinedAt: at })), createdAt: at, updatedAt: at });
+    const room = groups.GroupRoomSchema.parse({
+      id: groups.newRoomId(),
+      name: input.name,
+      primaryBotId: primary,
+      autonomyMode: input.autonomyMode ?? "milestone_auto",
+      members: ids.map(botId => ({ botId, joinedAt: at })),
+      createdAt: at,
+      updatedAt: at,
+    });
     return { snapshot: await this.store.create(room) };
+  }
+
+  private async archivePendingRoomAgents(roomId: string, archiveIds: Map<string, string>, throwOnError: boolean): Promise<void> {
+    if (!archiveIds.size) return;
+    const entries = [...archiveIds];
+    const results = await Promise.allSettled(entries.map(([agentId, threadId]) =>
+      threadId
+        ? this.exclusive(`thread:${roomId}:${threadId}`, () => this.archiveAgent(agentId, "协作群已归档。"))
+        : this.archiveAgent(agentId, "协作群已归档。"),
+    ));
+    const succeeded = new Set<string>();
+    let firstError: unknown = null;
+    let hasError = false;
+    for (let i = 0; i < results.length; i++) {
+      const result = results[i]!;
+      if (result.status === "fulfilled") succeeded.add(entries[i]![0]);
+      else if (!hasError) { hasError = true; firstError = result.reason; }
+    }
+    if (succeeded.size && !this.deletedRooms.has(roomId) && !this.deletingRoomIds.has(roomId) && !await this.store.isDeleting(roomId)) {
+      await this.store.mutate(roomId, s => {
+        const state = runtime(s);
+        state.pendingArchiveAgentIds = state.pendingArchiveAgentIds.filter(id => !succeeded.has(id));
+      });
+    }
+    if (hasError && throwOnError) throw firstError;
   }
 
   async update(input: RpcInput<typeof groups.groupUpdateRpc>) {
     await this.requireWritable(input.roomId);
-    const bots = input.primaryBotId !== undefined || input.memberStatus ? await this.host.bots() : [];
-    await this.store.mutate(input.roomId, s => {
+    const needRoster = input.primaryBotId !== undefined || input.memberStatus !== undefined || input.autoRelayPaused === false;
+    const needGroups = input.autoRelayPaused === false || input.memberStatus?.status === "active";
+    const bots = needRoster ? await this.host.bots() : [];
+    const botGroups = needGroups ? ((await this.host.values())?.groups ?? []) : [];
+    let resumedAutoRelay = false;
+    const archiveIds = new Map<string, string>();
+    await this.dispatchGate(input.roomId, () => this.store.mutate(input.roomId, s => {
+      if (s.room.archivedAt && input.archived !== false
+        && (input.autonomyMode !== undefined || input.autoRelayPaused !== undefined || input.primaryBotId !== undefined
+          || input.memberStatus !== undefined || input.name !== undefined || input.pinned !== undefined)) requireOpen(s);
       if (input.name !== undefined) s.room.name = input.name;
       if (input.primaryBotId !== undefined) {
         if (!s.room.members.some(m => m.botId === input.primaryBotId)) throw new Error("主控人必须是群成员。");
@@ -409,9 +510,45 @@ export class GroupOrchestrator {
         member.status = input.memberStatus.status;
         this.store.append(s, { kind: "system", text: `已${member.status === "sleeping" ? "休眠" : "唤醒"} ${bots.find(bot => bot.id === member.botId)?.name ?? member.botId}` });
       }
+      if (input.autonomyMode !== undefined && input.autonomyMode !== s.room.autonomyMode) {
+        s.room.autonomyMode = input.autonomyMode;
+        const label = input.autonomyMode === "full_auto" ? "全自动跑到底" : "节点确认后全自动";
+        this.store.append(s, { kind: "system", text: `协作模式已切换为「${label}」` });
+      }
+      if (input.autoRelayPaused !== undefined && input.autoRelayPaused !== s.room.autoRelayPaused) {
+        const wasPaused = s.room.autoRelayPaused;
+        s.room.autoRelayPaused = input.autoRelayPaused;
+        this.store.append(s, {
+          kind: "system",
+          text: input.autoRelayPaused ? "已暂停自动接力，当前运行中的线程完成后将等待进一步指令" : "已恢复自动接力",
+        });
+        if (wasPaused && !input.autoRelayPaused) resumedAutoRelay = true;
+      }
       if (input.pinned !== undefined) s.room.pinned = input.pinned;
-      if (input.archived !== undefined) s.room.archivedAt = input.archived ? now() : null;
-    });
+      if (input.archived !== undefined) s.room.archivedAt = input.archived ? (s.room.archivedAt ?? now()) : null;
+      if (input.archived === true) {
+        const state = runtime(s);
+        for (const thread of s.threads) {
+          archiveIds.set(thread.agentId, thread.id);
+          if (!state.pendingArchiveAgentIds.includes(thread.agentId)) state.pendingArchiveAgentIds.push(thread.agentId);
+          if (thread.endedAt === null || this.hasPendingChildren(s, thread)) {
+            thread.status = "canceled";
+            thread.endedAt ??= now();
+            this.threadCard(s, thread);
+          }
+        }
+        for (const cont of state.parentContinuations) if (!cont.sent) cont.canceled = true;
+        for (const job of state.jobs) {
+          if (job.sent) continue;
+          job.canceled = true;
+          const message = s.messages.find(m => m.id === job.id);
+          if (message) { message.pending = false; message.text = "派发已取消。"; }
+        }
+      }
+      if (resumedAutoRelay || input.memberStatus?.status === "active") this.settlePendingBatches(s, bots, botGroups);
+    }));
+    await this.archivePendingRoomAgents(input.roomId, archiveIds, true);
+    if (resumedAutoRelay || input.memberStatus?.status === "active") this.launch(() => this.flush(input.roomId));
     return { snapshot: await this.snapshot(input.roomId) };
   }
 
@@ -456,7 +593,8 @@ export class GroupOrchestrator {
     const hasMedia = (input.images?.length ?? 0) > 0 || (input.attachments?.length ?? 0) > 0;
     if (!text && !hasMedia) throw new Error("消息内容与附件不能同时为空。");
     const bots = await this.host.bots();
-    const result = await this.store.mutate(input.roomId, s => {
+    const botGroups = (await this.host.values())?.groups ?? [];
+    const result = await this.dispatchGate(input.roomId, () => this.store.mutate(input.roomId, s => {
       requireOpen(s);
       if (input.clientMessageId && s.messages.some(m => m.kind === "user" && m.clientMessageId === input.clientMessageId)) return { dispatchedBotIds: [], awakenedBotIds: [] as string[] };
       const mentions = groups.resolveGroupMentions(text, s.room.members.map(m => ({ botId: m.botId, name: bots.find(b => b.id === m.botId)?.name ?? m.botId })), input.mentions);
@@ -481,10 +619,10 @@ export class GroupOrchestrator {
           member.status = "active"; awakenedBotIds.push(id);
           this.store.append(s, { kind: "system", text: `已唤醒 ${bots.find(b => b.id === id)?.name ?? id}` });
         }
-        this.enqueue(s, id, undefined, { images: input.images, attachments: input.attachments });
+        this.enqueue(s, id, undefined, { images: input.images, attachments: input.attachments }, bots, botGroups);
       }
       return { dispatchedBotIds, awakenedBotIds };
-    });
+    }));
     this.launch(() => this.flush(input.roomId));
     return { snapshot: await this.snapshot(input.roomId), ...result };
   }
@@ -607,7 +745,223 @@ export class GroupOrchestrator {
     });
   }
 
-  private enqueue(s: GroupRoomSnapshot, botId: string, instruction?: string, media?: { images?: WireImage[]; attachments?: WireAttachment[] }) {
+  private buildGroupContextBlock(
+    snapshot: GroupRoomSnapshot,
+    selfBotId: string,
+    bots: readonly Bot[],
+    botGroups: readonly BotGroup[],
+    role: "main" | "thread" = "main",
+  ): string {
+    const primaryBot = snapshot.room.primaryBotId ? bots.find(b => b.id === snapshot.room.primaryBotId) : null;
+    const primaryName = primaryBot?.name ?? snapshot.room.primaryBotId ?? "未指定";
+    const autonomyLine = snapshot.room.autonomyMode === "full_auto"
+      ? "全自动跑到底（full_auto）—— 用户下达目标后，除非遇到阻塞性歧义、危险权限审批或最终交付，全程跨组自主拆解、派发并推进到底。"
+      : "节点确认后全自动（milestone_auto）—— 需求澄清/方案/PRD 等跨阶段拍板节点请用户确认；一旦用户确认进入执行阶段，后续研发拆解、实现、联调、Review/QA 与回归修复全链路自主接力直到最终验收交付，不再中途停下等待用户手动流转。";
+    const rosterLines = snapshot.room.members.map(member => {
+      const bot = bots.find(b => b.id === member.botId);
+      const name = bot?.name ?? member.botId;
+      const groupNames = botGroups.filter(g => g.memberIds.includes(member.botId)).map(g => g.name);
+      const groupLabel = groupNames.length ? groupNames.join("/") : "未分组";
+      const statusLabel = member.status === "sleeping" ? "休眠" : "在席";
+      const tags: string[] = [];
+      if (member.botId === snapshot.room.primaryBotId) tags.push("主控");
+      if (member.botId === selfBotId) tags.push("自己");
+      const rawDesc = bot?.title?.trim() || bot?.description?.trim() || "";
+      const roleDesc = rawDesc.replace(/\s+/g, " ").slice(0, 80);
+      return `  - ${name}（botId: ${member.botId}｜分组: ${groupLabel}｜状态: ${statusLabel}${tags.length ? `｜${tags.join("、")}` : ""}）${roleDesc ? `：${roleDesc}` : ""}`;
+    });
+    const toolBoundaryRule = role === "thread"
+      ? "  2. 严禁对同群成员调用 `propose_transfer`；当前处于工作线程内，已禁用 `ask_bot`，请仅使用 `group_delegate` 向同群成员派发或直接向发起方汇总结果。"
+      : "  2. 严禁对同群成员调用 `propose_transfer` 或 `ask_bot`；仅当需要委派不在本群内的团队专员时，才使用 `ask_bot`。";
+    return [
+      "当前协作群实时上下文：",
+      `- 群名：${snapshot.room.name}`,
+      `- 自治模式：${autonomyLine}`,
+      `- 当前主控人：${primaryName}`,
+      "- 本群实时成员花名册：",
+      ...rosterLines,
+      "- 自主编排协议（必须严格遵守）：",
+      "  1. 同群成员间流转（含跨组交接、并行派发实现/审查/测试等）必须直接调用 `group_delegate`，严禁在回复中要求用户手动 `@` 同群成员或复制指令传话。",
+      toolBoundaryRule,
+      "  3. 请按当前自治模式自主推进闭环；仅当整个任务已完全闭环交付、或遇到需用户拍板的阻塞项/里程碑确认节点时，再向用户汇报。",
+      "  4. 若你是团队负责人（Chief of Staff），且本群花名册中存在对口专员（如后端/前端/设计/调研/QA），在主线或工作线程接到多模块、跨端或需独立审查的任务时，应优先定好契约并并行调用 `group_delegate` 给同群对口专员执行（编排器会自动等本批全部完成后续跑你的线程进行集成联调与验收），不要无故一人包办全部编码实现。",
+    ].join("\n");
+  }
+
+  private buildBatchReceipt(batchThreads: readonly GroupThread[], bots: readonly Bot[]): string {
+    const lines = batchThreads.map((item, index) => {
+      const botName = bots.find(b => b.id === item.targetBotId)?.name ?? item.targetBotId;
+      const statusLabel = item.status === "finished"
+        ? "已完成"
+        : item.status === "error"
+          ? "【执行失败】"
+          : "已取消";
+      const detail = item.status === "error"
+        ? `错误信息：${item.error || item.summaryReply || "未知错误"}`
+        : item.status === "canceled"
+          ? "该工作线程已取消。"
+          : (item.summaryReply || "未提供回复");
+      return `${index + 1}. 【${item.title}】执行者：${botName}｜状态：${statusLabel}\n${detail}`;
+    });
+    const header = batchThreads.length > 1
+      ? `本批次并行委派的 ${batchThreads.length} 个工作线程已全部结束：`
+      : `委派工作线程「${batchThreads[0]!.title}」已结束：`;
+    const directive = [
+      "请审阅以上交付结果并直接推进下一环节：",
+      "- 若存在【执行失败】项，请评估原因并直接调用 `group_delegate` 重试或指派修复；",
+      "- 若需同群成员继续联调、实现、代码审查或 QA 验收，请直接调用 `group_delegate` 派发，严禁要求用户手动 `@` 同群成员；",
+      "- 仅当整个任务已完全闭环交付，或遇到需用户拍板的阻塞项/里程碑确认节点时，再向用户做最终汇报。",
+    ].join("\n");
+    return `${header}\n\n${lines.join("\n\n")}\n\n${directive}`;
+  }
+
+  private hasPendingChildren(s: GroupRoomSnapshot, thread: GroupThread): boolean {
+    if (thread.status === "canceled") return false;
+    const state = runtime(s);
+    const chainId = state.threadChains[thread.id];
+    if (!chainId) return false;
+    if (state.parentContinuations.some(c => c.parentThreadId === thread.id && c.chainId === chainId && !c.sent && !c.canceled)) {
+      return true;
+    }
+    return s.threads.some(child => {
+      if (child.parentThreadId !== thread.id) return false;
+      if (state.threadChains[child.id] !== chainId) return false;
+      if (!child.endedAt) return true;
+      if (child.status === "canceled") return false;
+      if (!state.threadDispatched[child.id] && child.status === "error" && child.endedAt !== null) return false;
+      const childBatchKey = child.batchId ? `${chainId}:${child.batchId}` : `legacy:${child.id}`;
+      return !state.dispatchedBatches[childBatchKey];
+    });
+  }
+
+  private isThreadSettled(s: GroupRoomSnapshot, thread: GroupThread): boolean {
+    if (thread.endedAt === null) return false;
+    if (thread.status !== "finished" && thread.status !== "error" && thread.status !== "canceled") return false;
+    return !this.hasPendingChildren(s, thread);
+  }
+
+  private settleBatchIfReady(
+    s: GroupRoomSnapshot,
+    triggerThread: GroupThread,
+    bots: readonly Bot[],
+    botGroups: readonly BotGroup[],
+  ): boolean {
+    const state = runtime(s);
+    const chain = s.room.relayChain;
+    const threadChainId = state.threadChains[triggerThread.id];
+    if (!chain || threadChainId !== chain.chainId || chain.capped || s.room.archivedAt) return false;
+
+    const batchKey = triggerThread.batchId ? `${chain.chainId}:${triggerThread.batchId}` : `legacy:${triggerThread.id}`;
+    if (state.dispatchedBatches[batchKey]) return false;
+    if (triggerThread.batchId === null && !state.pendingLegacyThreads[triggerThread.id]) return false;
+
+    const batchThreads = triggerThread.batchId
+      ? s.threads.filter(item => item.batchId === triggerThread.batchId && state.threadChains[item.id] === chain.chainId)
+      : [triggerThread];
+    if (!batchThreads.length || !batchThreads.every(item => this.isThreadSettled(s, item))) return false;
+
+    const clearActiveBatch = () => {
+      if (!triggerThread.batchId) return;
+      for (const [activeKey, activeBatchId] of Object.entries(state.activeBatches)) {
+        if (activeBatchId === triggerThread.batchId) delete state.activeBatches[activeKey];
+      }
+    };
+    const parentThreadId = triggerThread.parentThreadId ?? batchThreads.find(item => item.parentThreadId)?.parentThreadId ?? null;
+
+    if (batchThreads.every(item => item.status === "canceled")) {
+      state.dispatchedBatches[batchKey] = true;
+      clearActiveBatch();
+      delete state.pendingLegacyThreads[triggerThread.id];
+      const parent = parentThreadId ? s.threads.find(item => item.id === parentThreadId) : null;
+      if (parent && parent.status !== "canceled" && this.isThreadSettled(s, parent)) {
+        return this.settleBatchIfReady(s, parent, bots, botGroups);
+      }
+      return false;
+    }
+
+    if (s.room.autoRelayPaused) return false;
+
+    if (parentThreadId) {
+      state.dispatchedBatches[batchKey] = true;
+      clearActiveBatch();
+      delete state.pendingLegacyThreads[triggerThread.id];
+      const parent = s.threads.find(item => item.id === parentThreadId);
+      if (!parent || parent.status === "canceled" || state.threadChains[parent.id] !== chain.chainId) return false;
+      const parentMember = s.room.members.find(m => m.botId === parent.targetBotId);
+      // 若父目标仍在群内，按其当前可见范围过滤子项；若已离群，仍保留 continuation 以便父会话不可用时按原发起者/主控可见范围降级。
+      const visibleBatchThreads = parentMember
+        ? batchThreads.filter(item => (s.messages.find(m => m.id === item.sourceMessageId)?.seq ?? 0) > parentMember.visibleFromSeq)
+        : batchThreads;
+      if (parentMember && !visibleBatchThreads.length) return false;
+      const receipt = this.buildBatchReceipt(visibleBatchThreads, bots);
+      parent.status = "running";
+      parent.endedAt = null;
+      parent.error = null;
+      parent.steerGeneration++;
+      const continuationId = randomUUID();
+      const groupContext = this.buildGroupContextBlock(s, parent.targetBotId, bots, botGroups, "thread");
+      const prompt = `父线程续跑代次：${parent.steerGeneration}（${continuationId}）\n\n${groupContext}\n\n${receipt}`;
+      state.threadInputs[parent.id] = { generation: parent.steerGeneration, prompt };
+      this.threadCard(s, parent);
+      state.parentContinuations.push({
+        id: continuationId,
+        parentThreadId: parent.id,
+        batchId: triggerThread.batchId ?? batchKey,
+        prompt,
+        generation: parent.steerGeneration,
+        receipt,
+        chainId: chain.chainId,
+        sent: false,
+        canceled: false,
+      });
+      return true;
+    }
+
+    const requesterBotId = triggerThread.requesterBotId ?? batchThreads.find(item => item.requesterBotId)?.requesterBotId ?? null;
+    const targetMember = (requesterBotId ? s.room.members.find(m => m.botId === requesterBotId) : null)
+      ?? s.room.members.find(m => m.botId === s.room.primaryBotId)
+      ?? null;
+    // 主线接收人休眠时暂缓结算批次，避免标为已派发后入队空转导致唤醒丢单。
+    if (targetMember && targetMember.status === "sleeping") return false;
+    state.dispatchedBatches[batchKey] = true;
+    clearActiveBatch();
+    delete state.pendingLegacyThreads[triggerThread.id];
+    const visibleThreads = targetMember ? batchThreads.filter(item =>
+      (s.messages.find(m => m.id === item.sourceMessageId)?.seq ?? 0) > targetMember.visibleFromSeq,
+    ) : [];
+    if (targetMember && visibleThreads.length) {
+      this.enqueue(s, targetMember.botId, this.buildBatchReceipt(visibleThreads, bots), undefined, bots, botGroups, "auto_relay");
+      return true;
+    }
+    return false;
+  }
+
+  private settlePendingBatches(s: GroupRoomSnapshot, bots: readonly Bot[], botGroups: readonly BotGroup[]): boolean {
+    const state = runtime(s);
+    const chainId = s.room.relayChain?.chainId;
+    if (!chainId || s.room.autoRelayPaused || s.room.archivedAt || s.room.relayChain?.capped) return false;
+    let settledAny = false;
+    const seenBatchKeys = new Set<string>();
+    for (const thread of s.threads) {
+      if (state.threadChains[thread.id] !== chainId) continue;
+      if (thread.batchId === null && !state.pendingLegacyThreads[thread.id]) continue;
+      const batchKey = thread.batchId ? `${chainId}:${thread.batchId}` : `legacy:${thread.id}`;
+      if (seenBatchKeys.has(batchKey) || state.dispatchedBatches[batchKey]) continue;
+      seenBatchKeys.add(batchKey);
+      if (this.settleBatchIfReady(s, thread, bots, botGroups)) settledAny = true;
+    }
+    return settledAny;
+  }
+
+  private enqueue(
+    s: GroupRoomSnapshot,
+    botId: string,
+    instruction?: string,
+    media?: { images?: WireImage[]; attachments?: WireAttachment[] },
+    bots: readonly Bot[] = [],
+    botGroups: readonly BotGroup[] = [],
+    kind: z.infer<typeof JobSchema>["kind"] = "user",
+  ) {
     const member = s.room.members.find(m => m.botId === botId);
     if (!member || member.status !== "active") return;
     const state = runtime(s);
@@ -616,16 +970,24 @@ export class GroupOrchestrator {
     const previous = Math.max(member.visibleFromSeq, state.jobs.filter(j => j.botId === botId && !j.canceled).at(-1)?.seq ?? member.lastSyncedSeq);
     const library = member.canReadPriorSummary ? s.library : s.library.filter(a => s.messages.some(m => m.id === a.sourceMessageId && m.seq > member.visibleFromSeq));
     const deltaText = mainText(s, previous, seq) || ((media?.images?.length || media?.attachments?.length) ? ATTACHMENT_FALLBACK_TEXT : "");
-    const prompt = [instruction, member.canReadPriorSummary && s.room.rollingSummary && `群滚动摘要：\n${s.room.rollingSummary}`, `主群增量消息：\n${deltaText}`,
-      library.length ? `Library 引用：\n${library.map(a => `${a.title}: ${a.pathOrUrl}`).join("\n").slice(-8000)}` : ""].filter(Boolean).join("\n\n");
+    const groupContext = this.buildGroupContextBlock(s, botId, bots, botGroups, "main");
+    const promptTail = [
+      instruction,
+      member.canReadPriorSummary && s.room.rollingSummary && `群滚动摘要：\n${s.room.rollingSummary}`,
+      `主群增量消息：\n${deltaText}`,
+      library.length ? `Library 引用：\n${library.map(a => `${a.title}: ${a.pathOrUrl}`).join("\n").slice(-8000)}` : "",
+    ].filter(Boolean).join("\n\n");
+    const prompt = [groupContext, promptTail].filter(Boolean).join("\n\n");
     const pending = this.store.append(s, { kind: "bot", text: "", senderBotId: botId, sourceAgentId: member.agentId ?? null, pending: true });
     state.jobs.push({
       id: pending.id,
       botId,
       agentId: member.agentId,
       prompt: `群任务标识：${pending.id}\n\n${prompt}`,
+      promptTail,
       seq,
       chainId: s.room.relayChain?.chainId ?? "",
+      kind,
       sent: false,
       canceled: false,
       ...(media?.images?.length ? { images: media.images } : {}),
@@ -636,51 +998,264 @@ export class GroupOrchestrator {
   private async flush(roomId: string) {
     return this.roomWork(roomId, async () => {
     const snapshot = await this.snapshot(roomId);
-    await Promise.all(snapshot.room.members.map(member => this.exclusive(`main:${roomId}:${member.botId}`, async () => {
+    const pendingParentIds = [...new Set(
+      runtime(snapshot).parentContinuations.filter(c => !c.sent && !c.canceled).map(c => c.parentThreadId),
+    )];
+    await Promise.all(pendingParentIds.map(parentThreadId => this.exclusive(`thread:${roomId}:${parentThreadId}`, async () => {
+      for (;;) {
+        if (this.stopped || this.deletedRooms.has(roomId) || this.deletingRoomIds.has(roomId)) return;
+        const current = await this.snapshot(roomId);
+        const cont = runtime(current).parentContinuations.find(c => c.parentThreadId === parentThreadId && !c.sent && !c.canceled);
+        if (!cont) return;
+        const parent = current.threads.find(t => t.id === cont.parentThreadId);
+        if (
+          !parent
+          || parent.status === "canceled"
+          || current.room.archivedAt
+          || current.room.relayChain?.chainId !== cont.chainId
+          || current.room.relayChain?.capped
+        ) {
+          await this.store.mutate(roomId, s => {
+            const state = runtime(s);
+            const found = state.parentContinuations.find(c => c.id === cont.id);
+            if (found) found.canceled = true;
+            const p = s.threads.find(t => t.id === cont.parentThreadId);
+            if (p && p.status === "running" && p.endedAt === null
+              && !state.parentContinuations.some(c => c.parentThreadId === p.id && !c.sent && !c.canceled)) {
+              p.status = "canceled";
+              p.endedAt = now();
+              this.threadCard(s, p);
+            }
+          });
+          continue;
+        }
+        if (current.room.autoRelayPaused) break;
+        const ref = this.host.requirePaseo().agents.ref(parent.agentId);
+        const existing = await ref.refresh();
+        if (!existing?.agent || existing.agent.archivedAt) {
+          const bots = await this.host.bots();
+          const botGroups = (await this.host.values())?.groups ?? [];
+          const deferred = await this.store.mutate(roomId, s => {
+            const state = runtime(s);
+            const found = state.parentContinuations.find(c => c.id === cont.id);
+            const p = s.threads.find(t => t.id === parent.id);
+            const fallbackMember = (p?.targetBotId ? s.room.members.find(m => m.botId === p.targetBotId) : null)
+              ?? (p?.requesterBotId ? s.room.members.find(m => m.botId === p.requesterBotId) : null)
+              ?? s.room.members.find(m => m.botId === s.room.primaryBotId)
+              ?? null;
+            if (p && !p.endedAt) {
+              p.status = "error";
+              p.error = "父线程底层会话不可用，等待降级回流主线。";
+              p.endedAt = now();
+              this.threadCard(s, p);
+            }
+            if (!found || found.sent || found.canceled) return false;
+            if (!p || p.status === "canceled" || s.room.archivedAt || s.room.relayChain?.chainId !== cont.chainId || s.room.relayChain?.capped) {
+              found.canceled = true;
+              return false;
+            }
+            if (s.room.autoRelayPaused || fallbackMember?.status === "sleeping") return true;
+            found.canceled = true;
+            const visibleThreads = fallbackMember ? s.threads.filter(t =>
+              t.parentThreadId === p.id && (t.batchId ?? `legacy:${t.id}`) === cont.batchId
+              && state.threadChains[t.id] === cont.chainId
+              && (s.messages.find(m => m.id === t.sourceMessageId)?.seq ?? 0) > fallbackMember.visibleFromSeq,
+            ) : [];
+            if (fallbackMember && visibleThreads.length) {
+              const parentSourceSeq = s.messages.find(m => m.id === p.sourceMessageId)?.seq ?? 0;
+              const parentDesc = parentSourceSeq > fallbackMember.visibleFromSeq ? `原父线程「${p.title}」` : "原父线程";
+              this.enqueue(s, fallbackMember.botId,
+                `【父线程降级回流】${parentDesc}的底层会话不可用（已归档或已失效），现将子线程汇总结果降级回流至你的主线会话，请继续推进：\n\n${this.buildBatchReceipt(visibleThreads, bots)}`,
+                undefined, bots, botGroups, "auto_relay");
+            }
+            return false;
+          });
+          if (deferred) break;
+          continue;
+        }
+        this.checkAgent(existing.agent.labels, roomId, parent.targetBotId, "thread", parent.id);
+        const bots = await this.host.bots();
+        const botGroups = (await this.host.values())?.groups ?? [];
+        const outcome = await this.dispatchGate(roomId, async () => {
+          if (this.stopped || this.deletedRooms.has(roomId) || this.deletingRoomIds.has(roomId)) return "stop" as const;
+          const latestSnap = await this.snapshot(roomId);
+          const latestState = runtime(latestSnap);
+          const latestCont = latestState.parentContinuations.find(c => c.id === cont.id);
+          if (!latestCont || latestCont.sent || latestCont.canceled) return "continue" as const;
+          const latestParent = latestSnap.threads.find(t => t.id === cont.parentThreadId);
+          const parentMember = latestParent ? latestSnap.room.members.find(m => m.botId === latestParent.targetBotId) : null;
+          if (!latestParent || !parentMember || latestParent.status === "canceled" || latestSnap.room.archivedAt
+            || latestSnap.room.relayChain?.chainId !== cont.chainId || latestSnap.room.relayChain?.capped) {
+            await this.store.mutate(roomId, s => {
+              const state = runtime(s);
+              const found = state.parentContinuations.find(c => c.id === cont.id);
+              if (found) found.canceled = true;
+              const p = s.threads.find(t => t.id === cont.parentThreadId);
+              if (p && p.status === "running" && p.endedAt === null
+                && !state.parentContinuations.some(c => c.parentThreadId === p.id && !c.sent && !c.canceled)) {
+                p.status = "canceled";
+                p.endedAt = now();
+                this.threadCard(s, p);
+              }
+            });
+            return "continue" as const;
+          }
+          if (latestSnap.room.autoRelayPaused) return "break" as const;
+          let promptToSend = latestCont.prompt;
+          if (latestCont.receipt !== undefined) {
+            const gen = latestCont.generation ?? latestParent.steerGeneration;
+            const visibleBatch = latestSnap.threads.filter(t =>
+              t.parentThreadId === latestParent.id
+              && (t.batchId ?? `legacy:${t.id}`) === latestCont.batchId
+              && latestState.threadChains[t.id] === latestCont.chainId
+              && (latestSnap.messages.find(m => m.id === t.sourceMessageId)?.seq ?? 0) > parentMember.visibleFromSeq,
+            );
+            if (!visibleBatch.length) {
+              await this.store.mutate(roomId, s => {
+                const state = runtime(s);
+                const found = state.parentContinuations.find(c => c.id === cont.id);
+                if (found) found.canceled = true;
+                const p = s.threads.find(t => t.id === cont.parentThreadId);
+                if (p && p.status === "running" && p.endedAt === null
+                  && !state.parentContinuations.some(c => c.parentThreadId === p.id && !c.sent && !c.canceled)) {
+                  p.status = "canceled";
+                  p.endedAt = now();
+                  this.threadCard(s, p);
+                }
+              });
+              return "continue" as const;
+            }
+            const receipt = this.buildBatchReceipt(visibleBatch, bots);
+            const groupContext = this.buildGroupContextBlock(latestSnap, latestParent.targetBotId, bots, botGroups, "thread");
+            const nextPrompt = `父线程续跑代次：${gen}（${latestCont.id}）\n\n${groupContext}\n\n${receipt}`;
+            if (nextPrompt !== latestCont.prompt) {
+              promptToSend = nextPrompt;
+              await this.store.mutate(roomId, s => {
+                const state = runtime(s);
+                const found = state.parentContinuations.find(c => c.id === cont.id);
+                if (found && !found.sent && !found.canceled) {
+                  found.prompt = nextPrompt;
+                  found.receipt = receipt;
+                  state.threadInputs[latestParent.id] = { generation: gen, prompt: nextPrompt };
+                }
+              });
+            }
+          }
+          await ref.send(promptToSend, { messageId: cont.id, activeTurnBehavior: "steer" });
+          await this.store.mutate(roomId, s => {
+            const found = runtime(s).parentContinuations.find(c => c.id === cont.id);
+            if (found) found.sent = true;
+          });
+          return "sent" as const;
+        });
+        if (outcome === "stop") return;
+        if (outcome === "break") break;
+      }
+    })));
+
+    const latest = await this.snapshot(roomId);
+    await Promise.all(latest.room.members.map(member => this.exclusive(`main:${roomId}:${member.botId}`, async () => {
       for (;;) {
         if (this.stopped || this.deletedRooms.has(roomId) || this.deletingRoomIds.has(roomId)) return;
         const current = await this.snapshot(roomId);
         const job = runtime(current).jobs.find(j => j.botId === member.botId && !j.sent && !j.canceled);
         if (!job) return;
         const target = current.room.members.find(m => m.botId === job.botId);
-        if (!target || target.status === "sleeping" || current.room.archivedAt || (current.room.relayChain?.capped && job.chainId === current.room.relayChain.chainId)) {
+        if (job.kind === "auto_relay") {
+          if (!target || current.room.relayChain?.chainId !== job.chainId || current.room.archivedAt || current.room.relayChain?.capped) {
+            await this.store.mutate(roomId, s => {
+              const found = runtime(s).jobs.find(j => j.id === job.id);
+              if (found) found.canceled = true;
+              const message = s.messages.find(m => m.id === job.id);
+              if (message) { message.pending = false; message.text = "派发已取消。"; }
+            });
+            continue;
+          }
+          if (current.room.autoRelayPaused || target.status === "sleeping") break;
+        } else if (!target || target.status === "sleeping" || current.room.archivedAt || (current.room.relayChain?.capped && job.chainId === current.room.relayChain.chainId)) {
           await this.store.mutate(roomId, s => {
             const found = runtime(s).jobs.find(j => j.id === job.id); if (found) found.canceled = true;
             const message = s.messages.find(m => m.id === job.id); if (message) { message.pending = false; message.text = "派发已取消。"; }
           });
           continue;
         }
-        const bot = await this.bot(job.botId);
+        const [bot, bots, values] = await Promise.all([this.bot(job.botId), this.host.bots(), this.host.values()]);
+        const botGroups = values?.groups ?? [];
         const ref = this.host.requirePaseo().agents.ref(job.agentId);
         const existing = await ref.refresh();
         const images = job.images?.length ? job.images.map(({ data, mimeType }) => ({ data, mimeType })) : undefined;
         const attachments = job.attachments?.length ? job.attachments : undefined;
-        if (existing) {
-          this.checkAgent(existing.agent.labels, roomId, bot.id, "main");
-          // 首次创建携带不可变消息标签；恢复时不把已经原子提交的初始 prompt 再发送一次。
-          if (existing.agent.labels?.[INITIAL_MESSAGE_LABEL] !== job.id) {
-            await ref.send(job.prompt, {
-              messageId: job.id,
-              activeTurnBehavior: "steer",
+        const outcome = await this.dispatchGate(roomId, async () => {
+          if (this.stopped || this.deletedRooms.has(roomId) || this.deletingRoomIds.has(roomId)) return "stop" as const;
+          const latestSnap = await this.snapshot(roomId);
+          const found = runtime(latestSnap).jobs.find(j => j.id === job.id);
+          if (!found || found.sent || found.canceled) return "continue" as const;
+          const latestTarget = latestSnap.room.members.find(m => m.botId === found.botId);
+          if (found.kind === "auto_relay") {
+            if (!latestTarget || latestSnap.room.archivedAt || latestSnap.room.relayChain?.chainId !== found.chainId || latestSnap.room.relayChain?.capped) {
+              await this.store.mutate(roomId, s => {
+                const j = runtime(s).jobs.find(item => item.id === job.id);
+                if (j) j.canceled = true;
+                const message = s.messages.find(m => m.id === job.id);
+                if (message) { message.pending = false; message.text = "派发已取消。"; }
+              });
+              return "continue" as const;
+            }
+            if (latestSnap.room.autoRelayPaused || latestTarget.status === "sleeping") return "break" as const;
+          } else if (!latestTarget || latestTarget.status === "sleeping" || latestSnap.room.archivedAt
+            || (latestSnap.room.relayChain?.capped && found.chainId === latestSnap.room.relayChain.chainId)) {
+            await this.store.mutate(roomId, s => {
+              const j = runtime(s).jobs.find(item => item.id === job.id);
+              if (j) j.canceled = true;
+              const message = s.messages.find(m => m.id === job.id);
+              if (message) { message.pending = false; message.text = "派发已取消。"; }
+            });
+            return "continue" as const;
+          }
+          const groupContext = this.buildGroupContextBlock(latestSnap, found.botId, bots, botGroups, "main");
+          let promptToSend = found.prompt;
+          if (found.kind === "auto_relay" && found.promptTail !== undefined) {
+            const nextPrompt = `群任务标识：${found.id}\n\n${[groupContext, found.promptTail].filter(Boolean).join("\n\n")}`;
+            if (nextPrompt !== found.prompt) {
+              promptToSend = nextPrompt;
+              await this.store.mutate(roomId, s => {
+                const j = runtime(s).jobs.find(item => item.id === job.id);
+                if (j && !j.sent && !j.canceled) j.prompt = nextPrompt;
+              });
+            }
+          }
+          const currentAgent = existing ?? await ref.refresh();
+          if (currentAgent) {
+            this.checkAgent(currentAgent.agent.labels, roomId, bot.id, "main");
+            // 首次创建携带不可变消息标签；恢复时不把已经原子提交的初始 prompt 再发送一次。
+            if (currentAgent.agent.labels?.[INITIAL_MESSAGE_LABEL] !== job.id) {
+              await ref.send(promptToSend, {
+                messageId: job.id,
+                activeTurnBehavior: "steer",
+                ...(images ? { images } : {}),
+                ...(attachments ? { attachments } : {}),
+              });
+            }
+          } else {
+            await startChat(this.host, this.relay, bot, {
+              agentId: job.agentId,
+              title: latestSnap.room.name,
+              prompt: promptToSend,
+              labels: { [groups.ROOM_ID_LABEL]: roomId, [groups.ROOM_ROLE_LABEL]: "main", [INITIAL_MESSAGE_LABEL]: job.id },
               ...(images ? { images } : {}),
               ...(attachments ? { attachments } : {}),
+              modelOverride: latestTarget.modelOverride ?? null,
+              groupContext,
             });
           }
-        } else {
-          await startChat(this.host, this.relay, bot, {
-            agentId: job.agentId,
-            title: current.room.name,
-            prompt: job.prompt,
-            labels: { [groups.ROOM_ID_LABEL]: roomId, [groups.ROOM_ROLE_LABEL]: "main", [INITIAL_MESSAGE_LABEL]: job.id },
-            ...(images ? { images } : {}),
-            ...(attachments ? { attachments } : {}),
-            modelOverride: target.modelOverride ?? null,
+          await this.store.mutate(roomId, s => {
+            const j = runtime(s).jobs.find(item => item.id === job.id); if (j) j.sent = true;
+            const m = s.room.members.find(item => item.botId === job.botId); if (m) m.lastSyncedSeq = Math.max(m.lastSyncedSeq, job.seq);
           });
-        }
-        await this.store.mutate(roomId, s => {
-          const found = runtime(s).jobs.find(j => j.id === job.id); if (found) found.sent = true;
-          const member = s.room.members.find(m => m.botId === job.botId); if (member) member.lastSyncedSeq = Math.max(member.lastSyncedSeq, job.seq);
+          return "sent" as const;
         });
+        if (outcome === "stop") return;
+        if (outcome === "break") break;
       }
     })));
     });
@@ -690,7 +1265,10 @@ export class GroupOrchestrator {
     if (labels?.[BOT_LABEL] !== botId || labels[groups.ROOM_ID_LABEL] !== roomId || labels[groups.ROOM_ROLE_LABEL] !== role || (threadId && labels[groups.ROOM_THREAD_ID_LABEL] !== threadId)) throw new Error("群内会话归属不匹配。");
   }
 
-  async delegateThread(caller: { botId: string; agentId: string }, input: { bot: string; title: string; brief: string; artifact_refs?: string[]; idempotency_key?: string }): Promise<GroupThread> {
+  async delegateThread(
+    caller: { botId: string; agentId: string },
+    input: { bot: string; title: string; brief: string; artifact_refs?: string[]; idempotency_key?: string; wait_for_batch?: boolean },
+  ): Promise<GroupThread> {
     const source = await this.host.chatOf(caller.agentId);
     const roomId = source?.labels[groups.ROOM_ID_LABEL];
     if (!roomId || source.botId !== caller.botId) throw new Error("只能在群内会话派发任务。");
@@ -706,12 +1284,32 @@ export class GroupOrchestrator {
         requireOpen(s);
         if (!s.room.members.some(m => m.botId === caller.botId) || !s.room.members.some(m => m.botId === target.id)) throw new Error("派发双方必须仍在本群。");
         const role = source.labels[groups.ROOM_ROLE_LABEL];
+        const parentThreadId = role === "thread" ? (source.labels[groups.ROOM_THREAD_ID_LABEL] ?? null) : null;
         if (role === "main" && !s.room.members.some(m => m.botId === caller.botId && m.agentId === caller.agentId)) throw new Error("无效的群主线会话。");
-        if (role === "thread" && !s.threads.some(t => t.agentId === caller.agentId && t.id === source.labels[groups.ROOM_THREAD_ID_LABEL] && t.status === "running")) throw new Error("无效的群工作线程。");
+        if (role === "thread" && (!parentThreadId || !s.threads.some(t => t.agentId === caller.agentId && t.id === parentThreadId && t.status === "running"))) throw new Error("无效的群工作线程。");
         if (role !== "main" && role !== "thread") throw new Error("无效的群角色。");
+
+        // 线程树嵌套深度校验：主线发起为第 1 层，沿 parentThreadId 向上追溯防环。
+        let treeDepth = 1;
+        if (parentThreadId) {
+          let cursor: string | null = parentThreadId;
+          const visited = new Set<string>();
+          while (cursor) {
+            if (visited.has(cursor)) throw new Error("工作线程嵌套关系异常，请直接收敛汇报。");
+            visited.add(cursor);
+            treeDepth++;
+            const parent = s.threads.find(t => t.id === cursor);
+            cursor = parent?.parentThreadId ?? null;
+          }
+        }
+        if (treeDepth > groups.MAX_THREAD_TREE_DEPTH) {
+          throw new Error(`工作线程嵌套深度已达上限（${groups.MAX_THREAD_TREE_DEPTH} 层），请勿继续向下派发，请直接收敛当前结果并向上级汇报。`);
+        }
+
         const state = runtime(s);
         if (!s.room.relayChain) resetChain(s);
-        const requestKey = createHash("sha256").update(JSON.stringify([caller.agentId, target.id, input.idempotency_key ?? [input.title, input.brief, input.artifact_refs ?? [], s.room.relayChain?.chainId ?? ""]])).digest("hex");
+        const chainId = s.room.relayChain!.chainId;
+        const requestKey = createHash("sha256").update(JSON.stringify([caller.agentId, target.id, input.idempotency_key ?? [input.title, input.brief, input.artifact_refs ?? [], chainId]])).digest("hex");
         let previous = s.threads.find(t => t.id === state.threadRequests[requestKey]);
         if (previous?.endedAt && !input.idempotency_key && (previous.status !== "error" || state.threadDispatched[previous.id])) previous = undefined;
         if (previous && (input.idempotency_key || !previous.endedAt || (!state.threadDispatched[previous.id] && previous.status === "error"))) {
@@ -719,23 +1317,76 @@ export class GroupOrchestrator {
           if (previous.status !== "error" || state.threadDispatched[previous.id]) return structuredClone(previous);
         }
         if (s.room.relayChain?.capped) throw new Error("已触发协作轮次上限，请等待用户拍板。");
-        const chain = role === "thread" ? state.threadChains[source.labels[groups.ROOM_THREAD_ID_LABEL]!] : s.room.relayChain?.chainId;
-        if (chain && chain !== s.room.relayChain?.chainId) throw new Error("旧轮次线程不得继续自动派发。");
-        // 满额的三次已受理派发均可执行；第四次才熔断，回流不重复计数。
-        if (s.room.relayChain!.depth >= cap) {
-          s.room.relayChain!.capped = true; s.room.relayChain!.cappedAt = now();
-          s.room.needsYou = true; s.room.needsYouReason = "loop_cap";
-          this.store.append(s, { kind: "loop_cap_alert", text: `已达 Bot 间连续协作上限（${cap} 轮），等待你拍板。` });
-          return null;
+        const chain = role === "thread" ? state.threadChains[parentThreadId!] : chainId;
+        if (chain && chain !== chainId) throw new Error("旧轮次线程不得继续自动派发。");
+
+        // 同发起者同轮次连续派发（wait_for_batch !== false）复用同一 batchId，并行仅消耗 1 轮 depth。
+        const waitForBatch = input.wait_for_batch !== false;
+        const activeKey = `${chainId}:${caller.agentId}`;
+        let batchId: string;
+        let consumeDepth = false;
+        if (previous?.batchId && !state.dispatchedBatches[`${chainId}:${previous.batchId}`]) {
+          batchId = previous.batchId;
+          const hasBatchPeer = s.threads.some(
+            item => item.id !== previous!.id
+              && item.batchId === batchId
+              && state.threadChains[item.id] === chainId
+              && (state.threadDispatched[item.id] || state.threadReservations[item.id] || item.status === "running" || item.status === "permission" || item.status === "finished"),
+          );
+          consumeDepth = !hasBatchPeer;
+        } else if (waitForBatch) {
+          const existingBatchId = state.activeBatches[activeKey];
+          if (existingBatchId && !state.dispatchedBatches[`${chainId}:${existingBatchId}`]) {
+            batchId = existingBatchId;
+          } else {
+            batchId = `batch-${randomUUID()}`;
+            consumeDepth = true;
+          }
+        } else {
+          batchId = `solo-${randomUUID()}`;
+          consumeDepth = true;
         }
-        s.room.relayChain!.depth++;
+
+        const batchKey = `${chainId}:${batchId}`;
+        if (consumeDepth) {
+          if (s.room.relayChain!.depth >= cap) {
+            s.room.relayChain!.capped = true; s.room.relayChain!.cappedAt = now();
+            s.room.needsYou = true; s.room.needsYouReason = "loop_cap";
+            this.store.append(s, { kind: "loop_cap_alert", text: `已达 Bot 间连续协作上限（${cap} 轮），等待你拍板。` });
+            return null;
+          }
+          s.room.relayChain!.depth++;
+          state.batchRounds[batchKey] = s.room.relayChain!.depth;
+          if (waitForBatch) state.activeBatches[activeKey] = batchId;
+        }
+        const relayRound = state.batchRounds[batchKey] ?? s.room.relayChain!.depth;
+
         const member = s.room.members.find(m => m.botId === target.id)!;
         if (member.status === "sleeping") {
           member.status = "active";
           this.store.append(s, { kind: "system", text: `已唤醒 ${target.name}` });
         }
         const at = now();
-        const thread = previous ?? groups.GroupThreadSchema.parse({ id: threadId, roomId, requesterBotId: caller.botId, targetBotId: target.id, agentId: randomUUID(), title: input.title, brief: input.brief, artifactRefs: input.artifact_refs ?? [], createdAt: at, updatedAt: at });
+        const thread = previous ?? groups.GroupThreadSchema.parse({
+          id: threadId,
+          roomId,
+          requesterBotId: caller.botId,
+          requesterAgentId: caller.agentId,
+          parentThreadId,
+          batchId,
+          relayRound,
+          targetBotId: target.id,
+          agentId: randomUUID(),
+          title: input.title,
+          brief: input.brief,
+          artifactRefs: input.artifact_refs ?? [],
+          createdAt: at,
+          updatedAt: at,
+        });
+        thread.requesterAgentId = caller.agentId;
+        thread.parentThreadId = parentThreadId;
+        thread.batchId = batchId;
+        thread.relayRound = relayRound;
         thread.status = "running"; thread.error = null; thread.endedAt = null;
         if (!previous) {
           const message = this.store.append(s, { kind: "thread_card", text: `${thread.title} · 运行中`, senderBotId: target.id, threadId: thread.id });
@@ -743,7 +1394,7 @@ export class GroupOrchestrator {
           s.threads.push(thread);
         } else this.threadCard(s, thread);
         state.threadRequests[requestKey] = thread.id;
-        state.threadChains[thread.id] = s.room.relayChain?.chainId ?? "";
+        state.threadChains[thread.id] = chainId;
         state.threadInputs[thread.id] = { generation: thread.steerGeneration, prompt: this.threadPrompt(thread) };
         state.threadDispatched[thread.id] = false;
         state.threadReservations[thread.id] = true;
@@ -771,22 +1422,54 @@ export class GroupOrchestrator {
       const ref = this.host.requirePaseo().agents.ref(thread.agentId);
       const existing = await ref.refresh();
       if (existing) this.checkAgent(existing.agent.labels, roomId, target.id, "thread", thread.id);
-      else await startChat(this.host, this.relay, target, {
-        agentId: thread.agentId,
-        title: thread.title,
-        prompt: this.threadPrompt(thread),
-        labels: { [groups.ROOM_ID_LABEL]: roomId, [groups.ROOM_ROLE_LABEL]: "thread", [groups.ROOM_THREAD_ID_LABEL]: threadId },
-        modelOverride: member?.modelOverride ?? null,
-      });
+      else {
+        const bots = await this.host.bots();
+        const botGroups = (await this.host.values())?.groups ?? [];
+        await startChat(this.host, this.relay, target, {
+          agentId: thread.agentId,
+          title: thread.title,
+          prompt: this.threadPrompt(thread),
+          labels: { [groups.ROOM_ID_LABEL]: roomId, [groups.ROOM_ROLE_LABEL]: "thread", [groups.ROOM_THREAD_ID_LABEL]: threadId },
+          modelOverride: member?.modelOverride ?? null,
+          groupContext: this.buildGroupContextBlock(snapshot, thread.targetBotId, bots, botGroups, "thread"),
+        });
+      }
       await this.store.mutate(roomId, s => { runtime(s).threadDispatched[threadId] = true; });
     } catch (error) {
+      const bots = await this.host.bots();
+      const botGroups = (await this.host.values())?.groups ?? [];
+      let settled = false;
       await this.store.mutate(roomId, s => {
         const state = runtime(s); const t = s.threads.find(t => t.id === threadId)!;
         t.status = "error"; t.error = (error instanceof Error ? error.message : String(error)).slice(0, 1000); t.endedAt = now();
-        if (state.threadReservations[threadId] && state.threadChains[threadId] === s.room.relayChain?.chainId) s.room.relayChain!.depth = Math.max(0, s.room.relayChain!.depth - 1);
+        const chainId = state.threadChains[threadId];
+        const hasBatchPeer = Boolean(t.batchId && chainId) && s.threads.some(
+          item => item.id !== threadId
+            && item.batchId === t.batchId
+            && state.threadChains[item.id] === chainId
+            && (state.threadDispatched[item.id] || state.threadReservations[item.id] || item.status === "running" || item.status === "permission" || item.status === "finished"),
+        );
+        if (state.threadReservations[threadId] && chainId === s.room.relayChain?.chainId && !hasBatchPeer) {
+          s.room.relayChain!.depth = Math.max(0, s.room.relayChain!.depth - 1);
+          if (t.batchId) {
+            for (const [k, v] of Object.entries(state.activeBatches)) {
+              if (v === t.batchId) delete state.activeBatches[k];
+            }
+          }
+        }
         state.threadReservations[threadId] = false;
         this.threadCard(s, t);
+        if (hasBatchPeer) settled = this.settleBatchIfReady(s, t, bots, botGroups);
+        else {
+          const batchKey = t.batchId ? `${chainId}:${t.batchId}` : `legacy:${t.id}`;
+          state.dispatchedBatches[batchKey] = true;
+          const parent = s.threads.find(item => item.id === t.parentThreadId);
+          if (parent && parent.status !== "canceled" && this.isThreadSettled(s, parent)) {
+            settled = this.settleBatchIfReady(s, parent, bots, botGroups);
+          }
+        }
       });
+      if (settled) this.launch(() => this.flush(roomId));
       throw error;
     }
   }
@@ -810,14 +1493,27 @@ export class GroupOrchestrator {
   async threadSteer(input: RpcInput<typeof groups.groupThreadSteerRpc>) {
     return this.exclusive(`thread:${input.roomId}:${input.threadId}`, async () => {
       const { thread, ref } = await this.threadRef(input.roomId, input.threadId);
+      const bots = await this.host.bots();
+      const botGroups = (await this.host.values())?.groups ?? [];
       const messageId = randomUUID();
       const previous = await this.store.mutate(input.roomId, s => {
+        requireOpen(s);
         const state = runtime(s);
-        const prior = { thread: structuredClone(s.threads.find(t => t.id === thread.id)!), marker: state.threadInputs[thread.id], chainId: state.threadChains[thread.id], chain: s.room.relayChain, needsYou: s.room.needsYou, needsYouReason: s.room.needsYouReason };
+        const prior = {
+          thread: structuredClone(s.threads.find(t => t.id === thread.id)!),
+          marker: state.threadInputs[thread.id],
+          chainId: state.threadChains[thread.id],
+          chain: s.room.relayChain,
+          autoRelayPaused: s.room.autoRelayPaused,
+          activeBatches: { ...state.activeBatches },
+          needsYou: s.room.needsYou,
+          needsYouReason: s.room.needsYouReason,
+        };
         resetChain(s); state.threadChains[thread.id] = s.room.relayChain!.chainId;
         const t = s.threads.find(t => t.id === thread.id)!;
         t.steerGeneration++; t.status = "running"; t.endedAt = null;
-        const prompt = `线程纠偏代次：${t.steerGeneration}（${messageId}）\n${input.text}`;
+        const groupContext = this.buildGroupContextBlock(s, t.targetBotId, bots, botGroups, "thread");
+        const prompt = `线程纠偏代次：${t.steerGeneration}（${messageId}）\n\n${groupContext}\n\n${input.text}`;
         state.threadInputs[t.id] = { generation: t.steerGeneration, prompt };
         this.threadCard(s, t);
         return { ...prior, prompt, newChainId: s.room.relayChain!.chainId };
@@ -830,7 +1526,13 @@ export class GroupOrchestrator {
           const state = runtime(s);
           if (previous.marker) state.threadInputs[thread.id] = previous.marker; else delete state.threadInputs[thread.id];
           if (previous.chainId) state.threadChains[thread.id] = previous.chainId; else delete state.threadChains[thread.id];
-          if (s.room.relayChain?.chainId === previous.newChainId) { s.room.relayChain = previous.chain; s.room.needsYou = previous.needsYou; s.room.needsYouReason = previous.needsYouReason; }
+          if (s.room.relayChain?.chainId === previous.newChainId) {
+            s.room.relayChain = previous.chain;
+            s.room.autoRelayPaused = previous.autoRelayPaused;
+            state.activeBatches = previous.activeBatches;
+            s.room.needsYou = previous.needsYou;
+            s.room.needsYouReason = previous.needsYouReason;
+          }
           this.threadCard(s, s.threads.find(t => t.id === thread.id)!);
           s.threads.find(t => t.id === thread.id)!.updatedAt = previous.thread.updatedAt;
         });
@@ -842,14 +1544,38 @@ export class GroupOrchestrator {
 
   async threadStop(input: RpcInput<typeof groups.groupThreadStopRpc>) {
     return this.exclusive(`thread:${input.roomId}:${input.threadId}`, async () => {
-      const { thread, ref, agent } = await this.threadRef(input.roomId, input.threadId);
-      if (thread.status !== "running" && thread.status !== "permission") return { ok: true as const, thread };
-      const permission = agent.pendingPermissions?.[0];
-      if (permission) await ref.respondToPermission({ requestId: permission.id, response: { behavior: "deny", interrupt: true, message: "用户已停止此工作线程。" } });
-      else if (agent.status === "running" || agent.status === "initializing") await ref.reload();
-      else throw new Error("线程已经结束，请刷新状态。");
-      await this.store.mutate(input.roomId, s => { const t = s.threads.find(t => t.id === thread.id)!; t.status = "canceled"; t.endedAt = now(); this.threadCard(s, t); });
-      return { ok: true as const, thread: (await this.snapshot(input.roomId)).threads.find(t => t.id === thread.id)! };
+      const snapshot = await this.snapshot(input.roomId);
+      requireOpen(snapshot);
+      const waiting = snapshot.threads.find(t => t.id === input.threadId);
+      if (!waiting) throw new Error("工作线程不存在。");
+      // 续跑入队时状态已置 running，但未发送的 outbox 仍属于可直接取消的等待态。
+      const pendingContinuation = runtime(snapshot).parentContinuations.some(c =>
+        c.parentThreadId === waiting.id && !c.sent && !c.canceled,
+      );
+      const pendingChildren = (waiting.status === "finished" || pendingContinuation) && this.hasPendingChildren(snapshot, waiting);
+      if (!pendingChildren && waiting.status !== "running" && waiting.status !== "permission") return { ok: true as const, thread: waiting };
+      if (!pendingChildren) {
+        const { ref, agent } = await this.threadRef(input.roomId, input.threadId);
+        const permission = agent.pendingPermissions?.[0];
+        if (permission) await ref.respondToPermission({ requestId: permission.id, response: { behavior: "deny", interrupt: true, message: "用户已停止此工作线程。" } });
+        else if (agent.status === "running" || agent.status === "initializing") await ref.reload();
+        else throw new Error("线程已经结束，请刷新状态。");
+      }
+      const bots = await this.host.bots();
+      const botGroups = (await this.host.values())?.groups ?? [];
+      let settled = false;
+      await this.dispatchGate(input.roomId, () => this.store.mutate(input.roomId, s => {
+        const t = s.threads.find(t => t.id === input.threadId)!;
+        t.status = "canceled";
+        t.endedAt ??= now();
+        for (const cont of runtime(s).parentContinuations) {
+          if (cont.parentThreadId === t.id && !cont.sent) cont.canceled = true;
+        }
+        this.threadCard(s, t);
+        settled = this.settleBatchIfReady(s, t, bots, botGroups);
+      }));
+      if (settled) this.launch(() => this.flush(input.roomId));
+      return { ok: true as const, thread: (await this.snapshot(input.roomId)).threads.find(t => t.id === input.threadId)! };
     });
   }
 
@@ -966,10 +1692,13 @@ export class GroupOrchestrator {
     if (chat.labels[groups.ROOM_ROLE_LABEL] === "thread" && event.turnId === null && event.outcome.kind !== "completed") return;
     const key = chat.labels[groups.ROOM_ROLE_LABEL] === "thread" ? `thread:${roomId}:${threadId}` : `main:${roomId}:${chat.botId}`;
     const completionId = `${event.agent.id}:${event.turnId ?? "latest"}`;
-    await this.store.mutate(roomId, s => {
+    const open = await this.store.mutate(roomId, s => {
+      if (s.room.archivedAt) return false;
       const state = runtime(s);
       if (!state.completions.some(c => c.id === completionId)) state.completions.push({ id: completionId, agentId: event.agent.id, turnId: event.turnId, outcome: event.outcome });
+      return true;
     });
+    if (!open) return;
     await this.exclusive(key, async () => {
       const ref = this.host.requirePaseo().agents.ref(event.agent.id);
       let page = await ref.timeline.refetch({ direction: "tail", projection: "projected", limit: 1, wholeTurns: true });
@@ -988,11 +1717,15 @@ export class GroupOrchestrator {
       const inputs = new Set(selected.flatMap(e => e.item.type === "user_message" ? [e.item.text] : []));
       const reply = lastTurn(selected.map(e => e.item)).reply.slice(0, 60_000);
       const turnKey = `${event.agent.id}:${turnId ?? createHash("sha256").update(JSON.stringify(selected)).digest("hex")}`;
+      const isThreadRole = chat.labels[groups.ROOM_ROLE_LABEL] === "thread";
+      const bots = isThreadRole ? await this.host.bots() : [];
+      const botGroups = isThreadRole ? ((await this.host.values())?.groups ?? []) : [];
       await this.store.mutate(roomId, s => {
         const state = runtime(s);
         state.completions = state.completions.filter(c => c.id !== completionId);
+        if (s.room.archivedAt) return;
         if (state.turns.includes(turnKey)) return;
-        if (chat.labels[groups.ROOM_ROLE_LABEL] === "thread") {
+        if (isThreadRole) {
           const t = s.threads.find(t => t.id === threadId && t.agentId === event.agent.id && t.targetBotId === chat.botId);
           if (!t || t.endedAt) return;
           const expected = state.threadInputs[t.id];
@@ -1002,14 +1735,8 @@ export class GroupOrchestrator {
           t.status = event.outcome.kind === "completed" ? "finished" : event.outcome.kind === "failed" ? "error" : "canceled";
           t.error = event.outcome.kind === "failed" ? event.outcome.error.message.slice(0, 1000) : null;
           t.endedAt = now(); this.threadCard(s, t); this.extract(s, reply, chat.botId, t.sourceMessageId, t.id);
-          const chain = s.room.relayChain;
-          if (chain && state.threadChains[t.id] === chain.chainId && !chain.capped && !s.room.archivedAt) {
-            const primary = s.room.members.find(m => m.botId === s.room.primaryBotId);
-            const sourceSeq = s.messages.find(m => m.id === t.sourceMessageId)?.seq ?? 0;
-            if (primary && t.status !== "canceled" && sourceSeq > primary.visibleFromSeq) {
-              this.enqueue(s, primary.botId, `工作线程「${t.title}」已${t.status}，请汇总：\n${t.summaryReply || t.error || "未提供回复"}`);
-            }
-          }
+          if (t.batchId === null) state.pendingLegacyThreads[t.id] = true;
+          this.settleBatchIfReady(s, t, bots, botGroups);
         } else {
           const member = s.room.members.find(m => m.botId === chat.botId && m.agentId === event.agent.id);
           if (!member) return;
@@ -1108,12 +1835,24 @@ export class GroupOrchestrator {
         }
         if (!items.some(e => e.item.type === "user_message" && prompts.has(e.item.text))) continue;
         const failure = items.findLast(e => e.item.type === "error");
-        if (!failure && !items.some(e => e.item.type === "assistant_message" && e.item.text.trim())) continue;
+        const agentErrored = agent.status === "error" && turnId === latest;
+        if (busy || (!failure && !agentErrored && !items.some(e => e.item.type === "assistant_message"))) continue;
         await this.finished({ agent: { id: agentId } as PluginHookEvents["agent.turn.after"]["agent"], turnId,
-          outcome: failure?.item.type === "error" ? { kind: "failed", error: { message: failure.item.message } } : { kind: "completed" } });
+          outcome: failure?.item.type === "error"
+            ? { kind: "failed", error: { message: failure.item.message } }
+            : agentErrored
+              ? { kind: "failed", error: { message: "宿主会话执行异常，未能完成当前回合。" } }
+              : { kind: "completed" } });
       }
-      if (!turns.size && !busy && entries.some(e => e.item.type === "assistant_message" && e.item.text.trim())) {
-        await this.finished({ agent: { id: agentId } as PluginHookEvents["agent.turn.after"]["agent"], turnId: null, outcome: { kind: "completed" } });
+      if (!turns.size && !busy && entries.some(e => e.item.type === "user_message" && prompts.has(e.item.text))
+        && (agent.status === "error" || entries.some(e => e.item.type === "assistant_message" || e.item.type === "error"))) {
+        const failure = entries.findLast(e => e.item.type === "error");
+        await this.finished({ agent: { id: agentId } as PluginHookEvents["agent.turn.after"]["agent"], turnId: null,
+          outcome: failure?.item.type === "error"
+            ? { kind: "failed", error: { message: failure.item.message } }
+            : agent.status === "error"
+              ? { kind: "failed", error: { message: "宿主会话执行异常，未能完成当前回合。" } }
+              : { kind: "completed" } });
       }
     } finally {
       if (this.recoveryReads.get(key) === sequence) this.recoveryReads.delete(key);
@@ -1122,6 +1861,12 @@ export class GroupOrchestrator {
 
   private async refreshRoom(roomId: string) {
     return this.roomWork(roomId, async () => {
+    const initial = await this.snapshot(roomId);
+    if (initial.room.archivedAt && runtime(initial).pendingArchiveAgentIds.length) {
+      const threadByAgent = new Map(initial.threads.map(t => [t.agentId, t.id]));
+      const pending = new Map(runtime(initial).pendingArchiveAgentIds.map(id => [id, threadByAgent.get(id) ?? ""]));
+      await this.archivePendingRoomAgents(roomId, pending, false);
+    }
     await this.flush(roomId);
     const queued = await this.snapshot(roomId);
     for (const thread of queued.threads) {

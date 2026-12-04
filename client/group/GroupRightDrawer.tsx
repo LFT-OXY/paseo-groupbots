@@ -7,6 +7,7 @@ import { Linking, Pressable, Text, TextInput, View } from "react-native";
 import { groupLibraryPreviewRpc } from "../../shared/group-room";
 import type { Bot, ChatModelOverride } from "../../shared/bot";
 import type {
+  GroupAutonomyMode,
   GroupDelegation,
   GroupLibraryItem,
   GroupLibraryKind,
@@ -30,6 +31,54 @@ import { tooltip } from "../ui/Tooltip";
 type Colors = PluginTheme["colors"];
 
 export type GroupDrawerTab = "members" | "threads" | "library";
+
+export function canStopGroupThread(
+  thread: GroupThread,
+  threads: readonly GroupThread[],
+  room?: Pick<GroupRoom, "autoRelayPaused" | "relayChain" | "meta">,
+): boolean {
+  if (thread.status === "running" || thread.status === "permission") return true;
+  if (thread.status !== "finished") return false;
+
+  // 暂停或待续跑期间子线程虽已结束但批次尚未结算时，父线程仍处于可停止窗口（与服务端 hasPendingChildren 对齐）。
+  const rt = room?.meta?.groupRuntime as {
+    threadChains?: Record<string, string>;
+    dispatchedBatches?: Record<string, boolean>;
+    threadDispatched?: Record<string, boolean>;
+    parentContinuations?: Array<{ parentThreadId: string; chainId: string; sent?: boolean; canceled?: boolean }>;
+  } | undefined;
+  const parentChainId = rt?.threadChains?.[thread.id];
+  const activeChainId = room?.relayChain?.chainId;
+  if (rt && parentChainId && (!activeChainId || parentChainId === activeChainId)) {
+    if (rt.parentContinuations?.some((c) => c.parentThreadId === thread.id && c.chainId === parentChainId && !c.sent && !c.canceled)) {
+      return true;
+    }
+    const hasUnsettledChildBatch = threads.some((child) => {
+      if (child.parentThreadId !== thread.id) return false;
+      if (rt.threadChains?.[child.id] !== parentChainId) return false;
+      if (!child.endedAt) return true;
+      if (child.status === "canceled") return false;
+      if (rt.threadDispatched?.[child.id] === false && child.status === "error" && child.endedAt !== null) return false;
+      const batchKey = child.batchId ? `${parentChainId}:${child.batchId}` : `legacy:${child.id}`;
+      return !rt.dispatchedBatches?.[batchKey];
+    });
+    if (hasUnsettledChildBatch) return true;
+  }
+
+  // 父回合结束不代表子树结束；用已访问集合防止异常父子环造成死循环。
+  const visited = new Set([thread.id]);
+  const pending = [thread.id];
+  while (pending.length > 0) {
+    const parentId = pending.pop()!;
+    for (const child of threads) {
+      if (child.parentThreadId !== parentId || visited.has(child.id)) continue;
+      if (child.status === "running" || child.status === "permission") return true;
+      visited.add(child.id);
+      pending.push(child.id);
+    }
+  }
+  return false;
+}
 export type LibraryFilter = "all" | "doc" | "prototype" | "code";
 export type MemberWorkStateKind = "permission" | "working" | "sleeping" | "idle";
 
@@ -221,6 +270,7 @@ export interface GroupRightDrawerProps {
   permissionBotIds?: readonly string[];
   onClose(): void;
   onInviteMembers(): void;
+  onChangeAutonomyMode?(mode: GroupAutonomyMode): Promise<void>;
   onSetPrimary(botId: string): void;
   onToggleMemberStatus(botId: string, nextStatus: RoomMemberStatus): void;
   onContinue1v1(botId: string): void;
@@ -253,6 +303,7 @@ export function GroupRightDrawer({
   permissionBotIds = [],
   onClose,
   onInviteMembers,
+  onChangeAutonomyMode,
   onSetPrimary,
   onToggleMemberStatus,
   onContinue1v1,
@@ -335,6 +386,7 @@ export function GroupRightDrawer({
           compact={compact}
           readOnly={readOnly}
           onInviteMembers={onInviteMembers}
+          onChangeAutonomyMode={onChangeAutonomyMode}
           onSetPrimary={onSetPrimary}
           onToggleMemberStatus={onToggleMemberStatus}
           onContinue1v1={onContinue1v1}
@@ -346,6 +398,7 @@ export function GroupRightDrawer({
       ) : mode === "threads" ? (
         <ThreadsDrawerBody
           colors={colors}
+          room={room}
           threads={threads}
           delegations={delegations}
           botsById={botsById}
@@ -378,6 +431,7 @@ function MembersDrawerBody({
   compact,
   readOnly,
   onInviteMembers,
+  onChangeAutonomyMode,
   onSetPrimary,
   onToggleMemberStatus,
   onContinue1v1,
@@ -398,6 +452,7 @@ function MembersDrawerBody({
   compact: boolean;
   readOnly: boolean;
   onInviteMembers(): void;
+  onChangeAutonomyMode?(mode: GroupAutonomyMode): Promise<void>;
   onSetPrimary(botId: string): void;
   onToggleMemberStatus(botId: string, nextStatus: RoomMemberStatus): void;
   onContinue1v1(botId: string): void;
@@ -410,6 +465,20 @@ function MembersDrawerBody({
   onOpenThreads?(): void;
 }) {
   const { t } = useI18n();
+  const toast = useToast();
+  const [switchingAutonomy, setSwitchingAutonomy] = useState(false);
+  const isFullAuto = room.autonomyMode === "full_auto";
+  const autonomyLabel = isFullAuto ? t("group.autonomy.full") : t("group.autonomy.milestone");
+  const canToggleAutonomy = !readOnly && Boolean(onChangeAutonomyMode) && !switchingAutonomy;
+
+  const handleToggleAutonomy = () => {
+    if (!canToggleAutonomy || !onChangeAutonomyMode) return;
+    const nextMode: GroupAutonomyMode = isFullAuto ? "milestone_auto" : "full_auto";
+    setSwitchingAutonomy(true);
+    void onChangeAutonomyMode(nextMode)
+      .catch((err: unknown) => toast.error(errorText(err)))
+      .finally(() => setSwitchingAutonomy(false));
+  };
 
   const { primaryMember, activeMembers, sleepingMembers } = useMemo(() => {
     let primary: RoomMember | null = null;
@@ -476,6 +545,84 @@ function MembersDrawerBody({
 
   return (
     <ScrollView style={{ flex: 1 }} contentContainerStyle={{ padding: 12, gap: 14 }}>
+      {/* 当前群协作模式微胶囊切换行 */}
+      <View
+        style={{
+          flexDirection: "row",
+          alignItems: "center",
+          justifyContent: "space-between",
+          gap: 8,
+          paddingHorizontal: 10,
+          paddingVertical: 8,
+          borderRadius: 10,
+          backgroundColor: colors.surface1,
+          borderWidth: 1,
+          borderColor: colors.border,
+        }}
+      >
+        <Text style={{ fontSize: ui(11), fontWeight: "600", color: colors.foregroundMuted }}>
+          {t("group.autonomy.label")}
+        </Text>
+        {!readOnly && onChangeAutonomyMode ? (
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={`${t("group.autonomy.label")}: ${autonomyLabel}`}
+            accessibilityState={{ disabled: !canToggleAutonomy }}
+            disabled={!canToggleAutonomy}
+            {...tooltip(isFullAuto ? t("group.autonomy.fullHint") : t("group.autonomy.milestoneHint"))}
+            onPress={handleToggleAutonomy}
+            style={({ pressed }) => ({
+              flexDirection: "row",
+              alignItems: "center",
+              gap: 4,
+              paddingHorizontal: 8,
+              paddingVertical: 3,
+              borderRadius: 999,
+              borderWidth: 1,
+              borderColor: isFullAuto ? colors.accent : colors.border,
+              backgroundColor: isFullAuto
+                ? withAlpha(colors.accent, 0.14)
+                : pressed
+                  ? colors.surface2
+                  : colors.surface0,
+              opacity: switchingAutonomy ? 0.6 : 1,
+            })}
+          >
+            <Icon
+              name={isFullAuto ? "Zap" : "ShieldCheck"}
+              size={11}
+              color={isFullAuto ? colors.accent : colors.foregroundMuted}
+            />
+            <Text style={{ fontSize: ui(11), fontWeight: "600", color: colors.foreground }}>
+              {autonomyLabel}
+            </Text>
+          </Pressable>
+        ) : (
+          <View
+            style={{
+              flexDirection: "row",
+              alignItems: "center",
+              gap: 4,
+              paddingHorizontal: 8,
+              paddingVertical: 3,
+              borderRadius: 999,
+              borderWidth: 1,
+              borderColor: isFullAuto ? withAlpha(colors.accent, 0.45) : colors.border,
+              backgroundColor: isFullAuto ? withAlpha(colors.accent, 0.1) : colors.surface0,
+            }}
+          >
+            <Icon
+              name={isFullAuto ? "Zap" : "ShieldCheck"}
+              size={11}
+              color={isFullAuto ? colors.accent : colors.foregroundMuted}
+            />
+            <Text style={{ fontSize: ui(11), fontWeight: "500", color: colors.foregroundMuted }}>
+              {autonomyLabel}
+            </Text>
+          </View>
+        )}
+      </View>
+
       {readOnly ? (
         <View
           style={{
@@ -894,6 +1041,7 @@ function CompactIconButton({
 
 function ThreadsDrawerBody({
   colors,
+  room,
   threads,
   delegations,
   botsById,
@@ -905,6 +1053,7 @@ function ThreadsDrawerBody({
   onOpenAgentSession,
 }: {
   colors: Colors;
+  room: GroupRoom;
   threads: readonly GroupThread[];
   delegations: readonly GroupDelegation[];
   botsById: ReadonlyMap<string, Bot>;
@@ -1158,7 +1307,7 @@ function ThreadsDrawerBody({
                       <Icon name="Send" size={12} color={colors.accentForeground} />
                     </Pressable>
                   </View>
-                  {thread.status === "running" || thread.status === "permission" ? (
+                  {canStopGroupThread(thread, threads, room) ? (
                     <Pressable
                       accessibilityRole="button"
                       disabled={busyId === thread.id}

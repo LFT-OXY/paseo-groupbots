@@ -33,7 +33,7 @@ const WORKSPACE_MODE_OPTIONS: readonly {
   },
 ];
 
-const LOOP_CAP_PRESETS = [2, 3, 5, 10] as const;
+const LOOP_CAP_PRESETS = [3, 8, 12, 20] as const;
 
 const LANGUAGE_OPTIONS: readonly { value: LanguagePreference; labelKey: "settings.language.auto" | "settings.language.zhCN" | "settings.language.en" }[] = [
   { value: "auto", labelKey: "settings.language.auto" },

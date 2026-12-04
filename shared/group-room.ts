@@ -8,9 +8,14 @@ export const ROOM_ID_LABEL = "paseo-bots.room-id";
 export const ROOM_ROLE_LABEL = "paseo-bots.room-role";
 export const ROOM_THREAD_ID_LABEL = "paseo-bots.room-thread-id";
 
-export const DEFAULT_GROUP_LOOP_CAP = 3;
-export const MAX_GROUP_LOOP_CAP = 10;
+export const DEFAULT_GROUP_LOOP_CAP = 8;
+export const MAX_GROUP_LOOP_CAP = 20;
+export const MAX_THREAD_TREE_DEPTH = 4;
 export const MAIN_CONTEXT_WINDOW = 12;
+
+/** 协作群自治模式：节点确认后全自动 / 全自动跑到底。 */
+export const GroupAutonomyModeSchema = z.enum(["milestone_auto", "full_auto"]);
+export type GroupAutonomyMode = z.infer<typeof GroupAutonomyModeSchema>;
 
 export const RoomIdSchema = z.string().regex(/^room-[a-z0-9-]+$/);
 export const BotIdRefSchema = z.string().regex(/^[a-z0-9-]+$/);
@@ -67,6 +72,10 @@ export const GroupRoomSchema = z.object({
   members: z.array(RoomMemberSchema).default([]),
   /** 结构化滚动摘要：供主群新成员与主控人轻量共享共识，避免全量重读历史。 */
   rollingSummary: z.string().max(16_000).default(""),
+  /** 协作群自治模式（默认节点确认后全自动，兼容旧快照）。 */
+  autonomyMode: GroupAutonomyModeSchema.default("milestone_auto"),
+  /** 是否已由用户手动暂停自动接力（暂停后正在运行的线程可自然结束，但不再触发下一轮自动回流）。 */
+  autoRelayPaused: z.boolean().default(false),
   relayChain: RelayChainSchema.nullable().default(null),
   needsYou: z.boolean().default(false),
   needsYouReason: NeedsYouReasonSchema.nullable().default(null),
@@ -113,6 +122,14 @@ export const GroupThreadSchema = z.object({
   id: z.string().min(1).max(120),
   roomId: RoomIdSchema,
   requesterBotId: BotIdRefSchema.nullable().default(null),
+  /** 发起该工作线程时的精确 Agent ID（主线 Agent 或父线程 Agent）。 */
+  requesterAgentId: z.string().min(1).nullable().default(null),
+  /** 若由某个工作线程发起，记录父线程 ID；主线发起为 null。 */
+  parentThreadId: z.string().min(1).max(120).nullable().default(null),
+  /** 同发起者在同一回合/批次内并行派发的分组 ID，用于并行汇聚（Batch Barrier）。 */
+  batchId: z.string().min(1).max(120).nullable().default(null),
+  /** 该线程所属的串行接力轮次（同批次并行派发共享同一轮次）。 */
+  relayRound: z.number().int().nonnegative().default(0),
   targetBotId: BotIdRefSchema,
   /** 该 Thread 对应的独立 Paseo Agent ID。 */
   agentId: z.string().min(1),
@@ -315,11 +332,12 @@ export const groupCreateRpc = defineRpc({
     name: z.string().trim().min(1).max(200),
     memberBotIds: z.array(BotIdRefSchema).min(1).max(50),
     primaryBotId: BotIdRefSchema.nullable().optional(),
+    autonomyMode: GroupAutonomyModeSchema.optional(),
   }),
   output: z.object({ snapshot: GroupRoomSnapshotSchema }),
 });
 
-/** 更新协作群配置（重命名、切换主控、成员在席/休眠、置顶、归档）。 */
+/** 更新协作群配置（重命名、切换主控、成员在席/休眠、自治模式、暂停/恢复自动接力、置顶、归档）。 */
 export const groupUpdateRpc = defineRpc({
   name: "bots.groups.update",
   input: z.object({
@@ -327,6 +345,8 @@ export const groupUpdateRpc = defineRpc({
     name: z.string().trim().min(1).max(200).optional(),
     primaryBotId: BotIdRefSchema.optional(),
     memberStatus: z.object({ botId: BotIdRefSchema, status: RoomMemberStatusSchema }).optional(),
+    autonomyMode: GroupAutonomyModeSchema.optional(),
+    autoRelayPaused: z.boolean().optional(),
     pinned: z.boolean().optional(),
     archived: z.boolean().optional(),
   }),

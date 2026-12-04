@@ -181,16 +181,16 @@ describe("协作群服务端", () => {
     expect((await f.store.get(f.roomId))!.room.relayChain!.depth).toBe(1);
   });
 
-  it("满3次派发后第4次熔断，回流不重复计数，用户继续后恢复", async () => {
+  it("满默认8次派发后第9次熔断，回流不重复计数，用户继续后恢复", async () => {
     const f = await fixture(); await f.send("开始协作"); const lead = [...f.agents.values()][0]!;
-    for (let i = 0; i < 3; i++) {
+    for (let i = 0; i < 8; i++) {
       const thread = await f.orchestrator.delegateThread({ botId: "lead", agentId: lead.id }, { bot: "dev", title: `步骤${i}`, brief: "执行独立任务" });
       await f.finish(thread.agentId, `结果${i}`);
       expect((await f.store.get(f.roomId))!.room.relayChain!.depth).toBe(i + 1);
     }
-    await expect(f.orchestrator.delegateThread({ botId: "lead", agentId: lead.id }, { bot: "dev", title: "第四轮", brief: "达到上限" })).rejects.toThrow("上限");
+    await expect(f.orchestrator.delegateThread({ botId: "lead", agentId: lead.id }, { bot: "dev", title: "第九轮", brief: "达到上限" })).rejects.toThrow("上限");
     let s = (await f.store.get(f.roomId))!;
-    expect(s.room.relayChain).toMatchObject({ depth: 3, capped: true });
+    expect(s.room.relayChain).toMatchObject({ depth: 8, capped: true });
     expect(s.room.needsYouReason).toBe("loop_cap");
     expect(s.messages.filter(m => m.kind === "loop_cap_alert")).toHaveLength(1);
     await expect(f.orchestrator.delegateThread({ botId: "lead", agentId: lead.id }, { bot: "dev", title: "越界", brief: "不允许" })).rejects.toThrow("上限");
@@ -274,14 +274,15 @@ describe("协作群服务端", () => {
     expect(f.start.mock.calls[1]![2].id).toBe("dev");
   });
 
-  it("嵌套Thread满3层后拒绝第4层，不等待祖先完成", async () => {
+  it("嵌套Thread满4层后拒绝第5层，不等待祖先完成", async () => {
     const f = await fixture(); await f.send("开始"); const lead = [...f.agents.values()][0]!;
     const first = await f.orchestrator.delegateThread({ botId: "lead", agentId: lead.id }, { bot: "dev", title: "第一层", brief: "独立任务" });
     const second = await f.orchestrator.delegateThread({ botId: "dev", agentId: first.agentId }, { bot: "qa", title: "第二层", brief: "独立任务" });
     const third = await f.orchestrator.delegateThread({ botId: "qa", agentId: second.agentId }, { bot: "dev", title: "第三层", brief: "独立任务" });
-    await expect(f.orchestrator.delegateThread({ botId: "dev", agentId: third.agentId }, { bot: "lead", title: "第四层", brief: "不可启动" })).rejects.toThrow("上限");
+    const fourth = await f.orchestrator.delegateThread({ botId: "dev", agentId: third.agentId }, { bot: "lead", title: "第四层", brief: "独立任务" });
+    await expect(f.orchestrator.delegateThread({ botId: "lead", agentId: fourth.agentId }, { bot: "qa", title: "第五层", brief: "不可启动" })).rejects.toThrow("嵌套深度");
     const s = (await f.store.get(f.roomId))!;
-    expect(s.threads).toHaveLength(3); expect(s.room.needsYouReason).toBe("loop_cap");
+    expect(s.threads).toHaveLength(4);
   });
 
   it("群工具拒绝禁止联系的 Bot，群主线允许 ask_bot 委派群外专员但同群成员引导改用 group_delegate，线程禁止 ask_bot", async () => {
@@ -390,15 +391,15 @@ describe("协作群服务端", () => {
     expect(f.sends.at(-1)!.text).not.toMatch(/入群前|机密|secret/);
   });
 
-  it("同轮并发委派在回执到达前原子预占额度", async () => {
+  it("同轮并发独立委派在回执到达前原子预占额度", async () => {
     const f = await fixture(); await f.send("开始"); const lead = [...f.agents.values()][0]!;
-    const outcomes = await Promise.allSettled(Array.from({ length: 4 }, (_, i) => f.orchestrator.delegateThread({ botId: "lead", agentId: lead.id }, { bot: "dev", title: `并发${i}`, brief: "独立任务" })));
+    const outcomes = await Promise.allSettled(Array.from({ length: 9 }, (_, i) => f.orchestrator.delegateThread({ botId: "lead", agentId: lead.id }, { bot: "dev", title: `并发${i}`, brief: "独立任务", wait_for_batch: false })));
     const s = (await f.store.get(f.roomId))!;
-    expect(outcomes.filter(o => o.status === "fulfilled")).toHaveLength(3);
-    expect(s.room.relayChain).toMatchObject({ depth: 3, capped: true });
+    expect(outcomes.filter(o => o.status === "fulfilled")).toHaveLength(8);
+    expect(s.room.relayChain).toMatchObject({ depth: 8, capped: true });
     expect(s.room).toMatchObject({ needsYou: true, needsYouReason: "loop_cap" });
     expect(s.messages.filter(m => m.kind === "loop_cap_alert")).toHaveLength(1);
-    expect(f.start.mock.calls.filter(c => c[3].labels[ROOM_ROLE_LABEL] === "thread")).toHaveLength(3);
+    expect(f.start.mock.calls.filter(c => c[3].labels[ROOM_ROLE_LABEL] === "thread")).toHaveLength(8);
   });
 
   it.each(["recover-first", "hook-first"])("恢复扫描与真实 hook 共用真实 turnId 去重：%s", async order => {

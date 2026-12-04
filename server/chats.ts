@@ -32,6 +32,7 @@ export async function startChat(
     images?: { data: string; mimeType: string }[];
     attachments?: WireAttachment[];
     modelOverride?: ChatModelOverride | null;
+    groupContext?: string;
     beforeCreate?: () => Promise<void>;
   },
 ): Promise<string> {
@@ -42,7 +43,9 @@ export async function startChat(
   const effectiveBot = applyModelOverride(bot, input.modelOverride);
   const isGroupMain = Boolean(input.labels[ROOM_ID_LABEL]) && input.labels[ROOM_ROLE_LABEL] === "main";
   const { systemPrompt: baseSystem } = await systemPrompt({ bot: effectiveBot, local: true, message: input.prompt, includeRecentWork: input.labels[ROOM_ROLE_LABEL] !== "thread" }, library, paseo, await host.values());
-  const system = isGroupMain ? `${baseSystem}\n\n${GROUP_MAIN_DELEGATION_PROMPT}` : baseSystem;
+  const trimmedGroupContext = input.groupContext?.trim();
+  const groupAddon = trimmedGroupContext ? trimmedGroupContext : isGroupMain ? GROUP_MAIN_DELEGATION_PROMPT : "";
+  const system = groupAddon ? `${baseSystem}\n\n${groupAddon}` : baseSystem;
   const agentId = input.agentId ?? newUuid();
   return startBotChat(paseo, {
     bot,

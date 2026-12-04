@@ -29,6 +29,7 @@ import {
 import type { Bot, BotGroup, ChatModelOverride } from "../../shared/bot";
 import {
   resolveGroupMentions,
+  type GroupAutonomyMode,
   type GroupMessage,
   type GroupMessageKind,
   type GroupRoomSnapshot,
@@ -89,7 +90,7 @@ import {
   type FileHandle,
 } from "../web";
 import { InviteMembersDialog } from "./GroupDialogs";
-import { countActiveWorkItems, GroupRightDrawer, toggleRightDrawer, type GroupDrawerTab } from "./GroupRightDrawer";
+import { canStopGroupThread, countActiveWorkItems, GroupRightDrawer, toggleRightDrawer, type GroupDrawerTab } from "./GroupRightDrawer";
 
 type Colors = PluginTheme["colors"];
 const isWeb = Platform.OS === "web";
@@ -143,6 +144,8 @@ export interface GroupChatPaneProps {
   onSteerThread(threadId: string, text: string): Promise<void>;
   onStopThread(threadId: string): Promise<void>;
   onContinueLoop(): Promise<void>;
+  onChangeAutonomyMode?(mode: GroupAutonomyMode): Promise<void>;
+  onToggleAutoRelayPaused?(paused: boolean): Promise<void>;
   onOpenAgentSession?(botId: string, agentId: string): void;
   onOpenNativeAgentSession?(botId: string, agentId: string): void;
 }
@@ -177,6 +180,8 @@ function GroupChatPaneContent({
   onSteerThread,
   onStopThread,
   onContinueLoop,
+  onChangeAutonomyMode,
+  onToggleAutoRelayPaused,
   onOpenAgentSession,
   onOpenNativeAgentSession,
 }: GroupChatPaneProps) {
@@ -212,6 +217,8 @@ function GroupChatPaneContent({
   const mentionItemRefs = useRef(new Map<string, unknown>());
   const lastMentionScrolledNonceRef = useRef(0);
   const [continuingLoop, setContinuingLoop] = useState(false);
+  const [switchingAutonomy, setSwitchingAutonomy] = useState(false);
+  const [togglingRelayPause, setTogglingRelayPause] = useState(false);
 
   const paneRef = useRef<View>(null);
   const inputRef = useRef<NativeTextInput>(null);
@@ -518,6 +525,33 @@ function GroupChatPaneContent({
   const hasWorkPermission = threads.some((thread) => thread.status === "permission") || delegations.some((item) => item.status === "permission");
   const needsPermission = permissionBotIds.length > 0 || hasWorkPermission;
   const warningColor = colors.statusWarning ?? colors.statusDanger ?? colors.accent;
+  const isFullAuto = room.autonomyMode === "full_auto";
+  const autonomyShortLabel = isFullAuto ? t("group.autonomy.full") : t("group.autonomy.milestone");
+  const canToggleAutonomy = !readOnly && Boolean(onChangeAutonomyMode) && !switchingAutonomy;
+  const showAutoRelayBar = !readOnly && (room.autoRelayPaused || activeWorkCount > 0 || runningBotIds.length > 0);
+  const relayRoundDisplay = room.autoRelayPaused
+    ? (room.relayChain?.depth ?? 0)
+    : Math.max(1, room.relayChain?.depth ?? 0);
+
+  const handleChangeAutonomyMode = (nextMode: GroupAutonomyMode) => {
+    if (readOnly || !onChangeAutonomyMode || switchingAutonomy || nextMode === room.autonomyMode) return;
+    setSwitchingAutonomy(true);
+    void onChangeAutonomyMode(nextMode)
+      .catch((err: unknown) => toast.error(errorText(err)))
+      .finally(() => {
+        if (mountedRef.current) setSwitchingAutonomy(false);
+      });
+  };
+
+  const handleToggleAutoRelayPaused = (paused: boolean) => {
+    if (readOnly || !onToggleAutoRelayPaused || togglingRelayPause) return;
+    setTogglingRelayPause(true);
+    void onToggleAutoRelayPaused(paused)
+      .catch((err: unknown) => toast.error(errorText(err)))
+      .finally(() => {
+        if (mountedRef.current) setTogglingRelayPause(false);
+      });
+  };
 
   const jumpToTurn = (id: string) => {
     const top = measureWebRowTop(scrollRef.current, id) ?? turnPositions.current.get(id);
@@ -762,6 +796,7 @@ function GroupChatPaneContent({
       permissionBotIds={permissionBotIds}
       onClose={() => setDrawer(null)}
       onInviteMembers={() => setInviteOpen(true)}
+      onChangeAutonomyMode={onChangeAutonomyMode}
       onSetPrimary={(botId) => void onSetPrimary(botId).catch((err: unknown) => toast.error(errorText(err)))}
       onToggleMemberStatus={(botId, nextStatus) =>
         void onToggleMemberStatus(botId, nextStatus).catch((err: unknown) => toast.error(errorText(err)))
@@ -861,6 +896,42 @@ function GroupChatPaneContent({
             </View>
           ) : null}
 
+          {!compact ? (
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={`${t("group.autonomy.label")}: ${autonomyShortLabel}`}
+              accessibilityState={{ disabled: !canToggleAutonomy }}
+              disabled={!canToggleAutonomy}
+              {...tooltip(isFullAuto ? t("group.autonomy.fullHint") : t("group.autonomy.milestoneHint"))}
+              onPress={() => handleChangeAutonomyMode(isFullAuto ? "milestone_auto" : "full_auto")}
+              style={({ pressed }) => ({
+                flexDirection: "row",
+                alignItems: "center",
+                gap: 4,
+                paddingHorizontal: 7,
+                paddingVertical: 2,
+                borderRadius: 999,
+                borderWidth: 1,
+                borderColor: isFullAuto ? withAlpha(colors.accent, 0.5) : colors.border,
+                backgroundColor: isFullAuto
+                  ? withAlpha(colors.accent, 0.14)
+                  : pressed && canToggleAutonomy
+                    ? colors.surface2
+                    : colors.surface1,
+                opacity: readOnly ? 0.65 : switchingAutonomy ? 0.6 : 1,
+              })}
+            >
+              <Icon
+                name={isFullAuto ? "Zap" : "ShieldCheck"}
+                size={11}
+                color={isFullAuto ? colors.accent : colors.foregroundMuted}
+              />
+              <Text numberOfLines={1} style={{ fontSize: ui(11), fontWeight: isFullAuto ? "600" : "500", color: colors.foreground }}>
+                {autonomyShortLabel}
+              </Text>
+            </Pressable>
+          ) : null}
+
           <Text style={{ fontSize: ui(12), color: colors.foregroundMuted }}>
             {t("stream.membersCount", { count: room.members.length })}
           </Text>
@@ -894,6 +965,93 @@ function GroupChatPaneContent({
             onPress={() => setDrawer((prev) => toggleRightDrawer(prev, "library"))}
           />
         </View>
+
+        {/* 顶部自动接力状态条：活跃执行或已暂停自动接力时展示 */}
+        {showAutoRelayBar ? (
+          <View
+            style={{
+              paddingHorizontal: compact ? 10 : 14,
+              paddingVertical: 6,
+              flexDirection: "row",
+              alignItems: "center",
+              justifyContent: "space-between",
+              gap: 8,
+              borderBottomWidth: 1,
+              borderBottomColor: room.autoRelayPaused
+                ? withAlpha(warningColor, 0.35)
+                : withAlpha(colors.accent, 0.25),
+              backgroundColor: room.autoRelayPaused
+                ? withAlpha(warningColor, 0.12)
+                : withAlpha(colors.accent, 0.08),
+            }}
+          >
+            <View style={{ flex: 1, minWidth: 0, flexDirection: "row", alignItems: "center", gap: 6 }}>
+              {room.autoRelayPaused ? (
+                <Icon name="PauseCircle" size={13} color={warningColor} />
+              ) : (
+                <View
+                  style={{
+                    width: 7,
+                    height: 7,
+                    borderRadius: 4,
+                    backgroundColor: tokens.statusDotRunning,
+                    flexShrink: 0,
+                  }}
+                />
+              )}
+              <Text numberOfLines={1} style={{ flex: 1, fontSize: ui(12), fontWeight: "500", color: colors.foreground }}>
+                {room.autoRelayPaused
+                  ? t("group.relay.paused", { round: relayRoundDisplay, cap: loopCap })
+                  : activeWorkCount > 0
+                    ? t("group.relay.active", { round: relayRoundDisplay, cap: loopCap, count: activeWorkCount })
+                    : (room.relayChain?.depth ?? 0) > 0
+                      ? t("group.relay.mainRelay", { round: relayRoundDisplay, cap: loopCap, count: runningBotIds.length })
+                      : t("group.relay.mainReply", { count: runningBotIds.length })}
+              </Text>
+            </View>
+            {onToggleAutoRelayPaused ? (
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel={room.autoRelayPaused ? t("group.relay.resume") : t("group.relay.pause")}
+                accessibilityState={{ disabled: togglingRelayPause }}
+                disabled={togglingRelayPause}
+                onPress={() => handleToggleAutoRelayPaused(!room.autoRelayPaused)}
+                style={({ pressed }) => ({
+                  flexDirection: "row",
+                  alignItems: "center",
+                  gap: 4,
+                  paddingHorizontal: 9,
+                  paddingVertical: 4,
+                  borderRadius: 999,
+                  borderWidth: 1,
+                  borderColor: room.autoRelayPaused ? colors.accent : colors.border,
+                  backgroundColor: room.autoRelayPaused
+                    ? colors.accent
+                    : pressed
+                      ? colors.surface2
+                      : colors.surface0,
+                  opacity: togglingRelayPause ? 0.55 : pressed ? 0.85 : 1,
+                  flexShrink: 0,
+                })}
+              >
+                <Icon
+                  name={room.autoRelayPaused ? "Play" : "Pause"}
+                  size={11}
+                  color={room.autoRelayPaused ? colors.accentForeground : colors.foreground}
+                />
+                <Text
+                  style={{
+                    fontSize: ui(11),
+                    fontWeight: "600",
+                    color: room.autoRelayPaused ? colors.accentForeground : colors.foreground,
+                  }}
+                >
+                  {room.autoRelayPaused ? t("group.relay.resume") : t("group.relay.pause")}
+                </Text>
+              </Pressable>
+            ) : null}
+          </View>
+        ) : null}
 
         {/* 主消息流（修订①：用户靠右、Bot 靠左、系统居中、Thread 折叠卡；PRD 2.4 记忆滚动位置） */}
         <View
@@ -1039,6 +1197,7 @@ function GroupChatPaneContent({
                   key={message.id}
                   colors={colors}
                   thread={thread}
+                  canStop={canStopGroupThread(thread, threads, room)}
                   targetBot={botsById.get(thread.targetBotId)}
                   readOnly={readOnly}
                   localApi={localApi}
@@ -1662,6 +1821,7 @@ function BotMessageBubble({
 function ThreadCollapseCard({
   colors,
   thread,
+  canStop,
   targetBot,
   readOnly,
   localApi,
@@ -1673,6 +1833,7 @@ function ThreadCollapseCard({
 }: {
   colors: Colors;
   thread: GroupThread;
+  canStop: boolean;
   targetBot: Bot | undefined;
   readOnly: boolean;
   localApi: PaseoApi | null;
@@ -1864,7 +2025,7 @@ function ThreadCollapseCard({
             >
               <Icon name="Send" size={12} color={colors.accentForeground} />
             </Pressable>
-            {thread.status === "running" || thread.status === "permission" ? (
+            {canStop ? (
               <Pressable
                 accessibilityRole="button"
                 disabled={busy}
