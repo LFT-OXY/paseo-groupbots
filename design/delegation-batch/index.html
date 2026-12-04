@@ -1,0 +1,86 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>委派批量展示 · 3 个方向（探索草稿）</title>
+  <link rel="stylesheet" href="assets/shared.css" />
+  <style>
+    body { height: 100vh; display: flex; flex-direction: column; overflow: hidden; background: var(--surface-1); }
+    header { display: flex; flex-direction: column; gap: 10px; padding: 14px 18px 12px; border-bottom: 1px solid var(--border); }
+    .r1 { display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap; }
+    h1 { margin: 0; font-size: 15px; font-weight: 500; }
+    .draft { font-size: 12px; color: var(--fg-muted); }
+    .r2 { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; }
+    .opts { display: flex; gap: 6px; flex-wrap: wrap; }
+    .opt { display: flex; flex-direction: column; gap: 1px; padding: 6px 12px; border-radius: 10px; border: 1px solid var(--border); background: var(--surface-0); min-width: 0; }
+    .opt b { font-size: 13px; font-weight: 500; }
+    .opt span { font-size: 11px; color: var(--fg-muted); }
+    .opt[aria-pressed="true"] { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }
+    .opt .rec { color: var(--accent); }
+    .lbl { font-size: 12px; color: var(--fg-muted); }
+    #hover-row[hidden] { display: none; }
+    .frame-wrap { flex: 1; min-height: 0; display: flex; justify-content: center; background: var(--surface-0); }
+    iframe { border: 0; width: 100%; height: 100%; background: var(--surface-0); }
+    .narrow iframe { width: 390px; border-left: 1px solid var(--border); border-right: 1px solid var(--border); }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="r1"><h1>委派批量展示 · 3 个方向</h1><span class="draft">探索草稿，未上线。对比与推荐见 README.md</span></div>
+    <div class="r2">
+      <div class="opts" id="opts"></div>
+      <span class="seg" id="scenes"></span>
+      <span class="seg" id="theme"><button data-v="dark">深色</button><button data-v="light">浅色</button></span>
+      <span class="seg" id="width"><button data-v="wide">桌面</button><button data-v="narrow">手机 390</button></span>
+    </div>
+    <div class="r2" id="hover-row">
+      <span class="lbl">展开形式</span>
+      <span class="seg" id="form"><button data-v="overlay">浮层（推荐）</button><button data-v="inline">原地</button><button data-v="static">无悬停（原版）</button></span>
+      <span class="lbl">委派区位置</span>
+      <span class="seg" id="pos"><button data-v="mid">中部，后面有消息</button><button data-v="bottom">底部，贴着输入框</button></span>
+    </div>
+  </header>
+  <div class="frame-wrap" id="wrap"><iframe id="f" title="方向预览"></iframe></div>
+  <script>
+    const OPTS = [
+      { k: "a", name: "A · 汇总条 + 活跃项", desc: "一行看总数，只摊开要关注的", rec: true },
+      { k: "b", name: "B · 委派树", desc: "按谁派给谁缩进，已结束的收起" },
+      { k: "c", name: "C · 成员卡片", desc: "按执行人聚合，一个委派一颗珠子" },
+    ];
+    const SCENES = [["s1", "1 个"], ["s3", "3 并行"], ["s8", "8 多层"], ["s8x", "含审批+失败"], ["s23", "24 项"], ["all", "全部场景"]];
+    const q = new URLSearchParams(location.search);
+    const st = { opt: q.get("opt") || "a", scene: q.get("scene") || "s8", theme: q.get("theme") || "dark", width: q.get("width") || "wide", form: q.get("form") || "overlay", pos: q.get("pos") || "mid" };
+
+    function draw() {
+      document.documentElement.setAttribute("data-theme", st.theme);
+      document.getElementById("wrap").classList.toggle("narrow", st.width === "narrow");
+      document.getElementById("opts").innerHTML = OPTS.map((o) => `<button class="opt" data-opt="${o.k}" aria-pressed="${st.opt === o.k}"><b>${o.name}${o.rec ? ' <span class="rec">推荐</span>' : ""}</b><span>${o.desc}</span></button>`).join("");
+      document.getElementById("scenes").innerHTML = SCENES.map(([k, l]) => `<button data-v="${k}" aria-pressed="${st.scene === k}">${l}</button>`).join("");
+      document.querySelectorAll("#theme button").forEach((b) => b.setAttribute("aria-pressed", b.dataset.v === st.theme));
+      document.querySelectorAll("#width button").forEach((b) => b.setAttribute("aria-pressed", b.dataset.v === st.width));
+      document.querySelectorAll("#form button").forEach((b) => b.setAttribute("aria-pressed", b.dataset.v === st.form));
+      document.querySelectorAll("#pos button").forEach((b) => b.setAttribute("aria-pressed", b.dataset.v === st.pos));
+      // 方向 A 才有悬停展开；悬停小样只做单场景，「全部场景」时退回 8 多层
+      const hover = st.opt === "a" && st.form !== "static";
+      document.getElementById("hover-row").hidden = st.opt !== "a";
+      const src = hover
+        ? `option-a-hover.html?embed=1&scene=${st.scene === "all" ? "s8" : st.scene}&theme=${st.theme}&form=${st.form}&pos=${st.pos}&w=${st.width}`
+        : `option-${st.opt}.html?embed=1&scene=${st.scene}&theme=${st.theme}`;
+      const f = document.getElementById("f");
+      if (!f.src.endsWith(src)) f.src = src;
+      const u = new URL(location.href);
+      Object.entries(st).forEach(([k, v]) => u.searchParams.set(k, v));
+      history.replaceState(null, "", u);
+    }
+    document.addEventListener("click", (e) => {
+      const o = e.target.closest("[data-opt]");
+      const b = e.target.closest(".seg button");
+      if (o) st.opt = o.dataset.opt;
+      if (b) st[{ scenes: "scene", theme: "theme", width: "width", form: "form", pos: "pos" }[b.parentElement.id]] = b.dataset.v;
+      if (o || b) draw();
+    });
+    draw();
+  </script>
+</body>
+</html>

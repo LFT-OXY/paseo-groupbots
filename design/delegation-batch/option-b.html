@@ -1,0 +1,165 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>方向 B · 委派树 — 委派批量展示（探索草稿）</title>
+  <link rel="stylesheet" href="assets/shared.css" />
+  <style>
+    .deleg { container-type: inline-size; }
+
+    .tb-head { display: flex; align-items: center; gap: 10px; min-height: 28px; padding: 0 10px; font-size: 12px; }
+    .tb-head .hl { font-weight: 500; font-size: 13px; white-space: nowrap; }
+    .tb-head .meta { color: var(--fg-muted); white-space: nowrap; }
+    .tb-head .counts { display: flex; gap: 10px; margin-left: auto; white-space: nowrap; }
+    .tb-head .counts span { color: var(--t); }
+    .tb-head .counts span.st-finished, .tb-head .counts span.st-canceled { color: var(--fg-muted); }
+    .tb-head .all { color: var(--fg-muted); white-space: nowrap; padding: 2px 6px; border-radius: 6px; }
+    .tb-head .all:hover { color: var(--fg); background: var(--surface-2); }
+
+    .tb { margin-top: 4px; }
+    .tb-row {
+      display: grid; align-items: center; column-gap: 8px; width: 100%;
+      grid-template-columns: auto 14px 20px minmax(0, 92px) minmax(0, 1fr) auto auto 12px;
+      height: 34px; padding: 0 10px; border-radius: 8px; font-size: 12px;
+    }
+    .tb-row:hover { background: var(--surface-1); }
+    .tb-row .nm { color: var(--fg); }
+    .tb-row .tt { display: flex; align-items: center; gap: 6px; color: var(--fg-2); }
+    .tb-row .tt > span:last-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+    .tb-row .ex { color: var(--fg-muted); }
+    .tb-row.attn { background: color-mix(in srgb, var(--c) var(--tint), transparent); }
+    .tb-row.attn:hover { background: color-mix(in srgb, var(--c) calc(var(--tint) + 6%), transparent); }
+    .tb-row .act { font-size: 11px; font-weight: 500; color: var(--t); white-space: nowrap; }
+    .sub { font-size: 11px; color: var(--fg-muted); white-space: nowrap; }
+    .sub b { font-weight: 400; color: var(--t); }
+
+    /* 树线：每层 18px 槽位 */
+    .gd { display: flex; align-self: stretch; }
+    .gd i { position: relative; width: 18px; }
+    .gd i.pipe::before, .gd i.tee::before { content: ""; position: absolute; left: 6px; top: 0; bottom: 0; border-left: 1px solid var(--border-strong); }
+    .gd i.tee::after { content: ""; position: absolute; left: 6px; top: 50%; width: 9px; border-top: 1px solid var(--border-strong); }
+    .gd i.elbow::before { content: ""; position: absolute; left: 6px; top: 0; height: 50%; width: 9px; border-left: 1px solid var(--border-strong); border-bottom: 1px solid var(--border-strong); border-bottom-left-radius: 6px; }
+
+    /* 折叠行：+N 已完成 */
+    .tb-fold { grid-template-columns: auto auto minmax(0, 1fr) auto; color: var(--fg-muted); }
+    .tb-fold .faces { display: flex; }
+    .tb-fold .faces .av { margin-left: -5px; box-shadow: 0 0 0 2px var(--surface-0); --s: 18px !important; }
+    .tb-fold .faces .av:first-child { margin-left: 0; }
+    .tb-fold .lbl { display: flex; align-items: center; gap: 4px; }
+    .tb-fold:hover { color: var(--fg-2); }
+
+    .tb.single .tb-row { display: inline-grid; width: auto; max-width: 100%; grid-template-columns: auto 14px 20px auto minmax(0, 300px) auto auto 12px; border: 1px solid var(--border); background: var(--surface-1); }
+
+    @container (max-width: 480px) {
+      .tb-row, .tb.single .tb-row { grid-template-columns: auto 14px 20px minmax(0, 1fr) auto; }
+      .tb-row .nm, .tb-row .ex, .tb-row .sub { display: none; }
+      .tb-fold { grid-template-columns: auto auto minmax(0, 1fr); }
+      .tb-fold .faces { display: none; }
+      .tb-head .meta { display: none; }
+    }
+    @container (max-width: 360px) {
+      .tb-head .counts span.st-finished, .tb-head .counts span.st-canceled { display: none; }
+    }
+  </style>
+</head>
+<body>
+  <script src="assets/data.js"></script>
+  <script>
+    const { BOTS, ICON, esc, isActive, isAttention, headline, countParts, marker, avatar, stText, aria } = DB;
+    const openSets = new Map(); // 每个场景展开了哪些父节点（"root" 代表顶层）
+
+    function build(threads) {
+      const ids = new Set(threads.map((x) => x.id));
+      const kids = new Map();
+      threads.forEach((x) => {
+        const p = ids.has(x.parentThreadId) ? x.parentThreadId : "root";
+        if (!kids.has(p)) kids.set(p, []);
+        kids.get(p).push(x);
+      });
+      kids.forEach((arr) => arr.sort((a, b) => a.createdAt - b.createdAt));
+      const desc = (id) => (kids.get(id) || []).flatMap((c) => [c, ...desc(c.id)]);
+      const hot = (x) => isActive(x.status) || desc(x.id).some((d) => isActive(d.status));
+      const depthOf = (x) => (ids.has(x.parentThreadId) ? 1 + depthOf(threads.find((y) => y.id === x.parentThreadId)) : 0);
+      return { kids, desc, hot, depth: Math.max(...threads.map(depthOf)) + 1 };
+    }
+
+    function render(host, threads, { key, opts }) {
+      const { kids, desc, hot, depth } = build(threads);
+      if (!openSets.has(key)) openSets.set(key, new Set(opts.expand === "1" ? ["*"] : []));
+      const opened = openSets.get(key);
+      const isOpen = (id) => opened.has("*") || opened.has(id);
+      const rows = [];
+
+      // 父节点下：热（自己或后代在跑/待处理）的逐个展示；已结束的超过 1 个就折成一行
+      function walk(parentId, guides) {
+        const children = kids.get(parentId) || [];
+        const settled = children.filter((c) => !hot(c));
+        const fold = !isOpen(parentId) && settled.length > 1;
+        const shown = fold ? children.filter(hot) : children;
+        const items = shown.map((c) => ({ kind: "node", t: c }));
+        if (fold) items.push({ kind: "fold", parentId, list: settled.flatMap((c) => [c, ...desc(c.id)]) });
+        const batchCount = {};
+        shown.forEach((c) => (batchCount[c.batchId] = (batchCount[c.batchId] || 0) + 1));
+        items.forEach((it, i) => {
+          const last = i === items.length - 1;
+          const g = parentId === "root" ? [] : [...guides, last ? "elbow" : "tee"];
+          if (it.kind === "fold") rows.push({ kind: "fold", g, parentId: it.parentId, list: it.list });
+          else {
+            const firstOfBatch = shown.find((c) => c.batchId === it.t.batchId) === it.t;
+            rows.push({ kind: "node", g, t: it.t, parallelN: batchCount[it.t.batchId] > 1 && parentId !== "root" && firstOfBatch ? batchCount[it.t.batchId] : 0 });
+            walk(it.t.id, parentId === "root" ? [] : [...guides, last ? "blank" : "pipe"]);
+          }
+        });
+      }
+      walk("root", []);
+
+      const gd = (g) => `<span class="gd" aria-hidden="true">${g.slice(-3).map((c) => `<i class="${c}"></i>`).join("")}</span>`;
+      const html = rows
+        .map((r) => {
+          if (r.kind === "fold") {
+            const people = [...new Set(r.list.map((x) => x.targetBotId))];
+            const anyCanceled = r.list.some((x) => x.status === "canceled");
+            return `<button class="tb-row tb-fold" data-expand="${r.parentId}" aria-label="展开 ${r.list.length} 项已结束的委派">
+              ${gd(r.g)}<span class="faces">${people.slice(0, 4).map((k) => avatar(k, 18)).join("")}</span>
+              <span class="lbl">+${r.list.length} ${anyCanceled ? "已结束" : "已完成"}${ICON.chev}</span></button>`;
+          }
+          const x = r.t;
+          const d = desc(x.id);
+          const attn = isAttention(x.status);
+          const activeBelow = d.filter((y) => isActive(y.status)).length;
+          // 同批并行只在该批第一行标一次「并行 ×N」，放在右侧，不挤歪标题列
+          const subParts = [];
+          if (r.parallelN) subParts.push(`并行 ×${r.parallelN}`);
+          if (d.length) subParts.push(`下级 ${d.length}${activeBelow ? ` · <b>${activeBelow} 未结束</b>` : ""}`);
+          const sub = `<span class="sub ${activeBelow ? "st-running" : ""}">${subParts.join(" · ")}</span>`;
+          const tail = attn ? `<span class="act st-${x.status}">${x.status === "permission" ? "去审批" : "查看原因"}</span>` : stText(x.status);
+          return `<button class="tb-row st-${x.status}${attn ? " attn" : ""}" data-open="${x.id}" aria-label="${esc(aria(x))}" title="由 ${BOTS[x.requesterBotId].name} 派发">
+            ${gd(r.g)}${marker(x.status)}${avatar(x.targetBotId)}
+            <span class="nm ellipsis">${BOTS[x.targetBotId].name}</span>
+            <span class="tt"><span>${esc(x.title)}</span></span>
+            ${sub}${tail}<span class="ex">${ICON.ext}</span></button>`;
+        })
+        .join("");
+
+      const people = new Set(threads.map((x) => x.targetBotId)).size;
+      const anyFold = rows.some((r) => r.kind === "fold");
+      const allOpen = opened.has("*");
+      const parts = countParts(threads).map((p) => `<span class="st-${p.s}">${p.text}</span>`).join("");
+      host.innerHTML = `${threads.length > 1 ? `<div class="tb-head">
+          <span class="hl">${headline(threads)}</span>
+          ${depth > 1 ? `<span class="meta">${depth} 层 · ${people} 人</span>` : ""}
+          <span class="counts">${parts}</span>
+          ${anyFold || allOpen ? `<button class="all" data-all>${allOpen ? "收起已结束" : "全部展开"}</button>` : ""}
+        </div>` : ""}
+        <div class="tb${threads.length === 1 ? " single" : ""}">${html}</div>`;
+
+      host.querySelectorAll("[data-expand]").forEach((b) => b.addEventListener("click", () => { opened.add(b.dataset.expand); render(host, threads, { key, opts }); }));
+      const all = host.querySelector("[data-all]");
+      if (all) all.addEventListener("click", () => { openSets.set(key, new Set(allOpen ? [] : ["*"])); render(host, threads, { key, opts }); });
+    }
+
+    DB.boot({ name: "方向 B · 委派树", sub: "按谁派给谁缩进，已结束的分支自动收起", render });
+  </script>
+</body>
+</html>

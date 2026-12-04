@@ -1,0 +1,472 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>方向 A · 悬停展开（浮层 / 原地）— 委派批量展示（探索草稿）</title>
+  <link rel="stylesheet" href="assets/shared.css" />
+  <style>
+    /* 动效 token：展开 180ms、收起 140ms，ease-out；减少动态效果时 JS 直接切换 */
+    :root { --dur-open: 180ms; --dur-close: 140ms; --ease-out: cubic-bezier(.2, .8, .2, 1); }
+
+    /* 页面骨架：聊天区是唯一的滚动容器，底部固定输入框 */
+    body { height: 100vh; display: flex; flex-direction: column; overflow: hidden; }
+    /* 像真实聊天一样内容靠底：消息少时也贴着输入框 */
+    .chat { flex: 1; min-height: 0; overflow-y: auto; overflow-x: hidden; overflow-anchor: none; display: flex; flex-direction: column; }
+    .chat .stage { width: 100%; margin-top: auto; padding-bottom: 24px; }
+    .chat .spacer { flex: none; }
+    .spacer { height: 0; }
+    .composer { flex: none; padding: 10px 20px 14px; border-top: 1px solid var(--border); background: var(--surface-0); }
+    .cbox { max-width: 720px; margin: 0 auto; display: flex; align-items: center; justify-content: space-between; gap: 12px; height: 44px; padding: 0 14px; border-radius: 12px; border: 1px solid var(--border-strong); background: var(--surface-1); color: var(--fg-muted); font-size: 13px; }
+    .cbox span:last-child { font-size: 11px; }
+    .proto-bar .hint { width: 100%; font-size: 12px; color: var(--fg-muted); }
+    .proto-bar .hint b { font-weight: 500; color: var(--fg-2); }
+
+    .deleg { container-type: inline-size; }
+
+    /* ===== 以下行样式沿用 option-a.html ===== */
+    .ra { border: 1px solid var(--border); border-radius: 12px; background: var(--surface-1); overflow: hidden; }
+    .ra.single { display: inline-block; max-width: 100%; vertical-align: top; }
+    .ra-head { display: flex; align-items: center; gap: 12px; width: 100%; min-height: 40px; padding: 8px 12px; }
+    button.ra-head:hover { background: var(--surface-2); }
+    .ra-hl { font-size: 13px; font-weight: 500; white-space: nowrap; }
+    .ra-track { flex: 1 1 auto; min-width: 48px; max-width: 168px; height: 6px; display: flex; gap: 2px; }
+    .ra-track i { flex: 1; border-radius: 2px; background: var(--c); }
+    .ra-track i.st-finished { opacity: .55; }
+    .ra-track i.st-canceled { opacity: .5; }
+    .ra-counts { display: flex; gap: 10px; font-size: 12px; white-space: nowrap; min-width: 0; }
+    .ra-counts span { color: var(--t); }
+    .ra-counts span.st-finished, .ra-counts span.st-canceled { color: var(--fg-muted); }
+    .ra-stack { display: flex; margin-left: auto; padding-left: 6px; }
+    .ra-stack .av, .ra-stack .more { box-shadow: 0 0 0 2px var(--surface-1); margin-left: -3px; }
+    button.ra-head:hover .ra-stack .av, button.ra-head:hover .ra-stack .more { box-shadow: 0 0 0 2px var(--surface-2); }
+    .ra-stack .more { display: inline-flex; align-items: center; justify-content: center; height: 20px; min-width: 20px; padding: 0 5px; border-radius: 10px; font-size: 10px; background: var(--surface-3); color: var(--fg-2); }
+    .ra-chev { color: var(--fg-muted); transition: transform 160ms var(--ease-out); }
+    [aria-expanded="true"] > .ra-chev { transform: rotate(180deg); }
+    html.rm .ra-chev { transition: none; }
+
+    .ra-row {
+      display: grid; align-items: center; column-gap: 8px; width: 100%;
+      grid-template-columns: 14px 20px minmax(0, 92px) minmax(0, 1fr) auto 12px;
+      height: 36px; padding: 0 12px; border-top: 1px solid var(--border);
+      font-size: 12px;
+    }
+    .timed .ra-row { grid-template-columns: 34px 14px 20px minmax(0, 92px) minmax(0, 1fr) auto 12px; }
+    .ra-row:hover { background: var(--surface-2); }
+    .ra-row .nm { color: var(--fg); }
+    .ra-row .tt { color: var(--fg-2); }
+    .ra-row .tm { font-size: 11px; color: var(--fg-muted); }
+    .ra-row .ex { color: var(--fg-muted); }
+    .ra-row.attn { background: color-mix(in srgb, var(--c) var(--tint), transparent); }
+    .ra-row.attn:hover { background: color-mix(in srgb, var(--c) calc(var(--tint) + 6%), transparent); }
+    .ra-row .act { font-size: 11px; font-weight: 500; color: var(--t); white-space: nowrap; }
+    .ra.single .ra-row { grid-template-columns: 14px 20px auto minmax(0, 300px) auto 12px; border: 0; }
+    .ra-foot { display: flex; align-items: center; gap: 6px; width: 100%; height: 32px; padding: 0 12px; border-top: 1px solid var(--border); font-size: 12px; color: var(--fg-muted); }
+    .ra-foot:hover { background: var(--surface-2); color: var(--fg-2); }
+    .ra-foot .ra-chev { margin-left: 2px; }
+    /* ===== 沿用结束 ===== */
+
+    /* 钉住标记：只在钉住时出现，避免汇总条多一个常驻元素 */
+    .ra-pin { display: none; font-size: 11px; color: var(--fg-muted); white-space: nowrap; }
+    .dz[data-pinned="true"] .ra-pin { display: inline; }
+    .ra-foot .kbd { margin-left: auto; font-size: 11px; color: var(--fg-muted); }
+
+    /* 触发区 */
+    .dz { position: relative; }
+    .ra-body { overflow: hidden; }
+
+    /* 浮层：贴着汇总条浮出，盖住后面的内容，不占布局 */
+    .ov {
+      position: absolute; left: 0; right: 0; z-index: 6;
+      display: flex; flex-direction: column; overflow: hidden;
+      background: var(--surface-1); border: 1px solid var(--border-strong);
+      box-shadow: var(--shadow-pop);
+    }
+    .ov[hidden] { display: none; }
+    .ov-list { flex: 1 1 auto; min-height: 0; overflow-y: auto; overscroll-behavior: contain; }
+    .ov-cap { flex: none; display: flex; align-items: center; height: 28px; padding: 0 12px; font-size: 11px; color: var(--fg-muted); }
+    /* 向下浮出时盖住卡片自己的折叠行：折叠行隐身但保留占位，免得跳动 */
+    .dz[data-form="overlay"][data-open="true"][data-dir="down"] .ra-body > .ra-foot { visibility: hidden; }
+    .ov .ra-foot { flex: none; }
+    .dz[data-dir="down"] .ov { border-radius: 0 0 12px 12px; }
+    .dz[data-dir="down"] .ov .ov-cap { border-top: 0; }
+    .dz[data-dir="up"] .ov { border-radius: 12px 12px 0 0; }
+    .dz[data-dir="up"] .ov .ra-foot { display: none; }
+    .dz[data-form="overlay"][data-open="true"][data-dir="up"] .ra { border-top-left-radius: 0; border-top-right-radius: 0; }
+
+    @container (max-width: 460px) {
+      .ra-track { display: none; }
+      .ra-row, .timed .ra-row { grid-template-columns: 14px 20px minmax(0, 64px) minmax(0, 1fr) auto; }
+      .ra-row .ex, .ra-row .tm { display: none; }
+      .ra.single .ra-row { grid-template-columns: 14px 20px auto minmax(0, 1fr) auto; }
+      .ra-foot .kbd, .dz[data-pinned="true"] .ra-pin { display: none; }
+    }
+    @container (max-width: 360px) {
+      .ra-stack { display: none; }
+      .ra-counts span.st-finished, .ra-counts span.st-canceled { display: none; }
+    }
+    @media (max-width: 560px) { .composer { padding: 8px 12px 12px; } }
+  </style>
+</head>
+<body>
+  <script src="assets/data.js"></script>
+  <script>
+    const { BOTS, SCENES, ICON, esc, clock, isActive, isAttention, byRank, headline, countParts, marker, avatar, stText, aria, openSession } = DB;
+    const q = new URLSearchParams(location.search);
+    const S = {
+      scene: SCENES[q.get("scene")] ? q.get("scene") : "s8",
+      theme: q.get("theme") === "light" ? "light" : "dark",
+      form: q.get("form") === "inline" ? "inline" : "overlay",
+      pos: q.get("pos") === "bottom" ? "bottom" : "mid",
+      rm: q.get("rm") === "1",
+    };
+    const embed = q.get("embed") === "1";
+    // 没有悬停能力（手机 390 宽或触屏）时改成点击切换
+    const isTouch = () => q.get("touch") === "1" || innerWidth <= 560 || matchMedia("(hover: none)").matches;
+    const reduced = () => S.rm || matchMedia("(prefers-reduced-motion: reduce)").matches;
+
+    const HISTORY = [
+      ["user", "昨天的周报发了吗？"],
+      ["pm", "发了，在 docs/weekly/ 下面，M2 的风险项我单独列了一节。"],
+      ["user", "导入页的列映射改完了没？"],
+      ["pm", "改完了。现在支持记住上一次的映射，金额列识别不了的时候会让你手动选。"],
+      ["user", "M2 导入页今天能合吗？"],
+      ["pm", "能。前端已经按设计稿改完，审查员正在跑最后一轮回归，合入后我在群里说一声。"],
+    ];
+    const FOLLOW = {
+      s8: [["user", "好，前端做完先发截图给我看看。"], ["pm", "收到。前端提交后我会附上 1280 和 390 两个宽度的截图，再请审查员复核。"]],
+      s8x: [["user", "重置种子那条我去批一下，失败那条先别回退。"], ["pm", "明白，先不回退。我让测试员把白名单校验的日志贴出来，看完再定。"]],
+      s23: [["user", "备份演练脚本我晚点再批。"], ["pm", "好的。全量回归跑完我再汇总一次，有失败会单独标出来。"]],
+    };
+    const DEFAULT_FOLLOW = [["user", "好，有结果了告诉我。"], ["pm", "收到，完成后我在群里汇总。"]];
+    // 「中部」时用户往回翻了聊天记录：委派区后面还有更晚的消息
+    const LATER = [["tl", "个人设置页的窄屏修复已经提交，等审查员复核。"], ["user", "好，复核完再合。"]];
+
+    const msg = ([who, text], time) =>
+      who === "user"
+        ? `<div class="msg-user">${esc(text)}</div>`
+        : `<div class="msg-bot">${avatar(who, 28)}<div class="msg-body"><div class="who">${BOTS[who].name}<time>${time}</time></div><div class="bubble">${esc(text)}</div></div></div>`;
+
+    function row(x, timed) {
+      const attn = isAttention(x.status);
+      const tail = attn ? `<span class="act st-${x.status}">${x.status === "permission" ? "去审批" : "查看原因"}</span>` : stText(x.status);
+      return `<button class="ra-row st-${x.status}${attn ? " attn" : ""}" data-open="${x.id}" aria-label="${esc(aria(x))}" title="由 ${BOTS[x.requesterBotId].name} 派发 · ${clock(x.createdAt)} 开始 · ${x.stepCount} 步">
+        ${timed ? `<span class="tm">${clock(x.createdAt)}</span>` : ""}
+        ${marker(x.status)}${avatar(x.targetBotId)}
+        <span class="nm ellipsis">${BOTS[x.targetBotId].name}</span>
+        <span class="tt ellipsis">${esc(x.title)}</span>
+        ${tail}<span class="ex">${ICON.ext}</span>
+      </button>`;
+    }
+
+    /* ---------- 页面 ---------- */
+    const bar = document.createElement("div");
+    bar.className = "proto-bar";
+    const chat = document.createElement("div");
+    chat.className = "chat";
+    const composer = document.createElement("div");
+    composer.className = "composer";
+    composer.innerHTML = `<div class="cbox"><span>给群里发消息…（原型，不可输入）</span><span>Enter 发送</span></div>`;
+    document.body.prepend(bar, chat, composer);
+    if (embed) document.body.classList.add("embed");
+
+    let ctl = null; // 当前委派区的控制器
+
+    function draw() {
+      document.documentElement.setAttribute("data-theme", S.theme);
+      document.documentElement.classList.toggle("rm", reduced());
+      const seg = (key, items) => `<span class="seg" role="group">${items.map(([v, l]) => `<button data-k="${key}" data-v="${v}" aria-pressed="${String(S[key]) === v}">${l}</button>`).join("")}</span>`;
+      bar.innerHTML = `<span class="name">方向 A · 悬停展开<small>探索草稿，两种展开形式对比试用</small></span>
+        ${seg("scene", [["s8", "8 多层"], ["s8x", "含审批+失败"], ["s23", "24 项"], ["s3", "3 并行"], ["s1", "1 个"]])}
+        ${seg("form", [["overlay", "浮层"], ["inline", "原地"]])}
+        ${seg("pos", [["mid", "中部"], ["bottom", "底部"]])}
+        ${seg("theme", [["dark", "深色"], ["light", "浅色"]])}
+        ${seg("rm", [["false", "有动效"], ["true", "减少动态效果"]])}
+        <span class="hint">${isTouch() ? "<b>触屏模式</b>：点汇总条或「+N 已结束」切换展开，点行打开会话。" : "<b>悬停</b>委派区 150ms 展开，移开 300ms 收起；<b>点汇总条</b>钉住；Esc 或点外部收起；Tab 进入委派区等同悬停。"}</span>`;
+
+      const sc = SCENES[S.scene];
+      const t0 = Math.max(...sc.threads.map((x) => x.createdAt)) - 1;
+      const follow = S.pos === "mid" ? [...(FOLLOW[S.scene] || DEFAULT_FOLLOW), ...LATER] : [];
+      chat.innerHTML = `<main class="stage">
+        ${HISTORY.map((m) => msg(m, clock(t0 - 40))).join("")}
+        <div class="msg-user">${esc(sc.user)}</div>
+        <div class="msg-bot" id="anchor-msg">${avatar(sc.bot, 28)}<div class="msg-body">
+          <div class="who">${BOTS[sc.bot].name}<time>${clock(t0)}</time></div>
+          <div class="bubble">${esc(sc.text)}</div>
+          <div class="deleg" data-deleg="${S.scene}"></div>
+        </div></div>
+        ${follow.map((m, i) => msg(m, clock(t0 + 6 + i * 9)).replace("<div ", `<div data-follow="${i}" `)).join("")}
+      </main><div class="spacer"></div>`;
+      ctl?.destroy();
+      ctl = mount(chat.querySelector(".deleg"), sc.threads);
+      // 中部：委派区在视口上三分之一；底部：滚到底，委派区贴着输入框
+      const host = chat.querySelector(".deleg");
+      if (S.pos === "bottom") chat.scrollTop = chat.scrollHeight;
+      else chat.scrollTop += host.getBoundingClientRect().top - chat.getBoundingClientRect().top - chat.clientHeight * 0.3;
+    }
+
+    bar.addEventListener("click", (e) => {
+      const b = e.target.closest("[data-k]");
+      if (!b) return;
+      const k = b.dataset.k;
+      S[k] = k === "rm" ? b.dataset.v === "true" : b.dataset.v;
+      const u = new URL(location.href);
+      u.searchParams.set(k, k === "rm" ? (S.rm ? "1" : "0") : S[k]);
+      history.replaceState(null, "", u);
+      draw();
+    });
+    chat.addEventListener("click", (e) => {
+      const o = e.target.closest("[data-open]");
+      if (!o) return;
+      const th = SCENES[S.scene].threads.find((x) => x.id === o.dataset.open);
+      if (th) openSession(th);
+    });
+    window.addEventListener("message", (e) => {
+      if (e.data && e.data.type === "set-theme") { S.theme = e.data.theme; draw(); }
+    });
+
+    /* ---------- 委派区 + 悬停展开控制器 ---------- */
+    function mount(host, threads) {
+      const n = threads.length;
+      if (n <= 3) {
+        // 1～3 项不折叠，也就没有悬停展开
+        host.innerHTML = n === 1
+          ? `<div class="ra single">${row(threads[0])}</div>`
+          : `<div class="ra"><div class="ra-head"><span class="ra-hl">${headline(threads)}</span><span class="ra-counts">${countParts(threads).map((p) => `<span class="st-${p.s}">${p.text}</span>`).join("")}</span></div>${[...threads].sort(byRank).map((x) => row(x)).join("")}</div>`;
+        return { destroy() {} };
+      }
+
+      const chrono = [...threads].sort((a, b) => a.createdAt - b.createdAt);
+      const active = threads.filter((x) => isActive(x.status)).sort(byRank);
+      const settled = n - active.length;
+      const people = [...new Set(chrono.map((x) => x.targetBotId))];
+      const stack = people.slice(0, 4).map((k) => avatar(k)).join("") + (people.length > 4 ? `<span class="more">+${people.length - 4}</span>` : "");
+      const parts = countParts(threads, { short: true }).map((p) => `<span class="st-${p.s}">${p.text}</span>`).join("");
+      const track = chrono.map((x) => `<i class="st-${x.status}"></i>`).join("");
+      const touch = isTouch();
+      const form = S.form;
+
+      host.innerHTML = `<div class="dz" data-form="${form}" data-open="false" data-pinned="false" data-dir="down">
+        <div class="ra">
+          <button class="ra-head" aria-expanded="false" aria-label="${headline(threads)}，${countParts(threads).map((p) => p.text).join("，")}。${touch ? "点击展开或收起" : "悬停展开，点击钉住"}">
+            <span class="ra-hl">${headline(threads)}</span>
+            <span class="ra-track" aria-hidden="true">${track}</span>
+            <span class="ra-counts">${parts}</span>
+            <span class="ra-stack" aria-hidden="true">${stack}</span>
+            <span class="ra-pin">已钉住</span>
+            <span class="ra-chev">${ICON.chev}</span>
+          </button>
+          <div class="ra-body"></div>
+        </div>
+        ${form === "overlay" ? `<div class="ov timed" hidden role="region" aria-label="全部 ${n} 项委派"><div class="ov-cap">全部 ${n} 项 · 按开始时间</div><div class="ov-list"></div><button class="ra-foot" data-pin aria-expanded="true"></button></div>` : ""}
+      </div>`;
+
+      const dz = host.querySelector(".dz");
+      const ra = dz.querySelector(".ra");
+      const head = dz.querySelector(".ra-head");
+      const body = dz.querySelector(".ra-body");
+      const ov = dz.querySelector(".ov");
+      const st = { open: false, pinned: false, hover: false, focus: false, suppress: false };
+      let enterT = 0, leaveT = 0, anim = [], raf = 0;
+
+      const footText = () => {
+        if (!st.open) return `${settled ? `+${settled} 已结束 · 展开全部 ${n} 项` : `展开全部 ${n} 项`}<span class="ra-chev">${ICON.chev}</span>`;
+        if (touch) return `收起<span class="ra-chev">${ICON.chev}</span>`;
+        return st.pinned
+          ? `已钉住 · 点此收起<span class="kbd">Esc</span>`
+          : `移开自动收起 · 点此钉住<span class="kbd">Esc 收起</span>`;
+      };
+      const bodyHTML = () => {
+        const list = st.open && form === "inline" ? chrono : active;
+        return `${list.map((x) => row(x, st.open && form === "inline")).join("")}
+          ${settled || st.open ? `<button class="ra-foot" data-pin aria-expanded="${st.open}">${footText()}</button>` : ""}`;
+      };
+      const sync = () => {
+        dz.dataset.open = st.open;
+        dz.dataset.pinned = st.pinned;
+        head.setAttribute("aria-expanded", st.open);
+        dz.querySelectorAll("[data-pin]").forEach((b) => { b.innerHTML = footText(); b.setAttribute("aria-expanded", st.open); });
+      };
+      body.innerHTML = bodyHTML();
+      if (ov) ov.querySelector(".ov-list").innerHTML = chrono.map((x) => row(x, true)).join("");
+      sync();
+
+      const stopAnim = () => { anim.forEach((a) => a.cancel()); anim = []; cancelAnimationFrame(raf); };
+      const timing = (opening) => ({ duration: reduced() ? 0 : opening ? 180 : 140, easing: "cubic-bezier(.2, .8, .2, 1)" });
+
+      // 原地：先换内容，再从旧高度过渡到新高度；全程把汇总条钉在视口里的同一位置
+      function animateInline(opening) {
+        // 内容靠底时，先把自动留白定成像素（必须在换内容之前），否则变高会把整段内容往上顶
+        const stage = chat.querySelector(".stage");
+        if (!stage.style.marginTop) stage.style.marginTop = stage.getBoundingClientRect().top - chat.getBoundingClientRect().top + chat.scrollTop + "px";
+        const anchor = head.getBoundingClientRect().top;
+        const from = body.getBoundingClientRect().height;
+        stopAnim();
+        body.innerHTML = bodyHTML();
+        ra.classList.toggle("timed", opening);
+        const to = body.scrollHeight;
+        const spacer = chat.querySelector(".spacer");
+        // 收起时先在聊天底部补等量留白，防止滚动位置被浏览器夹住而整体下跳
+        if (to < from) spacer.style.height = spacer.offsetHeight + (from - to) + "px";
+        const keep = () => {
+          const d = head.getBoundingClientRect().top - anchor;
+          if (Math.abs(d) > 0.5) chat.scrollTop += d;
+        };
+        const done = () => {
+          cancelAnimationFrame(raf);
+          if (to > from) spacer.style.height = Math.max(0, spacer.offsetHeight - (to - from)) + "px";
+          keep();
+        };
+        const t = timing(opening);
+        if (!t.duration) { done(); return; }
+        const a1 = body.animate([{ height: from + "px" }, { height: to + "px" }], t);
+        const a2 = body.animate([{ opacity: 0.25 }, { opacity: 1 }], t);
+        anim = [a1, a2];
+        const loop = () => { keep(); raf = requestAnimationFrame(loop); };
+        raf = requestAnimationFrame(loop);
+        a1.onfinish = done;
+      }
+
+      // 浮层：从折叠行的位置浮出（已显示的活跃行不动，指针下的点击目标不会被换掉）；
+      // 下方放得下就向下，否则向上（贴着汇总条上沿）；最高 360px，超出内部滚动
+      function placeOverlay() {
+        const c = chat.getBoundingClientRect();
+        const foot = body.querySelector(".ra-foot");
+        const downTop = foot ? foot.offsetTop + ra.clientTop : ra.offsetHeight - 1;
+        const r = dz.getBoundingClientRect();
+        const below = c.bottom - (r.top + downTop) - 8;
+        const above = head.getBoundingClientRect().top - c.top - 8;
+        ov.hidden = false;
+        ov.style.height = "auto";
+        // 两个方向的内容不同（向上时不带页脚），分别量自然高度
+        const natural = (d) => { dz.dataset.dir = d; return Math.min(360, ov.scrollHeight); };
+        const dir = below >= natural("down") || below >= above ? "down" : "up";
+        const H = Math.min(natural(dir), Math.max(120, dir === "down" ? below : above));
+        if (dir === "down") { ov.style.top = downTop + "px"; ov.style.bottom = ""; }
+        else { ov.style.bottom = "calc(100% - 1px)"; ov.style.top = ""; }
+        ov.style.height = H + "px";
+        return H;
+      }
+      function animateOverlay(opening) {
+        const cur = ov.hidden ? 0 : ov.getBoundingClientRect().height;
+        stopAnim();
+        if (opening) {
+          const H = placeOverlay();
+          const t = timing(true);
+          if (!t.duration) return;
+          anim = [ov.animate([{ height: cur + "px", opacity: cur ? 1 : 0 }, { height: H + "px", opacity: 1 }], t)];
+        } else {
+          const t = timing(false);
+          const end = () => { ov.hidden = true; };
+          if (!t.duration || !cur) { end(); return; }
+          const a = ov.animate([{ height: cur + "px", opacity: 1 }, { height: "0px", opacity: 0 }], { ...t, fill: "forwards" });
+          anim = [a];
+          a.onfinish = () => { end(); a.cancel(); };
+        }
+      }
+
+      function setOpen(open) {
+        if (open === st.open) return sync();
+        st.open = open;
+        if (!open) st.pinned = false;
+        if (form === "inline") animateInline(open);
+        else animateOverlay(open);
+        sync();
+      }
+      const clearT = () => { clearTimeout(enterT); clearTimeout(leaveT); };
+      const scheduleClose = () => {
+        clearT();
+        if (st.pinned || st.hover || st.focus) return;
+        leaveT = setTimeout(() => !st.pinned && !st.hover && !st.focus && setOpen(false), 300);
+      };
+
+      /* 悬停意图 */
+      const onEnter = () => {
+        if (touch) return;
+        st.hover = true;
+        clearTimeout(leaveT);
+        if (st.open || st.suppress) return;
+        clearTimeout(enterT);
+        enterT = setTimeout(() => st.hover && setOpen(true), 150);
+      };
+      const onLeave = () => {
+        if (touch) return;
+        st.hover = false;
+        st.suppress = false;
+        clearTimeout(enterT);
+        if (st.open) scheduleClose();
+      };
+      // 滚动经过时重新计时，避免划过即展开
+      const onScroll = () => { if (enterT && st.hover && !st.open) { clearTimeout(enterT); enterT = setTimeout(() => st.hover && setOpen(true), 150); } };
+
+      /* 键盘焦点：进入等同悬停（立即展开），离开等同移开 */
+      const onFocusIn = (e) => {
+        // 只认键盘焦点；鼠标点击产生的焦点交给悬停/点击逻辑，否则点活跃行时浮层会先弹出来挡住
+        if (touch || !e.target.matches(":focus-visible")) return;
+        st.focus = true;
+        clearTimeout(leaveT);
+        if (!st.open && !st.suppress) setOpen(true);
+      };
+      const onFocusOut = (e) => {
+        if (dz.contains(e.relatedTarget)) return;
+        st.focus = false;
+        if (st.open) scheduleClose();
+      };
+
+      /* 点击：汇总条钉住/取消；折叠行等同钉住 */
+      const onClick = (e) => {
+        const isHead = e.target.closest(".ra-head");
+        const isPin = e.target.closest("[data-pin]");
+        if (!isHead && !isPin) return;
+        clearT();
+        if (touch) { setOpen(!st.open); if (st.open) st.pinned = true; return sync(); }
+        if (isPin && !st.open) { setOpen(true); st.pinned = true; return sync(); }
+        if (st.open && st.pinned) {
+          // 取消钉住即收起；鼠标还在区内时，直到移出再移入前不再自动展开
+          st.suppress = true;
+          return setOpen(false);
+        }
+        if (!st.open) setOpen(true);
+        st.pinned = true;
+        sync();
+      };
+      const onKey = (e) => {
+        if (e.key === "Escape" && st.open) {
+          st.suppress = true;
+          setOpen(false);
+          head.focus({ preventScroll: true });
+          e.preventDefault();
+        }
+        if ((e.key === "ArrowDown" || e.key === "ArrowUp") && dz.contains(document.activeElement)) {
+          const items = [...dz.querySelectorAll("button")].filter((b) => !b.closest("[hidden]") && b.offsetParent && getComputedStyle(b).visibility !== "hidden")
+            .sort((a, b) => a.getBoundingClientRect().top - b.getBoundingClientRect().top); // 按视觉顺序，向上弹出时也对
+          const i = items.indexOf(document.activeElement);
+          const next = items[i + (e.key === "ArrowDown" ? 1 : -1)];
+          if (next) { next.focus(); next.scrollIntoView({ block: "nearest" }); e.preventDefault(); }
+        }
+      };
+      const onDocDown = (e) => { if (st.open && !dz.contains(e.target)) { st.focus = false; setOpen(false); } };
+
+      dz.addEventListener("pointerenter", onEnter);
+      dz.addEventListener("pointerleave", onLeave);
+      dz.addEventListener("focusin", onFocusIn);
+      dz.addEventListener("focusout", onFocusOut);
+      dz.addEventListener("click", onClick);
+      document.addEventListener("keydown", onKey);
+      document.addEventListener("pointerdown", onDocDown);
+      chat.addEventListener("scroll", onScroll, { passive: true });
+
+      return {
+        destroy() {
+          clearT(); stopAnim();
+          document.removeEventListener("keydown", onKey);
+          document.removeEventListener("pointerdown", onDocDown);
+          chat.removeEventListener("scroll", onScroll);
+        },
+      };
+    }
+
+    draw();
+  </script>
+</body>
+</html>

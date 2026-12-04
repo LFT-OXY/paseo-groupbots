@@ -342,14 +342,15 @@ function deferred<T>() { let resolve!: (v: T) => void; let reject!: (e: Error) =
       }
     }
   });
-  it("连续委派流式折行，无展开过程按钮", async () => {
+  it("连续三项委派使用等宽行，无展开过程按钮", async () => {
     const tasks = [thread("a"), thread("b", "running"), thread("c", "permission")];
     const snap = makeSnapshot({ threads: tasks }); snap.messages = tasks.map(task => message(task.id, "thread_card", { threadId: task.id }));
     await act(async () => { tree = create(createElement(GroupChatPane, basePaneProps(snap))); });
-    expect(tree!.root.findAllByType(DelegationPill)).toHaveLength(3);
-    expect(texts().join(" ")).toContain("并行委派 · 3 项");
+    expect(tree!.root.findAllByType(DelegationPill)).toHaveLength(0);
+    expect(texts().join(" ")).toContain("委派 3 项");
+    for (const task of tasks) expect(button(new RegExp(task.title)).props.style({ pressed: false }).height).toBe(36);
     expect(texts().join(" ")).not.toContain("展开过程");
-    expect(tree!.root.findAllByType("View" as never).some(n => n.props.style?.maxWidth === 640 && n.props.style?.flexWrap === "wrap")).toBe(true);
+    expect(tree!.root.findAllByType("View" as never).some(n => n.props.style?.maxWidth === 640 && n.props.style?.width === "100%")).toBe(true);
   });
   it("引用用户原话；点击定位并高亮约 1.2 秒；不存在的引用不渲染", async () => {
     vi.useFakeTimers();

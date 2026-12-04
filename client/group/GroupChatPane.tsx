@@ -43,7 +43,9 @@ import { GroupInteractionCard } from "./GroupInteractionCard";
 import { GroupProposalCard } from "./GroupProposalCard";
 import { TransferProposalCard } from "../chat/stream/TransferProposalCard";
 import { groupRoomQueryKey } from "./data";
-import { DelegationPill, ReplyQuote, StopMainTurnButton } from "./MessageExtras";
+import { ReplyQuote, StopMainTurnButton } from "./MessageExtras";
+import { DelegationBatch, DelegationOverlayHost } from "./DelegationBatch";
+import type { DelegationEntry } from "./delegation-model";
 import { groupDraftKey, groupDrafts, useGroupDraft } from "./drafts";
 import { PermissionCard } from "../chat/Permission";
 import { Avatar } from "../Avatar";
@@ -228,6 +230,7 @@ function GroupChatPaneContent({
   const [togglingRelayPause, setTogglingRelayPause] = useState(false);
 
   const paneRef = useRef<View>(null);
+  const repositionDelegation = useRef<(() => void) | null>(null);
   const inputRef = useRef<NativeTextInput>(null);
   const attachRef = useRef<View>(null);
   const mountedRef = useRef(true);
@@ -741,6 +744,7 @@ function GroupChatPaneContent({
   };
 
   const handleMessageScroll = (event: NativeSyntheticEvent<NativeScrollEvent>) => {
+    repositionDelegation.current?.();
     const { contentOffset, contentSize, layoutMeasurement } = event.nativeEvent;
     if (userScrollGestureRef.current && contentOffset.y < scrollMetricsRef.current.offset) cancelBottomFollow();
     scrollMetricsRef.current = {
@@ -1089,6 +1093,7 @@ function GroupChatPaneContent({
               }
             : {})}
         >
+        <DelegationOverlayHost reposition={repositionDelegation}>
         <ScrollView
           ref={scrollRef as never}
           style={{ flex: 1 }}
@@ -1200,17 +1205,13 @@ function GroupChatPaneContent({
 
             if (message.kind === "thread_card") {
               if (messages[messageIndex - 1]?.kind === "thread_card") return null;
-              const batch: GroupThread[] = [];
+              const batch: DelegationEntry[] = [];
               for (let i = messageIndex; i < messages.length && messages[i]?.kind === "thread_card"; i++) {
-                const id = messages[i]?.threadId;
-                const thread = id ? threadsById.get(id) : undefined;
-                if (thread && !batch.some((item) => item.agentId === thread.agentId)) batch.push(thread);
+                const card = messages[i]!;
+                const thread = card.threadId ? threadsById.get(card.threadId) : undefined;
+                if (!thread || !batch.some((item) => item.thread?.agentId === thread.agentId)) batch.push({ key: card.id, createdAt: card.createdAt, thread });
               }
-              if (!batch.length) return null;
-              return <View key={message.id} style={{ maxWidth: 640, width: "100%", flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 8 }}>
-                <Text style={{ fontSize: ui(11), color: colors.foregroundMuted }}>{batch.length === 1 ? t("group.delegation.singleLabel") : t("group.delegation.batchLabel", { count: batch.length })}</Text>
-                {batch.map((thread) => <DelegationPill key={thread.agentId} colors={colors} thread={thread} bot={botsById.get(thread.targetBotId)} onOpenAgentSession={onOpenAgentSession} />)}
-              </View>;
+              return <DelegationBatch key={message.id} colors={colors} entries={batch} botsById={botsById} onOpenAgentSession={onOpenAgentSession} />;
             }
 
             if (alignment === "right") {
@@ -1352,6 +1353,7 @@ function GroupChatPaneContent({
         </ScrollView>
         {showRail ? <TurnProgressRail colors={colors} turns={turns} activeId={activeTurnId} onJump={jumpToTurn} /> : null}
         <ScrollToBottomButton colors={colors} visible={!nearBottom && messageCount > 0} hasUnreadDot={hasUnread} onPress={() => scrollToEndNow(true)} />
+        </DelegationOverlayHost>
         </View>
 
         {!readOnly ? <>

@@ -1,0 +1,129 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>方向 C · 成员卡片 — 委派批量展示（探索草稿）</title>
+  <link rel="stylesheet" href="assets/shared.css" />
+  <style>
+    .deleg { container-type: inline-size; }
+
+    .cg-head { display: flex; align-items: center; gap: 10px; min-height: 28px; padding: 0 2px 6px; font-size: 12px; }
+    .cg-head .hl { font-weight: 500; font-size: 13px; white-space: nowrap; }
+    .cg-head .meta { color: var(--fg-muted); white-space: nowrap; }
+    .cg-head .counts { display: flex; gap: 10px; margin-left: auto; white-space: nowrap; }
+    .cg-head .counts span { color: var(--t); }
+    .cg-head .counts span.st-finished, .cg-head .counts span.st-canceled { color: var(--fg-muted); }
+
+    .cg { display: grid; gap: 8px; grid-template-columns: repeat(var(--cols), minmax(0, 1fr)); }
+    .cg.one { grid-template-columns: minmax(0, 320px); }
+
+    .tile { position: relative; display: flex; flex-direction: column; min-width: 0; border-radius: 12px; border: 1px solid var(--border); background: var(--surface-1); }
+    .tile.attn { border-color: color-mix(in srgb, var(--c) 40%, transparent); background: color-mix(in srgb, var(--c) var(--tint), var(--surface-1)); }
+    .tile-main { display: flex; flex-direction: column; gap: 6px; padding: 10px 12px 6px; border-radius: 12px 12px 0 0; min-width: 0; }
+    .tile-main:hover { background: color-mix(in srgb, var(--fg) 4%, transparent); }
+    .tm-top { display: flex; align-items: center; gap: 8px; min-width: 0; }
+    .tm-who { display: flex; flex-direction: column; min-width: 0; flex: 1; line-height: 1.3; }
+    .tm-who .nm { font-size: 13px; font-weight: 500; }
+    .tm-who .from { font-size: 11px; color: var(--fg-muted); }
+    .tm-title { font-size: 12px; color: var(--fg-2); }
+    .tile.done .tm-title { color: var(--fg-muted); }
+    .act { font-size: 11px; font-weight: 500; color: var(--t); white-space: nowrap; display: inline-flex; align-items: center; gap: 3px; }
+
+    /* 每个委派一颗珠子：按时间排，点哪颗开哪条会话 */
+    .beads { display: flex; flex-wrap: wrap; align-items: center; gap: 2px; padding: 0 8px 8px 9px; min-width: 0; }
+    .bead { position: relative; width: 22px; height: 22px; display: inline-flex; align-items: center; justify-content: center; border-radius: 6px; }
+    .bead:hover { background: color-mix(in srgb, var(--fg) 7%, transparent); }
+    .bead > b { width: 14px; height: 14px; border-radius: 4px; display: inline-flex; align-items: center; justify-content: center; color: var(--c); background: color-mix(in srgb, var(--c) 18%, transparent); }
+    .bead.st-permission > b, .bead.st-error > b { background: var(--c); color: var(--surface-0); font-size: 10px; font-weight: 500; }
+    .bead.st-canceled > b { background: transparent; border: 1.5px solid var(--c); }
+    .bead.focus > b { box-shadow: 0 0 0 1.5px var(--surface-1), 0 0 0 3px color-mix(in srgb, var(--c) 70%, transparent); }
+    .bead .tip {
+      display: none; position: absolute; z-index: 10; bottom: calc(100% + 6px); left: -4px;
+      width: max-content; max-width: 240px; padding: 6px 9px; border-radius: 8px;
+      background: var(--surface-0); border: 1px solid var(--border-strong); box-shadow: var(--shadow-pop);
+      font-size: 11px; line-height: 1.45; color: var(--fg-2); text-align: left; white-space: normal;
+    }
+    .bead:hover .tip, .bead:focus-visible .tip { display: block; }
+    .beads .cnt { margin-left: auto; padding-right: 4px; font-size: 11px; color: var(--fg-muted); white-space: nowrap; }
+    .beads .more { height: 22px; padding: 0 6px; border-radius: 6px; font-size: 11px; color: var(--fg-muted); }
+    .beads .more:hover { background: var(--surface-2); color: var(--fg); }
+
+    @container (max-width: 520px) {
+      .cg { grid-template-columns: repeat(var(--cols2), minmax(0, 1fr)); }
+      .cg-head .meta { display: none; }
+    }
+    @container (max-width: 380px) {
+      .cg, .cg.one { grid-template-columns: minmax(0, 1fr); }
+      .cg-head .counts span.st-finished, .cg-head .counts span.st-canceled { display: none; }
+    }
+  </style>
+</head>
+<body>
+  <script src="assets/data.js"></script>
+  <script>
+    const { BOTS, ST, ICON, esc, clock, isAttention, byRank, headline, countParts, marker, avatar, stText, aria } = DB;
+    const moreOpen = new Set();
+    const MAX_BEADS = 9;
+
+    function bead(x, focus) {
+      const inner = x.status === "finished" ? ICON.check
+        : x.status === "running" ? marker("running", 12).replace('class="mk st-running"', 'class="mk"')
+        : x.status === "permission" ? "!" : x.status === "error" ? "×" : "";
+      return `<button class="bead st-${x.status}${focus ? " focus" : ""}" data-open="${x.id}" aria-label="${esc(aria(x))}">
+        <b>${inner}</b><span class="tip" aria-hidden="true">${clock(x.createdAt)} · ${ST[x.status].label}<br>${esc(x.title)}</span></button>`;
+    }
+
+    function render(host, threads, { key }) {
+      // 按执行成员聚合
+      const groups = new Map();
+      [...threads].sort((a, b) => a.createdAt - b.createdAt).forEach((x) => {
+        if (!groups.has(x.targetBotId)) groups.set(x.targetBotId, []);
+        groups.get(x.targetBotId).push(x);
+      });
+      const members = [...groups.entries()].map(([bot, list]) => {
+        const focus = [...list].sort((a, b) => ST[a.status].rank - ST[b.status].rank || b.createdAt - a.createdAt)[0];
+        return { bot, list, focus, first: list[0].createdAt };
+      });
+      // 要你处理的成员排最前，然后是在跑的，已完成的沉底
+      members.sort((a, b) => ST[a.focus.status].rank - ST[b.focus.status].rank || a.first - b.first);
+      const m = members.length;
+      const cols = m === 1 ? 1 : m === 2 ? 2 : m === 3 ? 3 : m === 4 ? 2 : 3;
+
+      const tiles = members.map(({ bot, list, focus }) => {
+        const s = focus.status;
+        const attn = isAttention(s);
+        const from = [...new Set(list.map((x) => x.requesterBotId))];
+        const fromText = `来自 ${BOTS[from[0]].name}${from.length > 1 ? ` 等 ${from.length} 人` : ""}`;
+        const tail = attn ? `<span class="act st-${s}">${s === "permission" ? "去审批" : "查看原因"}${ICON.ext}</span>` : stText(s);
+        const showAll = moreOpen.has(key + bot);
+        // 异常珠子永远保留在可见范围内
+        let visible = list;
+        if (!showAll && list.length > MAX_BEADS) {
+          const must = list.filter((x) => x.status !== "finished");
+          const rest = list.filter((x) => x.status === "finished").slice(-(MAX_BEADS - must.length));
+          visible = list.filter((x) => must.includes(x) || rest.includes(x));
+        }
+        const hidden = list.length - visible.length;
+        return `<div class="tile st-${s}${attn ? " attn" : ""}${s === "finished" || s === "canceled" ? " done" : ""}">
+          <button class="tile-main" data-open="${focus.id}" aria-label="${esc(aria(focus))}">
+            <span class="tm-top">${avatar(bot, 24)}<span class="tm-who"><span class="nm ellipsis">${BOTS[bot].name}</span><span class="from ellipsis">${fromText}</span></span>${tail}</span>
+            <span class="tm-title ellipsis">${esc(focus.title)}</span>
+          </button>
+          <div class="beads">${visible.map((x) => bead(x, list.length > 1 && x === focus)).join("")}
+            ${hidden ? `<button class="more" data-more="${bot}">+${hidden}</button>` : ""}
+            <span class="cnt">${list.length > 1 ? `${list.length} 个任务` : clock(focus.createdAt)}</span>
+          </div>
+        </div>`;
+      });
+
+      const parts = countParts(threads).map((p) => `<span class="st-${p.s}">${p.text}</span>`).join("");
+      host.innerHTML = `${threads.length > 1 ? `<div class="cg-head"><span class="hl">${headline(threads)}</span><span class="meta">${m} 人</span><span class="counts">${parts}</span></div>` : ""}
+        <div class="cg${m === 1 ? " one" : ""}" style="--cols:${cols};--cols2:${Math.min(cols, 2)}">${tiles.join("")}</div>`;
+      host.querySelectorAll("[data-more]").forEach((b) => b.addEventListener("click", () => { moreOpen.add(key + b.dataset.more); render(host, threads, { key }); }));
+    }
+
+    DB.boot({ name: "方向 C · 成员卡片", sub: "按执行人聚合，一人一张卡，一个委派一颗珠子", render });
+  </script>
+</body>
+</html>

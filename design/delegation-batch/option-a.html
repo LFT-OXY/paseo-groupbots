@@ -1,0 +1,141 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>方向 A · 汇总条 + 活跃项 — 委派批量展示（探索草稿）</title>
+  <link rel="stylesheet" href="assets/shared.css" />
+  <style>
+    .deleg { container-type: inline-size; }
+
+    /* 一张卡：汇总头 + 等宽行，左缘与气泡对齐 */
+    .ra { border: 1px solid var(--border); border-radius: 12px; background: var(--surface-1); overflow: hidden; }
+    .ra.single { display: inline-block; max-width: 100%; vertical-align: top; }
+
+    .ra-head { display: flex; align-items: center; gap: 12px; width: 100%; min-height: 40px; padding: 8px 12px; }
+    button.ra-head:hover { background: var(--surface-2); }
+    .ra-hl { font-size: 13px; font-weight: 500; white-space: nowrap; }
+    .ra-track { flex: 1 1 auto; min-width: 48px; max-width: 168px; height: 6px; display: flex; gap: 2px; }
+    .ra-track i { flex: 1; border-radius: 2px; background: var(--c); }
+    .ra-track i.st-finished { opacity: .55; }
+    .ra-track i.st-canceled { opacity: .5; }
+    .ra-counts { display: flex; gap: 10px; font-size: 12px; white-space: nowrap; min-width: 0; }
+    .ra-counts span { color: var(--t); }
+    .ra-counts span.st-finished, .ra-counts span.st-canceled { color: var(--fg-muted); }
+    .ra-stack { display: flex; margin-left: auto; padding-left: 6px; }
+    .ra-stack .av, .ra-stack .more { box-shadow: 0 0 0 2px var(--surface-1); margin-left: -3px; }
+    button.ra-head:hover .ra-stack .av, button.ra-head:hover .ra-stack .more { box-shadow: 0 0 0 2px var(--surface-2); }
+    .ra-stack .more { display: inline-flex; align-items: center; justify-content: center; height: 20px; min-width: 20px; padding: 0 5px; border-radius: 10px; font-size: 10px; background: var(--surface-3); color: var(--fg-2); }
+    .ra-chev { color: var(--fg-muted); transition: transform 160ms ease-out; }
+    [aria-expanded="true"] > .ra-chev { transform: rotate(180deg); }
+
+    /* 等宽行：固定列宽让成员名、标题、状态三列纵向对齐 */
+    .ra-row {
+      display: grid; align-items: center; column-gap: 8px; width: 100%;
+      grid-template-columns: 14px 20px minmax(0, 92px) minmax(0, 1fr) auto 12px;
+      height: 36px; padding: 0 12px; border-top: 1px solid var(--border);
+      font-size: 12px;
+    }
+    .ra.timed .ra-row { grid-template-columns: 34px 14px 20px minmax(0, 92px) minmax(0, 1fr) auto 12px; }
+    .ra-row:hover { background: var(--surface-2); }
+    .ra-row .nm { color: var(--fg); }
+    .ra-row .tt { color: var(--fg-2); }
+    .ra-row .tm { font-size: 11px; color: var(--fg-muted); }
+    .ra-row .ex { color: var(--fg-muted); }
+    .ra-row.attn { background: color-mix(in srgb, var(--c) var(--tint), transparent); }
+    .ra-row.attn:hover { background: color-mix(in srgb, var(--c) calc(var(--tint) + 6%), transparent); }
+    .ra-row .act { font-size: 11px; font-weight: 500; color: var(--t); white-space: nowrap; }
+    .ra.single .ra-row { grid-template-columns: 14px 20px auto minmax(0, 300px) auto 12px; border: 0; }
+
+    .ra-foot { display: flex; align-items: center; gap: 6px; width: 100%; height: 32px; padding: 0 12px; border-top: 1px solid var(--border); font-size: 12px; color: var(--fg-muted); }
+    .ra-foot:hover { background: var(--surface-2); color: var(--fg-2); }
+    .ra-foot .ra-chev { margin-left: 2px; }
+    .ra-note { padding: 0 12px 10px; font-size: 12px; color: var(--fg-muted); }
+
+    /* 窄容器：收起进度轨和头像堆，保住计数和行 */
+    @container (max-width: 460px) {
+      .ra-track { display: none; }
+      .ra-row, .ra.timed .ra-row { grid-template-columns: 14px 20px minmax(0, 64px) minmax(0, 1fr) auto; }
+      .ra-row .ex, .ra-row .tm { display: none; }
+      .ra.single .ra-row { grid-template-columns: 14px 20px auto minmax(0, 1fr) auto; }
+    }
+    @container (max-width: 360px) {
+      .ra-stack { display: none; }
+      .ra-counts span.st-finished, .ra-counts span.st-canceled { display: none; }
+    }
+  </style>
+</head>
+<body>
+  <script src="assets/data.js"></script>
+  <script>
+    const { BOTS, ST, ICON, esc, clock, isActive, isAttention, byRank, headline, countParts, marker, avatar, stText, aria } = DB;
+    const expanded = new Map();
+
+    function row(x, { timed }) {
+      const attn = isAttention(x.status);
+      const tail = attn
+        ? `<span class="act st-${x.status}">${x.status === "permission" ? "去审批" : "查看原因"}</span>`
+        : stText(x.status);
+      return `<button class="ra-row st-${x.status}${attn ? " attn" : ""}" data-open="${x.id}" aria-label="${esc(aria(x))}" title="由 ${BOTS[x.requesterBotId].name} 派发 · ${clock(x.createdAt)} 开始 · ${x.stepCount} 步">
+        ${timed ? `<span class="tm">${clock(x.createdAt)}</span>` : ""}
+        ${marker(x.status)}${avatar(x.targetBotId)}
+        <span class="nm ellipsis">${BOTS[x.targetBotId].name}</span>
+        <span class="tt ellipsis">${esc(x.title)}</span>
+        ${tail}<span class="ex">${ICON.ext}</span>
+      </button>`;
+    }
+
+    function render(host, threads, { key, opts }) {
+      if (!expanded.has(key)) expanded.set(key, opts.expand === "1");
+      const open = expanded.get(key);
+      const n = threads.length;
+
+      // 1 个：沿用 v6.2 单行胶囊的信息量，只是装进同一套行结构
+      if (n === 1) {
+        host.innerHTML = `<div class="ra single">${row(threads[0], {})}</div>`;
+        return;
+      }
+      // 2～3 个：小标题 + 全部行，不折叠
+      if (n <= 3) {
+        const parts = countParts(threads).map((p) => `<span class="st-${p.s}">${p.text}</span>`).join("");
+        host.innerHTML = `<div class="ra"><div class="ra-head"><span class="ra-hl">${headline(threads)}</span><span class="ra-counts">${parts}</span></div>
+          ${[...threads].sort(byRank).map((x) => row(x, {})).join("")}</div>`;
+        return;
+      }
+
+      // 4 个以上：汇总条 + 只列进行中/待审批/失败，已完成折成一行
+      const chrono = [...threads].sort((a, b) => a.createdAt - b.createdAt);
+      const active = threads.filter((x) => isActive(x.status)).sort(byRank);
+      const settled = n - active.length;
+      const people = [...new Set(chrono.map((x) => x.targetBotId))];
+      const stack = people.slice(0, 4).map((k) => avatar(k)).join("") + (people.length > 4 ? `<span class="more">+${people.length - 4}</span>` : "");
+      const parts = countParts(threads, { short: true }).map((p) => `<span class="st-${p.s}">${p.text}</span>`).join("");
+      const track = chrono.map((x) => `<i class="st-${x.status}"></i>`).join("");
+      const list = open ? chrono : active;
+      const foot = open
+        ? `收起已结束的 ${settled} 项`
+        : settled ? `+${settled} 已结束 · 展开全部 ${n} 项` : `展开全部 ${n} 项`;
+
+      host.innerHTML = `<div class="ra${open ? " timed" : ""}">
+        <button class="ra-head" data-toggle aria-expanded="${open}" aria-label="${headline(threads)}，${countParts(threads).map((p) => p.text).join("，")}。${open ? "收起" : "展开"}明细">
+          <span class="ra-hl">${headline(threads)}</span>
+          <span class="ra-track" aria-hidden="true">${track}</span>
+          <span class="ra-counts">${parts}</span>
+          <span class="ra-stack" aria-hidden="true">${stack}</span>
+          <span class="ra-chev">${ICON.chev}</span>
+        </button>
+        <div class="ra-list">${list.map((x) => row(x, { timed: open })).join("")}</div>
+        ${settled || open ? `<button class="ra-foot" data-toggle aria-expanded="${open}">${foot}<span class="ra-chev">${ICON.chev}</span></button>` : ""}
+      </div>`;
+      host.querySelectorAll("[data-toggle]").forEach((b) =>
+        b.addEventListener("click", () => {
+          expanded.set(key, !open);
+          render(host, threads, { key, opts });
+        })
+      );
+    }
+
+    DB.boot({ name: "方向 A · 汇总条 + 活跃项", sub: "一行看总数，只摊开还在跑和要你处理的", render });
+  </script>
+</body>
+</html>
