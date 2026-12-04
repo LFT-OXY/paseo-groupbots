@@ -22,9 +22,13 @@ import { forkChatWithModel, setChatModel } from "./session-model";
 import { roomProposalIds } from "./proposals";
 import { transferDecision } from "./transfer";
 
+type TimelinePage = Awaited<ReturnType<ReturnType<ReturnType<BotsHost["requirePaseo"]>["agents"]["ref"]>["timeline"]["refetch"]>>;
+
 const now = () => new Date().toISOString();
 const INITIAL_MESSAGE_LABEL = "paseo-bots.room-initial-message";
 const ATTACHMENT_FALLBACK_TEXT = "See the attached files.";
+const COMPLETION_MAX_AGE_MS = 10 * 60_000;
+const COMPLETION_MAX_ATTEMPTS = 20;
 function inferLegacyJobKind(prompt: string, jobId: string): "user" | "auto_relay" {
   const prefix = `群任务标识：${jobId}\n\n`;
   const body = prompt.startsWith(prefix) ? prompt.slice(prefix.length) : prompt;
@@ -53,6 +57,7 @@ const JobSchema = z.object({
 }));
 const CompletionSchema = z.object({
   id: z.string(), agentId: z.string(), turnId: z.string().nullable(),
+  createdAt: z.string().optional(), attempts: z.number().int().nonnegative().default(0),
   outcome: z.discriminatedUnion("kind", [
     z.object({ kind: z.literal("completed") }),
     z.object({ kind: z.literal("failed"), error: z.object({ message: z.string() }) }),
@@ -155,10 +160,38 @@ function agentProvider(agent: { provider?: string | null; runtimeInfo?: { provid
 function summary(snapshot: GroupRoomSnapshot) {
   return [snapshot.room.rollingSummary, mainText(snapshot)].filter(Boolean).join("\n\n").slice(-16_000);
 }
-function resetChain(snapshot: GroupRoomSnapshot) {
+function resetChain(snapshot: GroupRoomSnapshot, preserveDelegations = false) {
+  const state = runtime(snapshot);
+  const previousChainId = snapshot.room.relayChain?.chainId;
+  const activeBatches = state.activeBatches;
   snapshot.room.relayChain = { chainId: randomUUID(), depth: 0, capped: false, cappedAt: null };
   snapshot.room.autoRelayPaused = false;
-  runtime(snapshot).activeBatches = {};
+  state.activeBatches = {};
+  if (preserveDelegations && previousChainId) {
+    const chainId = snapshot.room.relayChain.chainId;
+    // 整批迁移（含已完成或取消的同批成员），保留结算标记，避免漏项和重复回流。
+    for (const thread of snapshot.threads) {
+      if (state.threadChains[thread.id] !== previousChainId) continue;
+      state.threadChains[thread.id] = chainId;
+      // 旧链预占不属于新链额度，失败时不能扣减新链的 depth。
+      state.threadReservations[thread.id] = false;
+    }
+    for (const [key, batchId] of Object.entries(activeBatches)) {
+      if (key.startsWith(`${previousChainId}:`)) state.activeBatches[`${chainId}:${key.slice(previousChainId.length + 1)}`] = batchId;
+    }
+    for (const [key, dispatched] of Object.entries(state.dispatchedBatches)) {
+      if (!key.startsWith(`${previousChainId}:`)) continue;
+      state.dispatchedBatches[`${chainId}:${key.slice(previousChainId.length + 1)}`] = dispatched;
+      delete state.dispatchedBatches[key];
+    }
+    for (const continuation of state.parentContinuations) {
+      if (!continuation.sent && !continuation.canceled && continuation.chainId === previousChainId) continuation.chainId = chainId;
+    }
+    for (const job of state.jobs) {
+      if (!job.sent && !job.canceled && job.kind === "auto_relay" && job.chainId === previousChainId) job.chainId = chainId;
+    }
+    // 不迁移 batchRounds：迁移后首次追加委派仍须消耗新链额度。
+  }
   if (snapshot.room.needsYouReason === "loop_cap") {
     snapshot.room.needsYou = false;
     snapshot.room.needsYouReason = null;
@@ -203,6 +236,9 @@ export class GroupOrchestrator {
   private recoverySequence = 0;
   private stopped = false;
   private refreshing: Promise<void> | null = null;
+  private readonly supplements = new Map<string, { delegations: groups.GroupDelegation[]; permissionBotIds: string[] }>();
+  private readonly supplementReads = new Map<string, Promise<void>>();
+  private readonly roomRefreshes = new Map<string, { promise: Promise<void>; rerun: boolean }>();
 
   constructor(
     readonly host: BotsHost,
@@ -283,13 +319,65 @@ export class GroupOrchestrator {
   }
 
   async list(input: RpcInput<typeof groups.groupListRpc>) { return { rooms: await this.store.list(input.includeArchived) }; }
+  private requestRoomRefresh(roomId: string): Promise<void> {
+    if (this.stopped || this.deletedRooms.has(roomId) || this.deletingRoomIds.has(roomId)) return Promise.resolve();
+    const active = this.roomRefreshes.get(roomId);
+    if (active) { active.rerun = true; return active.promise; }
+    const entry = { promise: Promise.resolve(), rerun: false };
+    entry.promise = Promise.resolve().then(async () => {
+      do {
+        entry.rerun = false;
+        try { await this.refreshRoom(roomId); }
+        catch (error) { console.error("协作群状态恢复失败", roomId, error); }
+      } while (entry.rerun && !this.stopped && !this.deletedRooms.has(roomId) && !this.deletingRoomIds.has(roomId));
+    }).finally(() => {
+      this.roomRefreshes.delete(roomId);
+      this.tasks.delete(entry.promise);
+    });
+    this.roomRefreshes.set(roomId, entry);
+    this.tasks.add(entry.promise);
+    return entry.promise;
+  }
+
   async get(input: RpcInput<typeof groups.groupGetRpc>) {
-    if (await this.store.get(input.roomId)) await this.refreshRoom(input.roomId);
-    const snapshot = await this.store.get(input.roomId);
-    if (!snapshot) return { snapshot: null };
-    const delegations = await this.listMemberDelegations(snapshot);
-    const permissionBotIds = await this.collectPermissionBotIds(snapshot, delegations);
-    return { snapshot: { ...snapshot, delegations, permissionBotIds } };
+    const initial = await this.store.get(input.roomId);
+    if (!initial) return { snapshot: null };
+    const refresh = this.requestRoomRefresh(input.roomId);
+    // 补充查询独立于重恢复，持续超时时仍可更新审批信息；失败不覆盖最近成功结果。
+    let supplement = this.supplementReads.get(input.roomId);
+    if (!supplement) {
+      supplement = (async () => {
+        const delegations = await this.listMemberDelegations(initial);
+        const permissionBotIds = await this.collectPermissionBotIds(initial, delegations);
+        if (!this.deletedRooms.has(input.roomId) && !this.deletingRoomIds.has(input.roomId)) {
+          this.supplements.set(input.roomId, { delegations, permissionBotIds });
+        }
+      })().catch(error => console.error("协作群快照补充失败", input.roomId, error))
+        .finally(() => this.supplementReads.delete(input.roomId));
+      this.supplementReads.set(input.roomId, supplement);
+    }
+    const fallback = () => ({ snapshot: { ...initial, ...(this.supplements.get(input.roomId) ?? { delegations: [], permissionBotIds: [] }) } });
+    const read = (async () => {
+      await Promise.all([refresh, supplement]);
+      const snapshot = await this.store.get(input.roomId);
+      if (!snapshot) return { snapshot: null };
+      const cached = this.supplements.get(input.roomId) ?? { delegations: [], permissionBotIds: [] };
+      const permissionBotIds = await this.collectPermissionBotIds(snapshot, cached.delegations);
+      const result = { ...cached, permissionBotIds };
+      this.supplements.set(input.roomId, result);
+      return { snapshot: { ...snapshot, ...result } };
+    })().catch(error => {
+      console.error("协作群快照读取失败", input.roomId, error);
+      return fallback();
+    });
+    this.tasks.add(read);
+    void read.finally(() => this.tasks.delete(read));
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      return await Promise.race([read, new Promise<Awaited<typeof read>>(resolve => {
+        timer = setTimeout(() => resolve(fallback()), 800);
+      })]);
+    } finally { clearTimeout(timer); }
   }
 
   private async archiveAgent(agentId: string, reason = "协作群已永久删除。"): Promise<void> {
@@ -351,6 +439,7 @@ export class GroupOrchestrator {
       }
       await this.store.delete(roomId);
       this.deletedRooms.add(roomId);
+      this.supplements.delete(roomId);
       this.deletingRoomIds.delete(roomId);
       this.roomTasks.delete(roomId);
       for (const [key] of locks) this.locks.delete(key);
@@ -403,7 +492,9 @@ export class GroupOrchestrator {
           if (parsed.success) byId.set(agent.id, parsed.data);
         }
       } catch {
-        // 单成员委派查询失败不影响其他成员及主群打开。
+        for (const delegation of this.supplements.get(snapshot.room.id)?.delegations ?? []) {
+          if (delegation.requesterBotId === member.botId) byId.set(delegation.agentId, delegation);
+        }
       }
     }));
     return [...byId.values()].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
@@ -430,7 +521,7 @@ export class GroupOrchestrator {
             botIds.add(botId);
           }
         } catch {
-          // 忽略单成员权限查询失败。
+          if (this.supplements.get(snapshot.room.id)?.permissionBotIds.includes(botId)) botIds.add(botId);
         }
       }));
     }
@@ -450,7 +541,9 @@ export class GroupOrchestrator {
           if (threadBot) botIds.add(threadBot);
         }
       } catch {
-        // 忽略交互归属查询失败。
+        for (const botId of this.supplements.get(snapshot.room.id)?.permissionBotIds ?? []) {
+          if (memberBotIds.has(botId)) botIds.add(botId);
+        }
       }
     }
 
@@ -638,7 +731,7 @@ export class GroupOrchestrator {
         const bot = bots.find(b => b.id === id);
         if (!bot || bot.archived || this.host.isRemoteHost(bot.hostId)) throw new Error("目标成员不可用。");
       }
-      resetChain(s);
+      resetChain(s, true);
       const messageAttachments = wireToComposerAttachments(input.images, input.attachments);
       const userMsg = this.store.append(s, {
         kind: "user",
@@ -656,6 +749,7 @@ export class GroupOrchestrator {
         }
         this.enqueue(s, id, undefined, { images: input.images, attachments: input.attachments }, bots, botGroups, "user", userMsg.id);
       }
+      this.settlePendingBatches(s, bots, botGroups);
       return { dispatchedBotIds, awakenedBotIds };
     }));
     this.launch(() => this.flush(input.roomId));
@@ -1103,7 +1197,7 @@ export class GroupOrchestrator {
               this.threadCard(s, p);
             }
             if (!found || found.sent || found.canceled) return false;
-            if (!p || p.status === "canceled" || s.room.archivedAt || s.room.relayChain?.chainId !== cont.chainId || s.room.relayChain?.capped) {
+            if (!p || p.status === "canceled" || s.room.archivedAt || s.room.relayChain?.chainId !== found.chainId || s.room.relayChain?.capped) {
               found.canceled = true;
               return false;
             }
@@ -1111,7 +1205,7 @@ export class GroupOrchestrator {
             found.canceled = true;
             const visibleThreads = fallbackMember ? s.threads.filter(t =>
               t.parentThreadId === p.id && (t.batchId ?? `legacy:${t.id}`) === cont.batchId
-              && state.threadChains[t.id] === cont.chainId
+              && state.threadChains[t.id] === found.chainId
               && (s.messages.find(m => m.id === t.sourceMessageId)?.seq ?? 0) > fallbackMember.visibleFromSeq,
             ) : [];
             if (fallbackMember && visibleThreads.length) {
@@ -1138,7 +1232,7 @@ export class GroupOrchestrator {
           const latestParent = latestSnap.threads.find(t => t.id === cont.parentThreadId);
           const parentMember = latestParent ? latestSnap.room.members.find(m => m.botId === latestParent.targetBotId) : null;
           if (!latestParent || !parentMember || latestParent.status === "canceled" || latestSnap.room.archivedAt
-            || latestSnap.room.relayChain?.chainId !== cont.chainId || latestSnap.room.relayChain?.capped) {
+            || latestSnap.room.relayChain?.chainId !== latestCont.chainId || latestSnap.room.relayChain?.capped) {
             await this.store.mutate(roomId, s => {
               const state = runtime(s);
               const found = state.parentContinuations.find(c => c.id === cont.id);
@@ -1204,7 +1298,7 @@ export class GroupOrchestrator {
         if (outcome === "stop") return;
         if (outcome === "break") break;
       }
-    })));
+    }).catch(error => { console.error("协作群父线程待发任务失败，保留发件记录", roomId, parentThreadId, error); })));
 
     const latest = await this.snapshot(roomId);
     await Promise.all(latest.room.members.map(member => this.exclusive(`main:${roomId}:${member.botId}`, async () => {
@@ -1326,7 +1420,7 @@ export class GroupOrchestrator {
         if (outcome === "stop") return;
         if (outcome === "break") break;
       }
-    })));
+    }).catch(error => { console.error("协作群成员待发任务失败，保留发件记录", roomId, member.botId, error); })));
     });
   }
 
@@ -1417,6 +1511,7 @@ export class GroupOrchestrator {
         }
 
         const batchKey = `${chainId}:${batchId}`;
+        consumeDepth ||= state.batchRounds[batchKey] === undefined;
         if (consumeDepth) {
           if (s.room.relayChain!.depth >= cap) {
             s.room.relayChain!.capped = true; s.room.relayChain!.cappedAt = now();
@@ -1711,6 +1806,7 @@ export class GroupOrchestrator {
     if (parsed.botId && !initial.room.members.some(m => m.botId === parsed.botId)) throw new Error("成员不在本群。");
     const stoppedBotIds: string[] = [];
     const stoppedMessageIds: string[] = [];
+    const completed: { event: Parameters<GroupOrchestrator["finished"]>[0]; page: TimelinePage }[] = [];
     await Promise.all(initial.room.members.filter(m => !parsed.botId || m.botId === parsed.botId).map(member =>
       this.exclusive(`main:${parsed.roomId}:${member.botId}`, async () => {
         const current = await this.snapshot(parsed.roomId);
@@ -1729,6 +1825,37 @@ export class GroupOrchestrator {
             this.checkAgent(agent.labels, parsed.roomId, member.botId, "main");
             const busy = agent.status === "running" || agent.status === "initializing" || !!agent.activeTurn || !!agent.pendingPermissions?.length;
             if (!ids.size && !busy) return;
+            if (!busy && sentTarget) {
+              try {
+                const prompts = new Map(runtime(current).jobs.filter(j => ids.has(j.id) && j.sent && !j.canceled).map(j => [j.prompt, j.id]));
+                const matchedIds = new Set<string>();
+                const completedTurns: typeof completed = [];
+                let page = await ref.timeline.refetch({ direction: "tail", projection: "projected", limit: 20, wholeTurns: true });
+                const seen = new Set<string>();
+                for (;;) {
+                  if (page.error) throw new Error("无法读取已完成响应。");
+                  const turns = new Set(page.entries.flatMap(e => e.turnId ? [e.turnId] : []));
+                  for (const turnId of turns) {
+                    const entries = page.entries.filter(e => e.turnId === turnId);
+                    if (!entries.some(e => e.item.type === "assistant_message") || entries.some(e => e.item.type === "error")) continue;
+                    const matched = entries.flatMap(e => e.item.type === "user_message" && prompts.has(e.item.text) ? [prompts.get(e.item.text)!] : []);
+                    if (!matched.length) continue;
+                    for (const id of matched) matchedIds.add(id);
+                    completedTurns.push({ event: { agent: { id: agentId } as PluginHookEvents["agent.turn.after"]["agent"], turnId, outcome: { kind: "completed" } }, page });
+                  }
+                  if (!page.hasOlder || [...prompts.values()].every(id => matchedIds.has(id))) break;
+                  const cursor = page.startCursor; const key = JSON.stringify(cursor);
+                  if (!cursor || seen.has(key)) throw new Error("群响应分页游标无效。");
+                  seen.add(key);
+                  page = await ref.timeline.refetch({ direction: "before", cursor, projection: "projected", limit: 20, wholeTurns: true });
+                }
+                for (const id of matchedIds) ids.delete(id);
+                completed.push(...completedTurns);
+              } catch {
+                // 时间线不可读时继续沿用原中止语义。
+              }
+              if (!ids.size) return;
+            }
             if (busy) {
               const hadPermissions = !!agent.pendingPermissions?.length;
               for (const permission of agent.pendingPermissions ?? []) {
@@ -1750,6 +1877,14 @@ export class GroupOrchestrator {
         stoppedBotIds.push(member.botId);
       }),
     ));
+    // finished 会获取同一把主线锁，必须在上面的锁释放后结算。
+    for (const { event, page } of completed) {
+      try { await this.finished(event, page); }
+      catch (error) {
+        // 已确认完成的消息保留待结算，finished 已登记恢复记录，不能改写为中止。
+        console.error("协作群终止时完成结算失败，等待重试", parsed.roomId, event.turnId, error);
+      }
+    }
     await this.refreshPermissions(parsed.roomId).catch(() => undefined);
     this.launch(() => this.flush(parsed.roomId));
     return { ok: true as const, stoppedBotIds, stoppedMessageIds, snapshot: await this.snapshot(parsed.roomId) };
@@ -1819,7 +1954,7 @@ export class GroupOrchestrator {
     }
   }
 
-  async finished(event: Pick<PluginHookEvents["agent.turn.after"], "agent" | "turnId" | "outcome">) {
+  async finished(event: Pick<PluginHookEvents["agent.turn.after"], "agent" | "turnId" | "outcome">, confirmedPage?: TimelinePage) {
     const chat = await this.host.chatOf(event.agent.id);
     const roomId = chat?.labels[groups.ROOM_ID_LABEL];
     if (!chat || !roomId || !await this.store.get(roomId)) return;
@@ -1832,13 +1967,20 @@ export class GroupOrchestrator {
     const open = await this.store.mutate(roomId, s => {
       if (s.room.archivedAt) return false;
       const state = runtime(s);
-      if (!state.completions.some(c => c.id === completionId)) state.completions.push({ id: completionId, agentId: event.agent.id, turnId: event.turnId, outcome: event.outcome });
+      if (chat.labels[groups.ROOM_ROLE_LABEL] === "thread") {
+        const thread = s.threads.find(t => t.id === threadId && t.agentId === event.agent.id && t.targetBotId === chat.botId);
+        if (!thread || thread.endedAt) {
+          state.completions = state.completions.filter(c => c.id !== completionId);
+          return false;
+        }
+      }
+      if (!state.completions.some(c => c.id === completionId)) state.completions.push({ id: completionId, agentId: event.agent.id, turnId: event.turnId, outcome: event.outcome, createdAt: now(), attempts: 0 });
       return true;
     });
     if (!open) return;
     await this.exclusive(key, async () => {
       const ref = this.host.requirePaseo().agents.ref(event.agent.id);
-      let page = await ref.timeline.refetch({ direction: "tail", projection: "projected", limit: 1, wholeTurns: true });
+      let page = confirmedPage ?? await ref.timeline.refetch({ direction: "tail", projection: "projected", limit: 1, wholeTurns: true });
       let entries = page.entries;
       const seen = new Set<string>();
       while (event.turnId && !entries.some(e => e.turnId === event.turnId) && page.hasOlder) {
@@ -1955,7 +2097,10 @@ export class GroupOrchestrator {
       if (pendingProposalIds !== null) current.pendingProposalIds = pendingProposalIds;
       current.pendingTransferProposals = current.pendingTransferProposals.filter(card => !decided.has(card.proposalId));
       for (const thread of current.threads) {
-        if (!thread.endedAt && (thread.status === "running" || thread.status === "permission")) { thread.status = permissions.has(thread.agentId) ? "permission" : "running"; this.threadCard(current, thread); }
+        if (!thread.endedAt && (thread.status === "running" || thread.status === "permission")) {
+          const status = permissions.has(thread.agentId) ? "permission" : "running";
+          if (thread.status !== status) { thread.status = status; this.threadCard(current, thread); }
+        }
       }
       const reason = permissions.size ? "permission" : pendingInteractionIds.length || current.pendingProposalIds.length || current.pendingTransferProposals.length ? "decision" : current.room.relayChain?.capped ? "loop_cap" : null;
       current.room.needsYou = reason !== null;
@@ -2072,15 +2217,41 @@ export class GroupOrchestrator {
     await this.flush(roomId);
     const queued = await this.snapshot(roomId);
     for (const thread of queued.threads) {
-      await this.exclusive(`thread:${roomId}:${thread.id}`, () => this.dispatchThread(roomId, thread.id));
+      try { await this.exclusive(`thread:${roomId}:${thread.id}`, () => this.dispatchThread(roomId, thread.id)); }
+      catch (error) { console.error("协作群线程派发恢复失败", roomId, thread.id, error); }
     }
-    for (const completion of runtime(queued).completions) {
-      await this.finished({ agent: { id: completion.agentId } as PluginHookEvents["agent.turn.after"]["agent"], turnId: completion.turnId, outcome: completion.outcome });
+    // 无归属记录仍受上限约束；活动线程保留唯一终态依据，重放时仍须匹配当前代次输入。
+    const completions = runtime(queued).completions.length ? await this.store.mutate(roomId, current => {
+      const state = runtime(current);
+      state.completions = state.completions.filter(completion => {
+        completion.createdAt ??= now();
+        const createdAt = Date.parse(completion.createdAt);
+        const activeThread = current.threads.some(t => t.agentId === completion.agentId && !t.endedAt);
+        if (!activeThread && (completion.attempts >= COMPLETION_MAX_ATTEMPTS || !Number.isFinite(createdAt) || Date.now() - createdAt >= COMPLETION_MAX_AGE_MS)) {
+          console.error("协作群完成记录超过恢复上限，已清除", roomId, completion.id, completion.attempts);
+          return false;
+        }
+        completion.attempts++;
+        return true;
+      });
+      return [...state.completions];
+    }) : [];
+    for (const completion of completions) {
+      try { await this.finished({ agent: { id: completion.agentId } as PluginHookEvents["agent.turn.after"]["agent"], turnId: completion.turnId, outcome: completion.outcome }); }
+      catch (error) {
+        if (completion.attempts <= 1 || completion.attempts % COMPLETION_MAX_ATTEMPTS === 0) {
+          console.error("协作群完成记录恢复失败", roomId, completion.id, error);
+        }
+      }
     }
     const s = await this.snapshot(roomId);
     const ids = [...new Set([...s.room.members.filter(m => s.messages.some(message => message.pending && message.senderBotId === m.botId)).flatMap(m => m.agentId ? [m.agentId] : []), ...s.threads.filter(t => !t.endedAt).map(t => t.agentId)])];
-    for (const id of ids) await this.recoverAgent(roomId, id, orphanCandidates);
+    for (const id of ids) {
+      try { await this.recoverAgent(roomId, id, orphanCandidates); }
+      catch (error) { console.error("协作群 Agent 恢复失败", roomId, id, error); }
+    }
     await this.store.mutate(roomId, current => {
+      if (!current.messages.some(m => orphanCandidates.has(m.id) && m.pending)) return;
       const jobs = runtime(current).jobs;
       const missing = new Set(current.messages.filter(m => orphanCandidates.has(m.id) && m.pending &&
         !current.room.members.find(member => member.botId === m.senderBotId)?.agentId && !jobs.some(j => j.botId === m.senderBotId && !j.canceled)).map(m => m.id));
@@ -2092,7 +2263,13 @@ export class GroupOrchestrator {
 
   refresh(): Promise<void> {
     if (this.stopped || !this.host.paseo) return Promise.resolve();
-    this.refreshing ??= (async () => { for (const room of await this.store.list(true)) { if (this.stopped) break; if (!this.deletedRooms.has(room.id)) await this.refreshRoom(room.id); } })().finally(() => { this.refreshing = null; });
+    this.refreshing ??= (async () => {
+      for (const room of await this.store.list(true)) {
+        if (this.stopped) break;
+        try { if (!this.deletedRooms.has(room.id)) await this.requestRoomRefresh(room.id); }
+        catch (error) { console.error("协作群状态恢复失败", room.id, error); }
+      }
+    })().finally(() => { this.refreshing = null; });
     return this.refreshing;
   }
 }

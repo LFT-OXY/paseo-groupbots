@@ -237,7 +237,7 @@ describe("v6 服务端独立验收反例回归", () => {
     expect(f.wake(p.agentId)[0]!.text).toContain("READY-PARENT");
   });
 
-  it.each(["主线", "父线程"])("切链取消旧%s outbox，但新用户消息仍送达", async target => {
+  it.each(["主线", "父线程"])("用户切链保留旧%s outbox，重启只送一次且新用户消息仍送达", async target => {
     const f = await fixture();
     const p = target === "父线程" ? await f.rootThread("tech") : null;
     const c = p ? await f.delegate("tech", p.agentId, "be", "实现") : await f.rootThread("be");
@@ -247,9 +247,12 @@ describe("v6 服务端独立验收反例回归", () => {
     const resumed = await f.restart();
     await resumed.refresh(); await resumed.idle();
     const receiptHeader = `委派工作线程「${c.title}」已结束：`;
-    expect(f.sends.filter(send => send.text.includes(receiptHeader))).toHaveLength(0);
+    expect(f.sends.filter(send => send.text.includes(receiptHeader))).toHaveLength(1);
+    if (!p) await f.finish(f.pm, "已收到旧批结果", undefined, "completed", undefined, resumed);
     expect(f.wake(f.pm).filter(send => send.text.includes("NEW-USER-TASK"))).toHaveLength(1);
-    if (p) expect(f.wake(p.agentId)).toHaveLength(0);
+    if (p) expect(f.wake(p.agentId)).toHaveLength(1);
+    await resumed.refresh(); await resumed.idle();
+    expect(f.sends.filter(send => send.text.includes(receiptHeader))).toHaveLength(1);
   });
 
   it("已落盘父续跑被用户明确取消后，重启也不得投递", async () => {
@@ -263,13 +266,17 @@ describe("v6 服务端独立验收反例回归", () => {
     expect(f.wake(p.agentId)).toHaveLength(0);
   });
 
-  it("暂停期间先完工、后用户切链，尚未入队的旧批次不得回流", async () => {
+  it("暂停期间先完工、后用户切链，尚未入队的旧批次自动回流一次", async () => {
     const f = await fixture();
     const c = await f.rootThread("be");
     await f.pause(true); await f.finish(c.agentId, "旧结果"); await f.send("新任务");
     await f.orchestrator.refresh(); await f.orchestrator.idle();
     expect(f.wake(f.pm).filter(send => send.text.includes("委派工作线程「be」已结束："))).toHaveLength(0);
     expect(f.wake(f.pm).filter(send => send.text.includes("新任务"))).toHaveLength(1);
+    await f.finish(f.pm, "收到新消息");
+    expect(f.wake(f.pm).filter(send => send.text.includes("委派工作线程「be」已结束："))).toHaveLength(1);
+    await f.orchestrator.refresh(); await f.orchestrator.idle();
+    expect(f.wake(f.pm).filter(send => send.text.includes("委派工作线程「be」已结束："))).toHaveLength(1);
   });
 
   it("父 Agent 丢失降级主线，重启只交付一份降级回执", async () => {
@@ -614,7 +621,7 @@ describe("v6 服务端独立验收反例回归", () => {
       }
     });
 
-    it("P0-02 发送前等待刷新期间用户发新消息切链：旧父续跑不发且父状态收敛为 canceled", async () => {
+    it("P0-02 发送前等待刷新期间用户发新消息切链：父续跑迁移后准确发送一次", async () => {
       const f = await fixture();
       const p = await f.rootThread("tech");
       const child = await f.delegate("tech", p.agentId, "be", "be");
@@ -644,10 +651,11 @@ describe("v6 服务端独立验收反例回归", () => {
         release.resolve();
         await work;
         await o.idle();
-        expect(f.wake(p.agentId)).toHaveLength(0);
+        expect(f.wake(p.agentId)).toHaveLength(1);
+        expect(f.wake(p.agentId)[0]!.text).toContain("旧链阶段结果");
         const parentAfter = (await f.store.get(f.roomId))!.threads.find(t => t.id === p.id)!;
-        expect(parentAfter.status).toBe("canceled");
-        expect(parentAfter.endedAt).not.toBeNull();
+        expect(parentAfter.status).toBe("running");
+        expect(parentAfter.endedAt).toBeNull();
         expect(f.wake(f.pm).filter(s => s.text.includes("切链新指令"))).toHaveLength(1);
       } finally {
         release.resolve();

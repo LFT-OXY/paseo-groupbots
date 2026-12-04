@@ -338,12 +338,15 @@ describe("R2 群删除事务与正文乱序", () => {
       await release.wait;
       return turn(partial);
     }).mockImplementation(async () => turn(complete));
-    const older = f.orchestrator.get({ roomId });
+    const older = f.orchestrator.refresh();
     await captured.wait;
     if (terminal) f.agents.get("author")!.status = "idle";
-    const newer = await f.orchestrator.get({ roomId }).finally(release.open);
+    // get 现在合并按群刷新；直接注入更新一代 Agent 恢复，保留乱序读取的防回退覆盖。
+    const recovery = f.orchestrator as unknown as { recoverAgent(roomId: string, agentId: string, candidates: ReadonlySet<string>): Promise<void> };
+    await recovery.recoverAgent(roomId, "author", new Set([pending.id])).finally(release.open);
     await older;
-    expect(newer.snapshot!.messages.find(message => message.id === pending.id)).toMatchObject({ text: complete, pending: !terminal });
+    const newer = await f.store.get(roomId);
+    expect(newer!.messages.find(message => message.id === pending.id)).toMatchObject({ text: complete, pending: !terminal });
     const messages = (await new GroupStore(f.root).get(roomId))!.messages.filter(message => message.kind === "bot");
     expect(messages).toEqual([expect.objectContaining({ id: pending.id, text: complete, pending: !terminal })]);
   });

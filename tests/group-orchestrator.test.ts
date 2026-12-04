@@ -1,4 +1,4 @@
-import { mkdtemp, realpath, rm, symlink, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, realpath, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -34,6 +34,7 @@ async function fixture() {
   const agents = new Map<string, Agent>();
   const sends: { id: string; text: string; options: unknown }[] = [];
   let timelineFailure = false;
+  let timelineReadsUntilFailure: number | null = null;
   let sendFailure: Error | null = null;
   const timelinePages = new Map<string, Agent["entries"][]>();
   const reload = vi.fn(async () => {});
@@ -45,9 +46,11 @@ async function fixture() {
       sends.push({ id, text, options }); agents.get(id)!.status = "running";
     }),
     reload,
+    archive: vi.fn(async () => { agents.get(id)!.archivedAt = new Date().toISOString(); }),
     respondToPermission: vi.fn(async () => { agents.get(id)!.pendingPermissions = []; }),
     timeline: { append: vi.fn(async () => {}), refetch: vi.fn(async (options: { direction: string; cursor?: { index: number } }) => {
-      if (timelineFailure) { timelineFailure = false; throw new Error("时间线暂不可读"); }
+      if (timelineFailure || timelineReadsUntilFailure === 0) { timelineFailure = false; timelineReadsUntilFailure = null; throw new Error("时间线暂不可读"); }
+      if (timelineReadsUntilFailure !== null) timelineReadsUntilFailure--;
       const pages = timelinePages.get(id);
       const index = pages ? options.direction === "before" ? options.cursor!.index - 1 : pages.length - 1 : 0;
       return { entries: pages?.[index] ?? agents.get(id)?.entries ?? [], hasOlder: index > 0, startCursor: { index }, error: null };
@@ -114,8 +117,425 @@ async function fixture() {
     const result = await orchestrator.send({ roomId, text, mentions }); await orchestrator.idle(); return result;
   }
   return { root, host, store, interactionStore, orchestrator, agents, sends, start, roomId, finish, send, reload, timelinePages, daemon, bridge, workspaceCreateAgent, listAgents,
-    failTimeline: () => { timelineFailure = true; }, failSend: () => { sendFailure = new Error("宿主明确拒收"); } };
+    failTimeline: () => { timelineFailure = true; }, failTimelineAfter: (reads: number) => { timelineReadsUntilFailure = reads; }, failSend: () => { sendFailure = new Error("宿主明确拒收"); } };
 }
+
+// 独立 QA：只复用宿主夹具，断言按 PRD 和用户指定风险重新设计。
+describe('v6.3 独立 QA 风险复现', () => {
+  it('QA-01 超时期间仍应保留已有委派及审批入口', async () => {
+    const f = await fixture(); await f.send('建立主线');
+    const lead = [...f.agents.values()][0]!; await f.finish(lead.id, '就绪');
+    f.agents.set('external-delegation', { id:'external-delegation', labels:{[BOT_LABEL]:'dev',[ASKED_BY_LABEL]:'lead',[ASKED_IN_LABEL]:lead.id},title:'待审批任务',status:'running',pendingPermissions:[{id:'approval-1'}],archivedAt:null,createdAt:new Date().toISOString(),updatedAt:new Date().toISOString(),entries:[] });
+    const before = (await f.orchestrator.get({roomId:f.roomId})).snapshot!;
+    expect(before.delegations).toHaveLength(1); expect(before.permissionBotIds).toContain('lead');
+    let release!:()=>void;
+    const gate = new Promise<void>(resolve=>release=resolve);
+    const internal = f.orchestrator as any;
+    const spy=vi.spyOn(internal,'refreshRoom').mockImplementation(()=>gate);
+    try {
+      const query = f.listAgents.mockRejectedValue(new Error('委派查询暂不可用'));
+      for (let attempt = 0; attempt < 3; attempt++) {
+        const started=Date.now(); const after=(await f.orchestrator.get({roomId:f.roomId})).snapshot!;
+        expect(Date.now()-started).toBeLessThan(1000);
+        expect(after.delegations).toEqual(before.delegations);
+        expect(after.permissionBotIds).toEqual(before.permissionBotIds);
+      }
+      query.mockResolvedValue({ entries: [] });
+      const cleared = (await f.orchestrator.get({roomId:f.roomId})).snapshot!;
+      expect(cleared.delegations).toEqual([]);
+      expect(cleared.permissionBotIds).toEqual([]);
+    } finally { release(); await f.orchestrator.idle(); spy.mockRestore(); }
+  });
+
+  it('QA-02 同群一个待发任务 refresh 失败不能阻止另一成员漏钩子恢复', async () => {
+    const f=await fixture(); await f.send('两个成员',[ 'lead','dev' ]);
+    const lead=[...f.agents.values()].find(a=>a.labels[BOT_LABEL]==='lead')!;
+    const dev=[...f.agents.values()].find(a=>a.labels[BOT_LABEL]==='dev')!;
+    await f.finish(lead.id,'主控已完成');
+    dev.status='idle';dev.entries.push({turnId:'t1',item:{type:'assistant_message',text:'健康成员最终交付'}});
+    const agents=f.host.requirePaseo().agents;
+    const originalRef=agents.ref;
+    const refSpy=vi.spyOn(agents,'ref').mockImplementation(id=>{
+      const ref=originalRef(id);
+      if(id===lead.id)ref.refresh=async()=>{throw Error('单个 Agent 暂时不可读');};
+      return ref;
+    });
+    try {
+      await f.orchestrator.send({roomId:f.roomId,text:'再次派给主控'});await f.orchestrator.idle();
+      await f.orchestrator.refresh();await f.orchestrator.idle();
+      const message=(await f.store.get(f.roomId))!.messages.find(m=>m.senderBotId==='dev'&&m.kind==='bot')!;
+      console.log('QA-02',JSON.stringify({pending:message.pending,text:message.text}));
+      expect(((await f.store.get(f.roomId))!.room.meta!.groupRuntime as { jobs: { botId: string; sent: boolean }[] }).jobs.some(job => job.botId === 'lead' && !job.sent)).toBe(true);
+      refSpy.mockRestore();await f.orchestrator.refresh();await f.orchestrator.idle();
+      expect((await f.store.get(f.roomId))!.messages.find(m=>m.id===message.id)).toMatchObject({pending:false,text:'健康成员最终交付'});
+      expect(message).toMatchObject({pending:false,text:'健康成员最终交付'});
+      const pendingJobs = ((await f.store.get(f.roomId))!.room.meta!.groupRuntime as { jobs: { botId: string; sent: boolean }[] }).jobs;
+      expect(pendingJobs.some(job => job.botId === 'lead' && job.sent)).toBe(true);
+      await f.orchestrator.refresh(); await f.orchestrator.idle();
+      expect(f.sends.filter(send => send.id === lead.id)).toHaveLength(1);
+    } finally {refSpy.mockRestore();}
+  });
+
+  it('QA-02 父线程 outbox 故障不阻断主线恢复，解除后只投递一次', async () => {
+    const f = await fixture(); await f.send('派发');
+    const lead = [...f.agents.values()][0]!;
+    const parent = await f.orchestrator.delegateThread({botId:'lead',agentId:lead.id},{bot:'dev',title:'父任务',brief:'执行'});
+    const child = await f.orchestrator.delegateThread({botId:'dev',agentId:parent.agentId},{bot:'qa',title:'子任务',brief:'执行'});
+    await f.finish(parent.agentId, '等待子结果');
+    await f.orchestrator.update({roomId:f.roomId,autoRelayPaused:true});
+    await f.finish(child.agentId, '子结果');
+    lead.status = 'idle'; lead.entries.push({turnId:'t1',item:{type:'assistant_message',text:'健康主线回复'}});
+    const agents = f.host.requirePaseo().agents;
+    const original = agents.ref;
+    const fault = vi.spyOn(agents, 'ref').mockImplementation(id => {
+      const ref = original(id);
+      if (id === parent.agentId) ref.refresh = async () => { throw new Error('父线程故障'); };
+      return ref;
+    });
+    await f.orchestrator.update({roomId:f.roomId,autoRelayPaused:false}); await f.orchestrator.idle();
+    await f.orchestrator.refresh(); await f.orchestrator.idle();
+    const snapshot = (await f.store.get(f.roomId))!;
+    expect(snapshot.messages.find(m=>m.senderBotId==='lead'&&m.kind==='bot')).toMatchObject({pending:false,text:'健康主线回复'});
+    expect((snapshot.room.meta!.groupRuntime as {parentContinuations:{sent:boolean;canceled:boolean}[]}).parentContinuations).toContainEqual(expect.objectContaining({sent:false,canceled:false}));
+    fault.mockRestore();
+    for (let i=0;i<2;i++) { await f.orchestrator.refresh(); await f.orchestrator.idle(); }
+    expect(f.sends.filter(send=>send.id===parent.agentId)).toHaveLength(1);
+  });
+
+  it.each([{outcome:'completed', attempts:20, expired:false},{outcome:'canceled', attempts:19, expired:false},{outcome:'canceled', attempts:20, expired:false},{outcome:'canceled', attempts:0, expired:true},{outcome:'failed', attempts:20, expired:false},{outcome:'failed', attempts:0, expired:true}] as const)('QA-03 $attempts 次、过期=$expired 后时间线恢复仍结算真实 $outcome 完成事件', async ({outcome,attempts,expired}) => {
+    const f=await fixture();await f.send('派线程');const lead=[...f.agents.values()][0]!;
+    const thread=await f.orchestrator.delegateThread({botId:'lead',agentId:lead.id},{bot:'dev',title:'普通执行',brief:'执行任务'});
+    await f.finish(lead.id,'已派发');
+    const agent=f.agents.get(thread.agentId)!;const input=agent.entries[0]!;
+    agent.entries=[];agent.status='idle';
+    const event={agent:{id:agent.id} as never,turnId:'t1',outcome:outcome==='completed'?{kind:'completed' as const}:outcome==='failed'?{kind:'failed' as const,error:{message:'底层执行失败'}}:{kind:'canceled' as const,reason:'用户在底层会话停止'}};
+    await expect(f.orchestrator.finished(event)).rejects.toThrow('等待重试');
+    for(let attempt=0;attempt<attempts;attempt++){await f.orchestrator.refresh();await f.orchestrator.idle();}
+    expect(((await f.store.get(f.roomId))!.room.meta!.groupRuntime as any).completions[0].attempts).toBe(attempts);
+    if (expired) await f.store.mutate(f.roomId, snapshot => {
+      const state = snapshot.room.meta!.groupRuntime as { completions: { createdAt: string }[] };
+      state.completions[0]!.createdAt = new Date(Date.now() - 601_000).toISOString();
+    });
+    // 时间线在本次刷新前恢复；取消发生于第一段正文产生前，只有真实输入。
+    agent.entries=[input,...(outcome==='completed'?[{turnId:'t1',item:{type:'assistant_message',text:'正常最终结果'}}]:[])];
+    await f.orchestrator.refresh();await f.orchestrator.idle();await f.orchestrator.refresh();await f.orchestrator.idle();
+    const snapshot=(await f.store.get(f.roomId))!;
+    console.log('QA-03',JSON.stringify({outcome,attempts,thread:snapshot.threads[0]!.status,endedAt:snapshot.threads[0]!.endedAt,completions:(snapshot.room.meta!.groupRuntime as any).completions}));
+    expect(snapshot.threads[0]).toMatchObject({status:outcome==='completed'?'finished':outcome==='failed'?'error':'canceled',endedAt:expect.any(String)});
+  });
+
+  it('QA-03 超限旧代次完成事件不结算或复活纠偏后的线程', async () => {
+    const f = await fixture(); await f.send('派发');
+    const lead = [...f.agents.values()][0]!;
+    const thread = await f.orchestrator.delegateThread({botId:'lead',agentId:lead.id},{bot:'dev',title:'执行',brief:'旧任务'});
+    await f.finish(lead.id, '已派发');
+    const agent = f.agents.get(thread.agentId)!;
+    const oldInput = agent.entries[0]!;
+    agent.entries = []; agent.status = 'idle';
+    await expect(f.orchestrator.finished({agent:{id:agent.id} as never,turnId:'t1',outcome:{kind:'canceled',reason:'旧回合取消'}})).rejects.toThrow('等待重试');
+    await f.store.mutate(f.roomId, snapshot => {
+      (snapshot.room.meta!.groupRuntime as {completions:{attempts:number}[]}).completions[0]!.attempts=20;
+    });
+    await f.orchestrator.threadSteer({roomId:f.roomId,threadId:thread.id,text:'执行新任务'});
+    agent.entries = [oldInput]; agent.status = 'idle';
+    await f.orchestrator.refresh(); await f.orchestrator.idle();
+    expect((await f.store.get(f.roomId))!.threads[0]).toMatchObject({status:'running',steerGeneration:1,endedAt:null});
+    agent.entries = [{turnId:'new-turn',item:{type:'user_message',text:f.sends.find(send=>send.id===agent.id)!.text}}];
+    await f.finish(agent.id,'新回合结果','new-turn');
+    await f.orchestrator.finished({agent:{id:agent.id} as never,turnId:'t1',outcome:{kind:'canceled',reason:'迟到旧取消'}});
+    expect((await f.store.get(f.roomId))!.threads[0]).toMatchObject({status:'finished',steerGeneration:1,summaryReply:'新回合结果'});
+  });
+
+  it('QA-05 已读到完成回复后第二次时间线读取失败不得改写成中止', async () => {
+    const f=await fixture();await f.send('请求');const agent=[...f.agents.values()][0]!;
+    agent.status='idle';agent.entries.push({turnId:'t1',item:{type:'assistant_message',text:'已经完成的真实回复'}});
+    f.failTimelineAfter(1);
+    const result=await f.orchestrator.stopMainTurn({roomId:f.roomId});
+    console.log('QA-05',JSON.stringify({stopped:result.stoppedMessageIds,messages:result.snapshot.messages.filter(m=>m.kind==='bot').map(m=>({pending:m.pending,text:m.text}))}));
+    expect(result.snapshot.messages.find(m=>m.kind==='bot')).toMatchObject({pending:false,text:'已经完成的真实回复'});
+    expect(result.stoppedMessageIds).toEqual([]);
+    const unreadSeq = result.snapshot.messages.find(m=>m.kind==='bot')!.unreadSeq;
+    const again = await f.orchestrator.stopMainTurn({roomId:f.roomId});
+    expect(again.stoppedMessageIds).toEqual([]);
+    expect(again.snapshot.messages).toEqual(result.snapshot.messages);
+    expect(again.snapshot.messages.find(m=>m.kind==='bot')!.unreadSeq).toBe(unreadSeq);
+  });
+
+  it('QA-04 无变化跳写不丢摘要、updatedAt、最终回复和未读水位', async () => {
+    const f=await fixture();await f.send('主线请求');const agent=[...f.agents.values()][0]!;
+    await f.finish(agent.id,'最终内容');const s=(await f.store.get(f.roomId))!;
+    const summary=(await f.store.list()).find(x=>x.id===f.roomId)!;
+    expect(summary.lastMessagePreview).toBe('最终内容');expect(summary.updatedAt).toBe(s.room.updatedAt);
+    expect(summary.latestBotMessageSeq).toBe(s.messages.find(m=>m.kind==='bot')!.unreadSeq);
+    const paths=[join(f.root,'index.json'),...['room','messages','threads','library'].map(n=>join(f.root,f.roomId,n+'.json'))];
+    const before=await Promise.all(paths.map(async p=>({mtime:(await stat(p)).mtimeMs,text:await readFile(p,'utf8')})));
+    await f.store.mutate(f.roomId,()=>undefined);await f.orchestrator.get({roomId:f.roomId});await f.orchestrator.idle();
+    expect(await Promise.all(paths.map(async p=>({mtime:(await stat(p)).mtimeMs,text:await readFile(p,'utf8')})))).toEqual(before);
+  });
+});
+
+
+describe("v6.3 用户发言保留委派", () => {
+  async function delegated() {
+    const f = await fixture(); await f.send("开始");
+    const lead = [...f.agents.values()][0]!;
+    const thread = await f.orchestrator.delegateThread({ botId: "lead", agentId: lead.id }, { bot: "dev", title: "实现", brief: "执行" });
+    await f.finish(lead.id, "已派出");
+    return { ...f, lead, thread };
+  }
+  const receiptSends = (f: Awaited<ReturnType<typeof delegated>>) => f.sends.filter(s => s.id === f.lead.id && /批次|委派工作线程/.test(s.text));
+
+  it("多次用户发言与部分完成交错后整批只回流一次，已结算批次不重放", async () => {
+    const f = await delegated();
+    const peer = await f.orchestrator.delegateThread({ botId: "lead", agentId: f.lead.id }, { bot: "qa", title: "审查", brief: "执行" });
+    expect(peer.batchId).toBe(f.thread.batchId);
+    await f.send("补充一", ["qa"]);
+    await f.finish(f.thread.agentId, "开发交付");
+    expect(receiptSends(f)).toHaveLength(0);
+    await f.send("补充二", ["qa"]); await f.send("补充三", ["qa"]);
+    await f.finish(peer.agentId, "审查交付");
+    expect(receiptSends(f)).toHaveLength(1);
+    expect(receiptSends(f)[0]!.text).toContain("开发交付");
+    expect(receiptSends(f)[0]!.text).toContain("审查交付");
+    await f.send("补充四", ["qa"]);
+    await f.orchestrator.refresh(); await f.orchestrator.idle();
+    expect(receiptSends(f)).toHaveLength(1);
+  });
+
+  it("用户发言后线程内可继续派发，父线程收齐子结果再回流主线", async () => {
+    const f = await delegated(); await f.send("补充", ["qa"]);
+    const child = await f.orchestrator.delegateThread({ botId: "dev", agentId: f.thread.agentId }, { bot: "qa", title: "子审查", brief: "执行" });
+    expect(child.parentThreadId).toBe(f.thread.id);
+    expect((await f.store.get(f.roomId))!.room.relayChain!.depth).toBe(1);
+    await f.finish(f.thread.agentId, "等待子结果");
+    await f.send("再补充", ["qa"]);
+    await f.finish(child.agentId, "子审查完成");
+    const continuation = f.sends.find(s => s.id === f.thread.agentId)!;
+    expect(continuation.text).toContain("子审查完成");
+    f.agents.get(f.thread.agentId)!.entries = [{ turnId: "resume", item: { type: "user_message", text: continuation.text } }];
+    await f.finish(f.thread.agentId, "父最终交付", "resume");
+    expect(receiptSends(f)).toHaveLength(1);
+  });
+
+  it("用户发言保留已预占但尚未派发线程", async () => {
+    const f = await fixture(); await f.send("开始");
+    const lead = [...f.agents.values()][0]!;
+    const internal = f.orchestrator as unknown as { dispatchThread(roomId: string, threadId: string): Promise<void> };
+    const dispatch = vi.spyOn(internal, "dispatchThread").mockResolvedValueOnce(undefined);
+    const thread = await f.orchestrator.delegateThread({ botId: "lead", agentId: lead.id }, { bot: "dev", title: "排队", brief: "执行" });
+    dispatch.mockRestore();
+    expect(f.agents.has(thread.agentId)).toBe(false);
+    await f.send("插话", ["qa"]);
+    await f.orchestrator.refresh(); await f.orchestrator.idle();
+    expect(f.agents.has(thread.agentId)).toBe(true);
+    expect((await f.store.get(f.roomId))!.threads[0]!.status).toBe("running");
+  });
+
+  it.each(["暂停", "终止", "归档"])("用户发言后%s仍阻止自动续跑", async action => {
+    const f = await delegated(); await f.send("插话", ["qa"]);
+    if (action === "暂停") await f.orchestrator.update({ roomId: f.roomId, autoRelayPaused: true });
+    if (action === "终止") await f.orchestrator.threadStop({ roomId: f.roomId, threadId: f.thread.id });
+    if (action === "归档") await f.orchestrator.update({ roomId: f.roomId, archived: true });
+    await f.finish(f.thread.agentId, "迟到结果");
+    expect(receiptSends(f)).toHaveLength(0);
+    if (action === "终止") expect((await f.store.get(f.roomId))!.threads[0]!.status).toBe("canceled");
+  });
+
+  it("用户发言解除暂停并结算暂停期间已完成批次", async () => {
+    const f = await delegated();
+    await f.orchestrator.update({ roomId: f.roomId, autoRelayPaused: true });
+    await f.finish(f.thread.agentId, "暂停时完成");
+    expect(receiptSends(f)).toHaveLength(0);
+    await f.send("继续", ["qa"]);
+    expect((await f.store.get(f.roomId))!.room.autoRelayPaused).toBe(false);
+    expect(receiptSends(f)).toHaveLength(1);
+  });
+
+  it("旧链批次回流后发起人再派发从新链第一轮计数", async () => {
+    const f = await delegated(); await f.send("新消息", ["qa"]);
+    await f.finish(f.thread.agentId, "最终结果");
+    expect(receiptSends(f)).toHaveLength(1);
+    expect((await f.store.get(f.roomId))!.room.relayChain!.depth).toBe(0);
+    const next = await f.orchestrator.delegateThread({ botId: "lead", agentId: f.lead.id }, { bot: "dev", title: "继续推进", brief: "执行" });
+    const snapshot = (await f.store.get(f.roomId))!;
+    expect(next.batchId).not.toBe(f.thread.batchId);
+    expect(next.relayRound).toBe(1);
+    expect(snapshot.room.relayChain!.depth).toBe(1);
+    expect((snapshot.room.meta!.groupRuntime as { threadChains: Record<string, string> }).threadChains[next.id]).toBe(snapshot.room.relayChain!.chainId);
+  });
+
+  it("迁移的排队线程派发失败不能退还新链其他批次的额度", async () => {
+    const f = await fixture(); await f.send("开始");
+    const lead = [...f.agents.values()][0]!;
+    const internal = f.orchestrator as unknown as { dispatchThread(roomId: string, threadId: string): Promise<void> };
+    const dispatch = vi.spyOn(internal, "dispatchThread").mockResolvedValueOnce(undefined);
+    const queued = await f.orchestrator.delegateThread({ botId: "lead", agentId: lead.id }, { bot: "dev", title: "排队", brief: "执行" });
+    dispatch.mockRestore();
+    await f.send("新消息", ["qa"]);
+    await f.orchestrator.delegateThread({ botId: "lead", agentId: lead.id }, { bot: "dev", title: "新批次", brief: "执行", wait_for_batch: false });
+    f.start.mockRejectedValueOnce(new Error("派发失败"));
+    await expect(internal.dispatchThread(f.roomId, queued.id)).rejects.toThrow("派发失败");
+    expect((await f.store.get(f.roomId))!.room.relayChain!.depth).toBe(1);
+  });
+
+  it("迁移批次再次追加委派计入新链深度，不能复用旧批次绕过上限", async () => {
+    const f = await delegated(); await f.send("插话", ["qa"]);
+    expect((await f.store.get(f.roomId))!.room.relayChain!.depth).toBe(0);
+    const appended = await f.orchestrator.delegateThread({ botId: "lead", agentId: f.lead.id }, { bot: "qa", title: "追加", brief: "执行" });
+    expect(appended.batchId).toBe(f.thread.batchId);
+    expect((await f.store.get(f.roomId))!.room.relayChain!.depth).toBe(1);
+    for (let i = 0; i < 7; i++) await f.orchestrator.delegateThread({ botId: "dev", agentId: f.thread.agentId }, { bot: "qa", title: `新链${i}`, brief: "执行", wait_for_batch: false });
+    await expect(f.orchestrator.delegateThread({ botId: "dev", agentId: f.thread.agentId }, { bot: "qa", title: "超额", brief: "执行", wait_for_batch: false })).rejects.toThrow("上限");
+    expect((await f.store.get(f.roomId))!.room.relayChain).toMatchObject({ depth: 8, capped: true });
+  });
+});
+
+describe("v6.3 快照恢复隔离", () => {
+  type Completion = { id: string; agentId: string; turnId: string; outcome: { kind: "completed" }; createdAt?: string; attempts?: number };
+  const state = (s: NonNullable<Awaited<ReturnType<GroupStore["get"]>>>) => s.room.meta!.groupRuntime as { completions: Completion[] };
+  const event = (id: string, turnId = "autonomous-turn-ghost") => ({ agent: { id } as never, turnId, outcome: { kind: "completed" as const } });
+  async function threadFixture() {
+    const f = await fixture(); await f.send("派发");
+    const lead = [...f.agents.values()][0]!;
+    const thread = await f.orchestrator.delegateThread({ botId: "lead", agentId: lead.id }, { bot: "开发", title: "回声", brief: "回复" });
+    return { ...f, lead, thread };
+  }
+
+  it.each(["延迟十秒", "抛错"])("get 在 refreshRoom %s 时一秒内返回", async mode => {
+    const f = await fixture();
+    const internal = f.orchestrator as unknown as { refreshRoom(id: string): Promise<void> };
+    let release!: () => void;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    vi.spyOn(internal, "refreshRoom").mockImplementation(() => mode === "抛错" ? Promise.reject(new Error("注入恢复失败")) : new Promise<void>(resolve => {
+      release = resolve; timer = setTimeout(resolve, 10_000);
+    }));
+    const started = Date.now();
+    try {
+      expect((await f.orchestrator.get({ roomId: f.roomId })).snapshot!.room.id).toBe(f.roomId);
+      expect(Date.now() - started).toBeLessThan(1000);
+    } finally { clearTimeout(timer); release?.(); await f.orchestrator.idle(); }
+  });
+
+  it("同群刷新合并，期间多次 get 只补跑一次", async () => {
+    const f = await fixture();
+    let release!: () => void;
+    const wait = new Promise<void>(resolve => { release = resolve; });
+    const internal = f.orchestrator as unknown as { refreshRoom(id: string): Promise<void> };
+    const refresh = vi.spyOn(internal, "refreshRoom").mockImplementationOnce(() => wait).mockResolvedValue(undefined);
+    const reads = Array.from({ length: 4 }, () => f.orchestrator.get({ roomId: f.roomId }));
+    try { await vi.waitFor(() => expect(refresh).toHaveBeenCalledTimes(1)); }
+    finally { release(); }
+    await Promise.all(reads); await f.orchestrator.idle();
+    expect(refresh).toHaveBeenCalledTimes(2);
+  });
+
+  it.each([false, true])("已结束或丢失线程的迟到自主回合直接丢弃（丢失=%s）", async missing => {
+    const f = await threadFixture();
+    await f.finish(f.thread.agentId, "真实交付");
+    if (missing) await f.store.mutate(f.roomId, s => { s.threads = []; });
+    await expect(f.orchestrator.finished(event(f.thread.agentId))).resolves.toBeUndefined();
+    expect(state((await f.store.get(f.roomId))!).completions).toEqual([]);
+  });
+
+  it("运行中的线程缺少回合仍保留记录并抛错重试", async () => {
+    const f = await threadFixture();
+    await expect(f.orchestrator.finished(event(f.thread.agentId))).rejects.toThrow("等待重试");
+    expect(state((await f.store.get(f.roomId))!).completions).toHaveLength(1);
+    expect((await f.store.get(f.roomId))!.threads[0]!.endedAt).toBeNull();
+  });
+
+  it.each(["时长", "次数"])("主线 completion 超过%s上限后清除", async limit => {
+    const f = await fixture(); await f.send("请求");
+    const id = [...f.agents.keys()][0]!;
+    await f.store.mutate(f.roomId, s => { state(s).completions.push({ id: `${id}:ghost`, agentId: id, turnId: "ghost", outcome: { kind: "completed" }, ...(limit === "时长" ? { createdAt: new Date(Date.now() - 601_000).toISOString() } : { attempts: 20 }) }); });
+    const logged = vi.spyOn(console, "error").mockImplementation(() => {});
+    await f.orchestrator.refresh(); await f.orchestrator.idle();
+    expect(state((await f.store.get(f.roomId))!).completions).toEqual([]);
+    expect(logged).toHaveBeenCalled();
+  });
+
+  it("一次 refresh 自愈存量毒记录，get 成功返回", async () => {
+    const f = await threadFixture(); await f.finish(f.thread.agentId, "完成");
+    await f.store.mutate(f.roomId, s => { state(s).completions.push({ id: `${f.thread.agentId}:autonomous-turn-ghost`, agentId: f.thread.agentId, turnId: "autonomous-turn-ghost", outcome: { kind: "completed" } }); });
+    await f.orchestrator.refresh(); await f.orchestrator.idle();
+    expect(state((await f.store.get(f.roomId))!).completions).toEqual([]);
+    expect((await f.orchestrator.get({ roomId: f.roomId })).snapshot).not.toBeNull();
+  });
+
+  it("毒群排在健康群前面时 refresh 仍收敛健康群", async () => {
+    const f = await threadFixture();
+    await expect(f.orchestrator.finished(event(f.thread.agentId))).rejects.toThrow("等待重试");
+    const healthy = (await f.orchestrator.create({ name: "健康", primaryBotId: "qa", memberBotIds: ["qa"] })).snapshot.room.id;
+    await f.orchestrator.send({ roomId: healthy, text: "健康请求" }); await f.orchestrator.idle();
+    const agent = [...f.agents.values()].find(a => a.labels[ROOM_ID_LABEL] === healthy)!;
+    agent.status = "idle"; agent.entries.push({ turnId: "t1", item: { type: "assistant_message", text: "健康回复" } });
+    await f.orchestrator.refresh(); await f.orchestrator.idle();
+    expect((await f.store.get(healthy))!.messages.find(m => m.kind === "bot")).toMatchObject({ pending: false, text: "健康回复" });
+  });
+
+  it("单群 refreshRoom 抛错仍刷新后面的群", async () => {
+    const f = await fixture();
+    const healthy = (await f.orchestrator.create({ name: "健康", primaryBotId: "qa", memberBotIds: ["qa"] })).snapshot.room.id;
+    const internal = f.orchestrator as unknown as { refreshRoom(id: string): Promise<void> };
+    const refresh = vi.spyOn(internal, "refreshRoom").mockRejectedValueOnce(new Error("坏群")).mockResolvedValue(undefined);
+    await expect(f.orchestrator.refresh()).resolves.toBeUndefined();
+    expect(refresh.mock.calls.map(c => c[0])).toEqual([f.roomId, healthy]);
+  });
+
+  it("同群单 Agent 恢复失败仍收敛另一成员", async () => {
+    const f = await fixture(); await f.send("并行请求", ["lead", "dev"]);
+    const [bad, good] = [...f.agents.values()];
+    good!.status = "idle"; good!.entries.push({ turnId: "t1", item: { type: "assistant_message", text: "成员完成" } });
+    const internal = f.orchestrator as unknown as { recoverAgent(room: string, id: string, candidates: ReadonlySet<string>): Promise<void> };
+    const recover = internal.recoverAgent.bind(internal);
+    vi.spyOn(internal, "recoverAgent").mockImplementation((room, id, candidates) => id === bad!.id ? Promise.reject(new Error("Agent 故障")) : recover(room, id, candidates));
+    await f.orchestrator.refresh(); await f.orchestrator.idle();
+    expect((await f.store.get(f.roomId))!.messages.some(m => !m.pending && m.text === "成员完成")).toBe(true);
+  });
+
+  it("已完成但漏钩子的主线点击终止保留真实回复", async () => {
+    const f = await fixture(); await f.send("请求");
+    const agent = [...f.agents.values()][0]!;
+    agent.status = "idle"; agent.entries.push({ turnId: "t1", item: { type: "assistant_message", text: "已经完成的真实回复" } });
+    const result = await f.orchestrator.stopMainTurn({ roomId: f.roomId });
+    expect(result.snapshot.messages.find(m => m.kind === "bot")).toMatchObject({ pending: false, text: "已经完成的真实回复" });
+    expect(result.stoppedMessageIds).toEqual([]);
+  });
+
+  it("漏掉完成钩子时，30 秒定时回调仍收敛主线回复", async () => {
+    const f = await fixture(); await f.send("请求");
+    const agent = [...f.agents.values()][0]!;
+    agent.status = "idle"; agent.entries.push({ turnId: "t1", item: { type: "assistant_message", text: "定时器恢复回复" } });
+    const intervals = vi.spyOn(globalThis, "setInterval");
+    const close = registerGroupOrchestrator({ addHook: () => () => {} } as never, f.host, f.orchestrator);
+    try {
+      const [tick, delay] = intervals.mock.calls[0]!;
+      expect(delay).toBe(30_000);
+      (tick as () => void)();
+      await f.orchestrator.refresh(); await f.orchestrator.idle();
+      expect((await f.store.get(f.roomId))!.messages.find(m => m.kind === "bot")).toMatchObject({ text: "定时器恢复回复", pending: false });
+    } finally { await close(); }
+  });
+
+  it.each([0, 1])("终止时读取 %i 次后失败，仅未确认完成的消息可中止", async reads => {
+    const f = await fixture(); await f.send("请求");
+    const agent = [...f.agents.values()][0]!; agent.status = "idle";
+    agent.entries.push({ turnId: "t1", item: { type: "assistant_message", text: "已完成但后续读取故障" } });
+    f.failTimelineAfter(reads);
+    const result = await f.orchestrator.stopMainTurn({ roomId: f.roomId });
+    expect(result.snapshot.messages.find(m => m.kind === "bot")).toMatchObject({ pending: false, text: reads === 0 ? "本次响应已中止。" : "已完成但后续读取故障" });
+    expect(result.stoppedMessageIds).toHaveLength(reads === 0 ? 1 : 0);
+  });
+
+  it("空闲群连续 get 和定时刷新不改变文件修改时间", async () => {
+    const f = await fixture();
+    const paths = [join(f.root, "index.json"), ...["room", "messages", "threads", "library"].map(n => join(f.root, f.roomId, `${n}.json`))];
+    const before = await Promise.all(paths.map(async p => (await stat(p)).mtimeMs));
+    for (let i = 0; i < 3; i++) await f.orchestrator.get({ roomId: f.roomId });
+    await f.orchestrator.refresh(); await f.orchestrator.idle();
+    expect(await Promise.all(paths.map(async p => (await stat(p)).mtimeMs))).toEqual(before);
+  });
+});
 
 describe("协作群服务端", () => {
   it("无 @ 只调用主控，显式 @ 只调用被点名成员，并唤醒休眠成员", async () => {
@@ -205,14 +625,16 @@ describe("协作群服务端", () => {
     expect(s.room.needsYou).toBe(false); expect(f.sends.length).toBe(sendsBefore + 1);
   });
 
-  it("旧轮次专员晚到回复仅更新卡片，不污染新用户轮次", async () => {
+  it("用户发言后专员晚到回复仍自动回流发起人", async () => {
     const f = await fixture(); await f.send("旧任务"); const lead = [...f.agents.values()][0]!;
     const thread = await f.orchestrator.delegateThread({ botId: "lead", agentId: lead.id }, { bot: "dev", title: "旧分支", brief: "旧任务" });
-    await f.send("新任务停止旧方向"); const sendsBefore = f.sends.length;
+    await f.finish(lead.id, "已派出");
+    await f.send("补充信息", ["qa"]);
     await f.finish(thread.agentId, "旧结果");
-    expect(f.sends).toHaveLength(sendsBefore);
+    expect(f.sends.filter(send => send.id === lead.id && send.text.includes("旧结果"))).toHaveLength(1);
     const s = (await f.store.get(f.roomId))!;
     expect(s.room.relayChain!.depth).toBe(0); expect(s.threads[0]!.summaryReply).toBe("旧结果");
+    expect((s.room.meta!.groupRuntime as { jobs: { kind: string; sent: boolean }[] }).jobs.some(job => job.kind === "auto_relay" && job.sent)).toBe(true);
   });
 
   it("主群回复自动登记 Library，hook 使用 turnId 而不是最新其他回合", async () => {

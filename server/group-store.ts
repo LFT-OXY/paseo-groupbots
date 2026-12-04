@@ -372,8 +372,10 @@ export class GroupStore {
         }
         return this.readSnapshot(roomId);
       });
+      const before = JSON.stringify(snapshot);
       const result = await action(snapshot);
       const validated = this.validate(snapshot, roomId);
+      if (JSON.stringify(validated) === before) return result;
       await this.exclusive("index", async () => {
         await this.ensureReady();
         if (await this.readDeletion(roomId)) {
