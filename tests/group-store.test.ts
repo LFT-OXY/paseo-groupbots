@@ -272,10 +272,10 @@ describe("GroupStore recovery boundaries", () => {
     await expect(new GroupStore(root).list()).rejects.toThrow("missing room data");
   });
 
-  it("cleans an empty directory left before the creation journal was committed", async () => {
+  it("preserves an unmarked empty directory left before the creation journal was committed", async () => {
     await mkdir(join(root, "room-one"), { recursive: true });
     expect(await store.list()).toEqual([]);
-    await expect(lstat(join(root, "room-one"))).rejects.toMatchObject({ code: "ENOENT" });
-    expect((await store.create(room())).room.id).toBe("room-one");
+    expect((await lstat(join(root, "room-one"))).isDirectory()).toBe(true);
+    await expect(store.create(room())).rejects.toThrow("already exists");
   });
 });

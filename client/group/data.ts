@@ -5,6 +5,7 @@ import type { WireAttachment, WireImage } from "../../shared/attachments";
 import type { ChatModelOverride } from "../../shared/bot";
 import {
   groupCreateRpc,
+  toGroupRoomSummary,
   groupGetRpc,
   groupHandoffSummaryRpc,
   groupInviteRpc,
@@ -69,6 +70,15 @@ export function useGroupRoomSnapshot(roomId: string | null) {
   });
 }
 
+export async function cacheCreatedGroupRoom(queryClient: ReturnType<typeof useQueryClient>, snapshot: GroupRoomSnapshot): Promise<void> {
+  // 先取消旧列表请求，防止创建前的响应覆盖刚创建的群。
+  await queryClient.cancelQueries({ queryKey: GROUP_ROOMS_QUERY_KEY });
+  const summary = toGroupRoomSummary(snapshot.room, snapshot.messages, snapshot.threads, snapshot.library);
+  for (const includeArchived of [false, true]) {
+    queryClient.setQueryData<GroupRoomSummary[]>([...GROUP_ROOMS_QUERY_KEY, includeArchived], (rooms = []) => [summary, ...rooms.filter((room) => room.id !== summary.id)]);
+  }
+}
+
 /** 协作群变更操作集合，自动同步单群快照缓存并刷新左侧会话流列表。 */
 export function useGroupActions() {
   const queryClient = useQueryClient();
@@ -104,6 +114,7 @@ export function useGroupActions() {
     () => ({
       createRoom: async (input: { name: string; memberBotIds: string[]; primaryBotId?: string | null }) => {
         const result = await createRpc(input);
+        await cacheCreatedGroupRoom(queryClient, result.snapshot);
         syncSnapshot(result.snapshot);
         return result.snapshot;
       },
@@ -180,6 +191,7 @@ export function useGroupActions() {
           ...input,
           syncSummary: input.syncSummary ?? true,
         });
+        await cacheCreatedGroupRoom(queryClient, result.snapshot);
         syncSnapshot(result.snapshot);
         return result.snapshot;
       },
@@ -199,6 +211,7 @@ export function useGroupActions() {
       promoteRpc,
       handoffSummaryRpc,
       syncSnapshot,
+      queryClient,
       invalidateRoom,
     ],
   );

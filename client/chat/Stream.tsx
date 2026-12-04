@@ -4,7 +4,6 @@ import { FlatList, Icon, ScrollView, useToast } from "@getpaseo/plugin/client/ui
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   ActivityIndicator,
-  Animated,
   Platform,
   Pressable,
   Text,
@@ -30,9 +29,9 @@ import { buildRows, chatKeyboardDismissMode, findRows, groupToolRows, isBookmark
 import { CompletedTurnFooter, RowContent, RowFrame, WorkingIndicator, type RowContext } from "./stream/rows";
 import { SelectionMenu } from "./stream/SelectionMenu";
 import { CardButton, SecondaryButton } from "./stream/ui";
-import { tooltip } from "../ui/Tooltip";
+import { isReducedMotion, ScrollToBottomButton } from "./ScrollToBottomButton";
 import { directScrollMemoryKey, getScrollMemory, setScrollMemory } from "../lib/scroll-memory";
-import { measureWebRowTop, prefersReducedMotion, scrollWebListToEnd, scrollWebListToOffset, scrollWebRowIntoView, watchWebListSize } from "../web";
+import { measureWebRowTop, scrollWebListToEnd, scrollWebListToOffset, scrollWebRowIntoView, watchWebListSize } from "../web";
 import { useI18n } from "../i18n";
 
 type Colors = PluginTheme["colors"];
@@ -740,64 +739,6 @@ const StreamItem = memo(function StreamItem({ item, context, typeVersion }: { it
     </>
   );
 });
-
-function isReducedMotion(): boolean {
-  try {
-    return typeof prefersReducedMotion === "function" && prefersReducedMotion();
-  } catch {
-    return false;
-  }
-}
-
-/** 精致化回到底部按钮：36x36 细边框悬浮圆钮，尊重系统减弱动效偏好。 */
-function ScrollToBottomButton({ colors, visible, onPress }: { colors: Colors; visible: boolean; onPress(): void }) {
-  const { t } = useI18n();
-  const reduced = isReducedMotion();
-  const opacity = useRef(new Animated.Value(visible ? 1 : 0)).current;
-  const [mounted, setMounted] = useState(visible);
-  useEffect(() => {
-    if (visible) setMounted(true);
-    if (Platform.OS === "android" || reduced) {
-      opacity.setValue(visible ? 1 : 0);
-      if (!visible) setMounted(false);
-      return;
-    }
-    const animation = Animated.timing(opacity, { toValue: visible ? 1 : 0, duration: 160, useNativeDriver: Platform.OS !== "web" });
-    animation.start(({ finished }) => finished && !visible && setMounted(false));
-    return () => animation.stop();
-  }, [visible, opacity, reduced]);
-  if (!mounted) return null;
-  const tokens = nativeTokens(colors);
-  return (
-    <View pointerEvents="box-none" style={{ position: "absolute", left: 0, right: 0, bottom: 16, alignItems: "center" }}>
-      <Animated.View style={{ opacity }}>
-        <Pressable
-          accessibilityRole="button"
-          accessibilityLabel={t("chat.scrollToBottom")}
-          {...tooltip(t("chat.scrollToBottom"))}
-          onPress={onPress}
-          style={({ pressed }) => ({
-            width: 36,
-            height: 36,
-            borderRadius: 18,
-            borderWidth: 1,
-            borderColor: colors.border,
-            backgroundColor: pressed ? colors.surface2 : colors.surface1,
-            alignItems: "center",
-            justifyContent: "center",
-            shadowColor: tokens.dark ? "rgba(0, 0, 0, 0.35)" : "rgba(0, 0, 0, 0.08)",
-            shadowOffset: { width: 0, height: 2 },
-            shadowRadius: tokens.dark ? 6 : 8,
-            shadowOpacity: 1,
-            elevation: 2,
-          })}
-        >
-          <Icon name="ChevronDown" size={18} color={colors.foreground} />
-        </Pressable>
-      </Animated.View>
-    </View>
-  );
-}
 
 /** agent-panel.tsx TimelineSyncErrorCallout. */
 function SyncErrorCallout({ colors, retrying, onRetry }: { colors: Colors; retrying: boolean; onRetry(): void }) {

@@ -384,6 +384,8 @@ export interface ChatMenuActions {
   onArchive(): Promise<void>;
   onRestore?: () => Promise<void>;
   onContinueNewChat?: () => Promise<void>;
+  /** 由主容器负责二次确认与永久删除。 */
+  onDelete?: () => Promise<void>;
 }
 
 /** The chat menu, after Paseo's workspace menu (sidebar/sidebar-workspace-menu.tsx). */
@@ -418,6 +420,12 @@ export function chatMenuEntries(actions: ChatMenuActions): MenuEntry[] {
     }
   } else {
     entries.push({ label: t("common.archive"), icon: "Archive", pendingLabel: t("common.archiving"), onSelect: actions.onArchive });
+  }
+  if (actions.onDelete) {
+    entries.push(
+      { kind: "separator" },
+      { label: t("menu.deleteChat"), icon: "Trash2", destructive: true, pendingLabel: t("common.deleting"), onSelect: actions.onDelete },
+    );
   }
   return entries;
 }

@@ -514,3 +514,33 @@ export const transferProposalDismissRpc = defineRpc({
     ok: z.literal(true),
   }),
 });
+
+// ---------------------------------------------------------------- local files
+
+/** 在本机宿主通过系统默认应用打开本地文件或目录（仅允许绝对路径/file://，服务端使用 execFile 防注入）。 */
+export const openLocalPathRpc = defineRpc({
+  name: "bots.files.open-local-path",
+  input: z.object({
+    path: z.string().trim().min(1).max(4096),
+  }),
+  output: z.object({
+    ok: z.boolean(),
+    resolvedPath: z.string().nullable().default(null),
+    code: z.enum(["ok", "not_found", "invalid_path", "open_failed"]).default("ok"),
+    error: z.string().nullable().default(null),
+  }),
+});
+
+/** 永久删除私聊时，清理插件侧保存的明文历史镜像并阻止该会话晚到写入（必须校验目标宿主归属，禁止跨宿主误删）。 */
+export const chatPurgeHistoryRpc = defineRpc({
+  name: "bots.chat.purge-history",
+  input: z.object({
+    chatId: z.string().trim().min(1).max(200),
+    botId: BotId.optional(),
+    hostId: z.string().trim().min(1).max(200).optional(),
+  }),
+  output: z.object({
+    ok: z.literal(true),
+    skipped: z.boolean().default(false),
+  }),
+});

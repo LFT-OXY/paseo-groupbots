@@ -19,7 +19,7 @@ import { BotsHost } from "./server/host";
 import { registerInteractions } from "./server/interactions";
 import { registerHandoffs } from "./server/handoffs";
 import { connectSchedulerHost, createLocalDaemonBridge } from "./server/connection";
-import { forkChatWithModel, setChatModel, setChatThinking } from "./server/session-model";
+import { forkChatWithModel, purgeChatHistoryForHost, setChatModel, setChatThinking } from "./server/session-model";
 import { dismissTransferProposal, transferChat } from "./server/transfer";
 import { Relay } from "./server/relay";
 import { acceptProposal, dismissProposal, getProposal, prepareProposal, registerProposalNotifications } from "./server/proposals";
@@ -27,11 +27,13 @@ import { BOT_TOOLS } from "./server/tools";
 import { attachGroupOrchestrator } from "./server/tools/group";
 import { GroupStore } from "./server/group-store";
 import { GroupOrchestrator, registerGroupOrchestrator } from "./server/group-orchestrator";
+import { openLocalPath } from "./server/open-local-path";
 import {
   groupListRpc,
   groupGetRpc,
   groupCreateRpc,
   groupUpdateRpc,
+  groupDeleteRoomRpc,
   groupInviteRpc,
   groupRemoveMemberRpc,
   groupSendRpc,
@@ -52,6 +54,7 @@ import {
   chatSetModelRpc,
   chatSetThinkingRpc,
   chatForkWithModelRpc,
+  chatPurgeHistoryRpc,
   commandAllowRpc,
   commandListRpc,
   commandRemoveRpc,
@@ -70,6 +73,7 @@ import {
   memoryUndoRpc,
   memoryWriteRpc,
   mountRpc,
+  openLocalPathRpc,
   mcpProbeRpc,
   mcpSourcesRpc,
   proposalAcceptRpc,
@@ -156,6 +160,11 @@ export default function contribute(server: PluginServerContext) {
     attach(context);
     return groups.update(input);
   });
+  server.handle(groupDeleteRoomRpc, async ({ roomId }, context) => {
+    attach(context);
+    await groups.deleteRoom(roomId);
+    return { ok: true as const, roomId };
+  });
   server.handle(groupInviteRpc, (input, context) => {
     attach(context);
     return groups.invite(input);
@@ -197,6 +206,8 @@ export default function contribute(server: PluginServerContext) {
     return groups.libraryPreview(input);
   });
 
+  server.handle(openLocalPathRpc, ({ path }) => openLocalPath(path));
+
   server.handle(helloRpc, (_input, context) => {
     attach(context);
     return { scheduler: scheduler.running };
@@ -212,6 +223,10 @@ export default function contribute(server: PluginServerContext) {
   server.handle(chatForkWithModelRpc, (input, context) => {
     attach(context);
     return forkChatWithModel(host, relay, localDaemonBridge, input);
+  });
+  server.handle(chatPurgeHistoryRpc, (input, context) => {
+    attach(context);
+    return purgeChatHistoryForHost(host, input);
   });
   server.handle(chatTransferRpc, (input, context) => {
     attach(context);

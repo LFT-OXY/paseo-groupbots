@@ -267,6 +267,8 @@ export const BotListUiSchema = z.object({
   pinnedRooms: z.array(z.string()).default([]),
   /** 融合会话流左侧边栏持久化的筛选 Tab。 */
   streamFilter: StreamFilterSchema.default("all"),
+  /** 已永久删除的私聊会话墓碑键集合（格式 `${hostKey}:${chatId}`，在 Bots 中永久过滤隐藏）。 */
+  deletedChatKeys: z.array(z.string()).default([]),
 });
 export type BotListUi = z.infer<typeof BotListUiSchema>;
 

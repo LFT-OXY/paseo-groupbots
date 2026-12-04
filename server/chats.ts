@@ -32,6 +32,7 @@ export async function startChat(
     images?: { data: string; mimeType: string }[];
     attachments?: WireAttachment[];
     modelOverride?: ChatModelOverride | null;
+    beforeCreate?: () => Promise<void>;
   },
 ): Promise<string> {
   const paseo = host.requirePaseo();
@@ -53,6 +54,7 @@ export async function startChat(
     systemPrompt: system,
     title: input.title,
     labels: input.labels,
+    beforeCreate: input.beforeCreate,
     ...(input.images?.length ? { images: input.images } : {}),
     ...(input.attachments?.length ? { attachments: input.attachments } : {}),
     ...(input.modelOverride !== undefined ? { modelOverride: input.modelOverride } : {}),

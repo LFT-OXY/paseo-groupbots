@@ -1,15 +1,16 @@
 import type { PluginTheme } from "@getpaseo/plugin";
 import { Icon, ScrollView } from "@getpaseo/plugin/client/ui";
 import { useQueries } from "@tanstack/react-query";
-import { useMemo, useRef, useState } from "react";
+import { useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { Pressable, Text, View, type LayoutRectangle } from "react-native";
 import type { Bot, BotListUi, StreamFilter } from "../../shared/bot";
-import { resolveChatTitle } from "../../shared/chat";
+import { isChatDeleted, resolveChatTitle } from "../../shared/chat";
+import { getChatDeletionVersion, isChatDeletionPending, subscribeChatDeletions } from "../lib/delete-chat";
 import type { GroupRoomSummary, NeedsYouReason } from "../../shared/group-room";
 import { chatBucket } from "../../shared/sidebar";
 import { Avatar } from "../Avatar";
 import type { ChatMenuContext, MenuSource, Selection } from "../BotSidebar";
-import { listBotChats, type BotChat } from "../chat-directory";
+import { listArchivedBotChats, listBotChats, type BotChat } from "../chat-directory";
 import { useHostResolver, type LocalHost } from "../data";
 import { useI18n } from "../i18n";
 import { nativeTokens, useHover, withAlpha } from "../native";
@@ -74,6 +75,7 @@ export function buildUnifiedStreamItems(input: {
   chatTitles: Readonly<Record<string, string>>;
   fallbackChatTitle: string;
   includeArchived?: boolean;
+  deletedChatKeys?: readonly string[];
 }): UnifiedStreamItem[] {
   const { rooms, directChats, botsById, pinnedRoomIds, pinnedChatIds, chatTitles, fallbackChatTitle } = input;
   const items: UnifiedStreamItem[] = [];
@@ -101,7 +103,7 @@ export function buildUnifiedStreamItems(input: {
   }
 
   for (const record of directChats) {
-    if (record.chat.archivedAt) continue;
+    if ((record.chat.archivedAt && !input.includeArchived) || isChatDeleted(input.deletedChatKeys, record.hostKey, record.chat.id) || isChatDeletionPending(record.hostKey, record.chat.id)) continue;
     const title = resolveChatTitle({
       hostKey: record.hostKey,
       chatId: record.chat.id,
@@ -110,8 +112,8 @@ export function buildUnifiedStreamItems(input: {
       fallback: fallbackChatTitle,
     });
     const bucket = chatBucket(record.chat);
-    const needsYou = bucket === "needs_input" || (record.chat.pendingPermissions?.length ?? 0) > 0;
-    const running = bucket === "running";
+    const needsYou = !record.chat.archivedAt && (bucket === "needs_input" || (record.chat.pendingPermissions?.length ?? 0) > 0);
+    const running = !record.chat.archivedAt && bucket === "running";
     items.push({
       kind: "direct",
       key: `direct:${record.bot.id}:${record.chat.id}`,
@@ -162,6 +164,11 @@ export function countNeedsYou(items: readonly UnifiedStreamItem[]): number {
   return count;
 }
 
+export interface GroupMenuContext {
+  /** 已绑定目标群聊；主容器接入菜单并负责确认。 */
+  onDelete?: () => Promise<void>;
+}
+
 export interface StreamSidebarProps {
   colors: Colors;
   bots: readonly Bot[];
@@ -180,7 +187,9 @@ export interface StreamSidebarProps {
   onNewDirect(): void;
   onOpenTalent(): void;
   onOpenSettings?(): void;
-  onGroupMenu?(room: GroupRoomSummary, anchor: LayoutRectangle, source: MenuSource): void;
+  onDeleteGroup?(room: GroupRoomSummary): Promise<void>;
+  onDeleteChat?(bot: Bot, chat: PaseoAgent): Promise<void>;
+  onGroupMenu?(room: GroupRoomSummary, anchor: LayoutRectangle, source: MenuSource, context: GroupMenuContext): void;
   onChatMenu?(bot: Bot, chat: PaseoAgent, anchor: LayoutRectangle, source: MenuSource, context: ChatMenuContext): void;
 }
 
@@ -204,8 +213,11 @@ export function StreamSidebar({
   onOpenSettings,
   onGroupMenu,
   onChatMenu,
+  onDeleteGroup,
+  onDeleteChat,
 }: StreamSidebarProps) {
   const { t } = useI18n();
+  const deletionVersion = useSyncExternalStore(subscribeChatDeletions, getChatDeletionVersion, getChatDeletionVersion);
   const tokens = nativeTokens(colors);
   const menu = useMenu();
   const openLibrary = useOpenLibrary();
@@ -218,6 +230,8 @@ export function StreamSidebar({
     else setLocalFilter(next);
   };
   const newButtonRef = useRef<View>(null);
+  const deletedKeysRef = useRef(listUi.deletedChatKeys);
+  deletedKeysRef.current = listUi.deletedChatKeys;
 
   const visibleBots = useMemo(() => bots.filter((bot) => !bot.archived), [bots]);
   const botsById = useMemo(() => new Map(bots.map((bot) => [bot.id, bot])), [bots]);
@@ -230,7 +244,18 @@ export function StreamSidebar({
         queryKey: ["paseo-bots", "chats", botHost.key, bot.id] as const,
         enabled: Boolean(botHost.api),
         refetchInterval: botHost.isLocal ? false : 15_000,
-        queryFn: ({ signal }: { signal: AbortSignal }) => listBotChats(botHost.api!, bot.id, signal, botHost.key),
+        queryFn: ({ signal }: { signal: AbortSignal }) => listBotChats(botHost.api!, bot.id, signal, botHost.key, () => deletedKeysRef.current),
+      };
+    }),
+  });
+
+  const archivedChatQueries = useQueries({
+    queries: visibleBots.map((bot) => {
+      const botHost = resolveHost(bot.hostId);
+      return {
+        queryKey: ["paseo-bots", "archived-chats", botHost.key, bot.id] as const,
+        enabled: Boolean(botHost.api) && listUi.showArchived,
+        queryFn: ({ signal }: { signal: AbortSignal }) => listArchivedBotChats(botHost.api!, bot.id, signal, botHost.key, () => deletedKeysRef.current),
       };
     }),
   });
@@ -240,13 +265,13 @@ export function StreamSidebar({
     for (let i = 0; i < visibleBots.length; i += 1) {
       const bot = visibleBots[i]!;
       const botHost = resolveHost(bot.hostId);
-      const chats = chatQueries[i]?.data ?? [];
+      const chats = [...(chatQueries[i]?.data ?? []), ...(listUi.showArchived ? archivedChatQueries[i]?.data ?? [] : [])];
       for (const chat of chats) {
         out.push({ bot, hostKey: botHost.key, chat });
       }
     }
     return out;
-  }, [visibleBots, chatQueries, resolveHost]);
+  }, [visibleBots, chatQueries, archivedChatQueries, listUi.showArchived, resolveHost]);
 
   const pinnedRoomIds = useMemo(() => new Set(listUi.pinnedRooms ?? []), [listUi.pinnedRooms]);
   const pinnedChatIds = useMemo(() => new Set(listUi.pinnedChats.map((pin) => pin.chatId)), [listUi.pinnedChats]);
@@ -262,8 +287,9 @@ export function StreamSidebar({
         chatTitles: listUi.chatTitles,
         fallbackChatTitle: t("chat.newChat"),
         includeArchived: listUi.showArchived,
+        deletedChatKeys: listUi.deletedChatKeys,
       }),
-    [rooms, directRecords, botsById, pinnedRoomIds, pinnedChatIds, listUi.chatTitles, listUi.showArchived, t],
+    [rooms, directRecords, botsById, pinnedRoomIds, pinnedChatIds, listUi.chatTitles, listUi.showArchived, listUi.deletedChatKeys, t, deletionVersion],
   );
 
   const needsYouCount = useMemo(() => countNeedsYou(allItems), [allItems]);
@@ -312,11 +338,12 @@ export function StreamSidebar({
         }}
         onMenu={(anchor, source) => {
           if (item.kind === "group") {
-            onGroupMenu?.(item.room, anchor, source);
+            onGroupMenu?.(item.room, anchor, source, { onDelete: onDeleteGroup ? () => onDeleteGroup(item.room) : undefined });
           } else {
             onChatMenu?.(item.bot, item.chat, anchor, source, {
               siblings: [],
               pinned: item.pinned,
+              onDelete: onDeleteChat ? () => onDeleteChat(item.bot, item.chat) : undefined,
             });
           }
         }}
@@ -625,7 +652,7 @@ function StreamRow({
                 color: colors.foreground,
               }}
             >
-              {item.title}{item.kind === "group" && item.room.archivedAt ? " · 已归档" : ""}
+              {item.title}{(item.kind === "group" ? item.room.archivedAt : item.chat.archivedAt) ? " · 已归档" : ""}
             </Text>
             {item.pinned ? <Icon name="Pin" size={11} color={colors.foregroundMuted} /> : null}
           </View>

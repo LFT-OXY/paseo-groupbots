@@ -10,16 +10,16 @@ import { randomSeed } from "../shared/avatar";
 import { applyDefaults, applyModelOverride, DEFAULT_BOT_DEFAULTS, DEFAULT_BOT_LIST_UI, EMPTY_LIBRARY, newBotId, newGroupId, presetFromBot, pushHistory, type Bot, type BotGroup, type BotListUi, type ChatDensity, type Library } from "../shared/bot";
 import { saveTeam, tabOf, teamTabs, withoutBot } from "../shared/groups";
 import { addImportedBots } from "../shared/library";
-import { chatTitleKey, MAX_TITLE_CHARS, normalizeChatTitle, resolveChatTitle, setChatTitleOverride, startBotChat, syncBotWorkspaceTitle } from "../shared/chat";
+import { chatTitleKey, isChatDeleted, MAX_TITLE_CHARS, normalizeChatTitle, resolveChatTitle, setChatTitleOverride, startBotChat, syncBotWorkspaceTitle } from "../shared/chat";
 import { moveKey } from "../shared/sidebar";
 import { chatTranscript } from "../shared/transcript";
-import { chatForkWithModelRpc, ensureBotHomeRpc, mountRpc, exportBotRpc, importBotRpc, importTeamRpc, systemPromptRpc } from "../shared/rpc";
+import { chatPurgeHistoryRpc, chatForkWithModelRpc, ensureBotHomeRpc, mountRpc, exportBotRpc, importBotRpc, importTeamRpc, systemPromptRpc } from "../shared/rpc";
 import { botFromPreset, newBot } from "../shared/templates";
 import { AvatarTheme } from "./Avatar";
 import { botMenuEntries, chatMenuEntries, ExportDialog, NewBotDialog, RenameDialog } from "./BotDialogs";
 import { BotSidebar, type ChatMenuContext, type MenuSource, type Selection } from "./BotSidebar";
 import { ChatPane, type OutgoingMessage } from "./ChatPane";
-import { invalidateBotChatQueries, restoreArchivedAgent, useBotHost, useChatInvalidation, useHostResolver, useProviders, type BotHost, type LocalHost } from "./data";
+import { invalidateBotChatQueries, restoreArchivedAgent, useBotHost, useChatInvalidation, useHostResolver, useProviders, useDeletedChatKeys, type BotHost, type LocalHost } from "./data";
 import { takeIntent } from "./intent";
 import { LibraryView } from "./library/LibraryView";
 import { LibraryNavigation, type LibraryTarget } from "./navigation";
@@ -44,17 +44,26 @@ import { newUuid } from "../shared/uuid";
 import { ui, useTypeScale } from "./typography";
 import { mergeBotEdit, type BotEdit } from "../shared/bot-edits";
 import { useSurfaceVisibility } from "./useSurfaceVisibility";
-import { useDraftStore, insertDraftText } from "./chat/composer/drafts";
+import { useDraftStore, insertDraftText, clearQueuedMessages } from "./chat/composer/drafts";
 import { composerDraftKey } from "./chat/composer/logic";
 import { beginDraftCreation } from "./chat/composer/draft-creation";
 import { copyOptimisticTo, enqueueOptimistic, optimisticChatKey, recordDraftStarted, removeOptimistic, useDraftStartedChatId } from "./chat/optimistic";
 import { setI18nHostScope, syncLanguagePreference, useI18n } from "./i18n";
 import { applyPendingChatTitles, mergeSidebarUi } from "./ui-state";
-import { DEFAULT_GROUP_LOOP_CAP, type GroupRoomSummary } from "../shared/group-room";
-import { useGroupActions, useGroupRoomSnapshot, useGroupRooms } from "./group/data";
+import { DEFAULT_GROUP_LOOP_CAP, groupDeleteRoomRpc, type GroupRoomSummary } from "../shared/group-room";
+import { GROUP_ROOMS_QUERY_KEY, groupRoomQueryKey, useGroupActions, useGroupRoomSnapshot, useGroupRooms } from "./group/data";
 import { StreamSidebar } from "./group/StreamSidebar";
 import { TalentDirectoryView } from "./group/TalentDirectoryView";
 import { GroupChatPane } from "./group/GroupChatPane";
+import { bindViewMemoryStorage, isGroupListSettled, getLastActiveView, setLastActiveView, resolveLastActiveView, clearGroupViewMemory, clearDirectViewMemory } from "./lib/view-memory";
+import { clearScrollMemory, directScrollMemoryKey, groupScrollMemoryKey } from "./lib/scroll-memory";
+import { groupDraftKey, groupDrafts } from "./group/drafts";
+import { useDeviceStorage } from "./chat/composer/storage";
+import { blockChatSends, unblockChatSends } from "./chat/composer/deletion";
+import { isQueuePaused, setQueuePaused } from "./chat/composer/queue-pause";
+import { stopAgent } from "./stop-agent";
+import { archiveAndPersistDeletedChat, assertChatNotDeleted, bindChatDeletionStorage, deleteChatUi, getPendingChatDeletions, isChatDeletionPending, isChatDeletionStorageReady, latestDeletedChatKeys, subscribeChatDeletions } from "./lib/delete-chat";
+import { MarkdownHostProvider } from "./Markdown";
 import { CreateGroupDialog, PickDirectBotDialog, PromoteToGroupDialog } from "./group/GroupDialogs";
 
 type Colors = PluginTheme["colors"];
@@ -65,6 +74,8 @@ const SETUP_PROMPT =
 
 /** Autosave delay after the last edit in the settings panel. */
 const SAVE_DELAY_MS = 600;
+// SDK 未暴露设备本机标识；只缓存用户明确确认过的宿主，不按标签或 isLocal 猜测。
+const confirmedDeviceHosts = new Set<string>();
 
 interface BotsSurfaceProps extends PluginScreenProps {
   screen?: BotScreen;
@@ -98,6 +109,22 @@ function BotsSurfaceContent({ theme, layout, host, navigation, params, screen = 
   const localProviders = useProviders(localBotHost);
   const resolveHost = useHostResolver(localHost);
   const draftStore = useDraftStore();
+  const deviceStorage = useDeviceStorage();
+  const purgeChatHistory = useRpc(chatPurgeHistoryRpc);
+  const [deletionVersion, setDeletionVersion] = useState(0);
+  useEffect(() => subscribeChatDeletions(() => setDeletionVersion((value) => value + 1)), []);
+  const deletionHostKeys = settings.status === "ready" ? [...new Set([host.id, ...settings.values.bots.map((bot) => resolveHost(bot.hostId).key)])] : [host.id];
+  const deletionHostSignature = JSON.stringify(deletionHostKeys);
+  useEffect(() => {
+    let alive = true;
+    void Promise.all(deletionHostKeys.map((hostKey) => bindChatDeletionStorage(hostKey, deviceStorage)))
+      .catch((error: unknown) => { if (alive) toast.error(errorText(error)); });
+    return () => { alive = false; };
+  }, [deletionHostSignature, deviceStorage]);
+  const deleteGroupRoom = useRpc(groupDeleteRoomRpc);
+  const [memoryReady, setMemoryReady] = useState(false);
+  const [viewRestored, setViewRestored] = useState(false);
+  const restoredMemory = useRef(false);
   const exportBot = useRpc(exportBotRpc);
   const importBot = useRpc(importBotRpc);
   const importTeam = useRpc(importTeamRpc);
@@ -286,10 +313,12 @@ function BotsSurfaceContent({ theme, layout, host, navigation, params, screen = 
     }
     if (!state.compact) return false;
     if (state.teamMap) {
+      setLastActiveView(host.id, null);
       setTeamMap(false);
       return true;
     }
     if (state.selection) {
+      setLastActiveView(host.id, null);
       setSelection(null);
       return true;
     }
@@ -323,20 +352,83 @@ function BotsSurfaceContent({ theme, layout, host, navigation, params, screen = 
   const handoffRoutedRef = useRef<string | null>(null);
   useEffect(() => {
     if (settings.status !== "ready" || params.handoff !== "1" || !params.botId || !params.chatId) return;
-    const key = `${params.botId}:${params.chatId}`;
-    if (handoffRoutedRef.current === key) return;
-    handoffRoutedRef.current = key;
-    if (!settings.values.ui?.openChatsInPaseo || !navigation?.openAgent) return;
     const bot = settings.values.bots.find((entry) => entry.id === params.botId);
     if (!bot) return;
     const botHost = resolveHost(bot.hostId);
-    if (!botHost.online) return;
+    if (!isChatDeletionStorageReady(botHost.key, deviceStorage)) return;
+    const key = JSON.stringify([botHost.key, params.botId, params.chatId]);
+    if (handoffRoutedRef.current === key) return;
+    handoffRoutedRef.current = key;
+    if (!settings.values.ui?.openChatsInPaseo || !navigation?.openAgent) return;
+    if (!botHost.online || isChatDeleted(latestDeletedChatKeys(() => latest.current.status === "ready" ? latest.current.values.ui?.deletedChatKeys : []), botHost.key, params.chatId)) return;
     try {
       navigation.openAgent({ agentId: params.chatId, serverId: botHost.key });
     } catch {
       // 导航异常时安全停留在当前内嵌会话页
     }
-  }, [settings.status, settings.status === "ready" ? settings.values.ui?.openChatsInPaseo : false, params.handoff, params.botId, params.chatId, navigation]);
+  }, [deletionVersion, deviceStorage, settings, params.handoff, params.botId, params.chatId, navigation]);
+
+  useEffect(() => {
+    let alive = true;
+    setMemoryReady(false);
+    setViewRestored(false);
+    restoredMemory.current = false;
+    void bindViewMemoryStorage(host.id, deviceStorage).then(() => {
+      if (alive) setMemoryReady(true);
+    }).catch((error: unknown) => {
+      if (alive) { toast.error(errorText(error)); }
+    });
+    return () => { alive = false; };
+  }, [host.id, deviceStorage]);
+
+  useEffect(() => {
+    if (!memoryReady || settings.status !== "ready" || !deletionHostKeys.every((key) => isChatDeletionStorageReady(key, deviceStorage)) || restoredMemory.current) return;
+    const saved = getLastActiveView(host.id);
+    if (!layout.compact && !params.botId && !params.screen && screen === "bots") {
+      if (saved?.kind === "group" && isStreamMode && !isGroupListSettled(groupRoomsQuery)) return;
+      const view = resolveLastActiveView(saved, {
+        roomIds: (groupRoomsQuery.data ?? []).map((room) => room.id),
+        botIds: settings.values.bots.map((bot) => bot.id), streamMode: isStreamMode,
+        isDeleted: (botId, chatId) => {
+          const bot = settings.values.bots.find((entry) => entry.id === botId);
+          return Boolean(bot && isChatDeleted(latestDeletedChatKeys(settings.values.ui?.deletedChatKeys), resolveHost(bot.hostId).key, chatId));
+        },
+      });
+      if (view?.kind === "group") setActiveGroupRoomId(view.roomId);
+      else if (view?.kind === "direct") setSelection({ botId: view.botId, chatId: view.chatId });
+      else if (view?.kind === "talent") setTalentOpen(true);
+      else if (view?.kind === "teamMap") setTeamMap(true);
+      if (!view && saved) setLastActiveView(host.id, null);
+    }
+    restoredMemory.current = true;
+    setViewRestored(true);
+  }, [memoryReady, settings, deletionVersion, deviceStorage, groupRoomsQuery.data, groupRoomsQuery.isSuccess, groupRoomsQuery.isFetching, host.id, isStreamMode, layout.compact, params.botId, params.screen, screen]);
+
+  useEffect(() => {
+    if (!memoryReady || !viewRestored || settings.status !== "ready") return;
+    if (!teamMap && !talentOpen && !activeGroupRoomId && !selection) return;
+    setLastActiveView(host.id, teamMap ? { kind: "teamMap" } : talentOpen ? { kind: "talent" } : activeGroupRoomId ? { kind: "group", roomId: activeGroupRoomId } : selection ? { kind: "direct", botId: selection.botId, chatId: selection.chatId } : null);
+  }, [memoryReady, viewRestored, host.id, activeGroupRoomId, selection, talentOpen, teamMap, settings.status]);
+
+  useEffect(() => {
+    if (!activeGroupRoomId || !isGroupListSettled(groupRoomsQuery)) return;
+    if (!groupRoomsQuery.data?.some((room) => room.id === activeGroupRoomId)) {
+      clearGroupViewMemory(host.id, activeGroupRoomId);
+      setActiveGroupRoomId(null);
+    }
+  }, [activeGroupRoomId, groupRoomsQuery.data, groupRoomsQuery.isSuccess, groupRoomsQuery.isFetching, host.id]);
+
+  useEffect(() => {
+    if (!selection?.chatId || settings.status !== "ready") return;
+    const bot = settings.values.bots.find((entry) => entry.id === selection.botId);
+    const deleted = latestDeletedChatKeys([...(settings.values.ui?.deletedChatKeys ?? []), ...(uiOverride?.deletedChatKeys ?? [])]);
+    if (!bot || isChatDeleted(deleted, resolveHost(bot.hostId).key, selection.chatId)) {
+      setSelection(null);
+      setPanel({ open: false, section: null });
+      setReturnToGroup(null);
+      setLastActiveView(host.id, null);
+    }
+  }, [selection, settings, uiOverride?.deletedChatKeys, host.id, deletionVersion]);
 
   if (settings.status !== "ready") {
     return (
@@ -386,9 +478,10 @@ function BotsSurfaceContent({ theme, layout, host, navigation, params, screen = 
   /** Opens a chat in Paseo's native agent view when the host is online and navigation supports it. */
   const openChatInPaseo = (bot: Bot, chatId: string): boolean => {
     const openAgent = navigation?.openAgent;
-    if (!openAgent) return false;
+    if (latest.current.status !== "ready" || !openAgent) return false;
     const botHost = resolveHost(bot.hostId);
-    if (!botHost.online) return false;
+    if (!isChatDeletionStorageReady(botHost.key, deviceStorage)) return false;
+    if (!botHost.online || isChatDeleted(latestDeletedChatKeys(() => latest.current.status === "ready" ? latest.current.values.ui?.deletedChatKeys : []), botHost.key, chatId)) return false;
     try {
       openAgent({ agentId: chatId, serverId: botHost.key });
       return true;
@@ -404,6 +497,8 @@ function BotsSurfaceContent({ theme, layout, host, navigation, params, screen = 
     options?: { forceEmbedded?: boolean; returnToGroup?: { roomId: string; roomName: string } | null },
   ) => {
     const bot = allBots.find((entry) => entry.id === next.botId);
+    if (next.chatId && (!bot || isChatDeleted(latestDeletedChatKeys(currentUi().deletedChatKeys), resolveHost(bot.hostId).key, next.chatId))) return;
+    setLastActiveView(host.id, { kind: "direct", botId: next.botId, chatId: next.chatId });
     const openInPaseo = (latest.current.status === "ready" ? latest.current.values.ui?.openChatsInPaseo : undefined) ?? persistedUi.openChatsInPaseo;
     if (!options?.forceEmbedded && openInPaseo && next.chatId !== null && bot && openChatInPaseo(bot, next.chatId)) {
       return;
@@ -426,12 +521,30 @@ function BotsSurfaceContent({ theme, layout, host, navigation, params, screen = 
   };
 
   const selectGroup = (roomId: string) => {
+    setLastActiveView(host.id, { kind: "group", roomId });
     setReturnToGroup(null);
     setActiveGroupRoomId(roomId);
     setTalentOpen(false);
     setTeamMap(false);
     setSelection(null);
     setPanel({ open: false, section: null });
+  };
+
+  const deleteGroup = async (room: GroupRoomSummary) => {
+    if (!(await confirmDialog({ title: t("group.delete.title"), message: t("group.delete.message", { name: room.name }), confirmLabel: t("common.delete"), cancelLabel: t("common.cancel"), destructive: true }))) return;
+    try {
+      await deleteGroupRoom({ roomId: room.id });
+      groupDrafts.delete(groupDraftKey(host.id, room.id));
+      clearScrollMemory(groupScrollMemoryKey(room.id, host.id));
+      clearScrollMemory(groupScrollMemoryKey(room.id));
+      clearGroupViewMemory(host.id, room.id);
+      setActiveGroupRoomId((current) => current === room.id ? null : current);
+      setReturnToGroup((current) => current?.roomId === room.id ? null : current);
+      updateUi((current) => ({ ...current, pinnedRooms: current.pinnedRooms.filter((id) => id !== room.id) }));
+      queryClient.removeQueries({ queryKey: groupRoomQueryKey(room.id) });
+      queryClient.setQueriesData<GroupRoomSummary[]>({ queryKey: GROUP_ROOMS_QUERY_KEY }, (rooms) => rooms?.filter((entry) => entry.id !== room.id));
+      await queryClient.invalidateQueries({ queryKey: GROUP_ROOMS_QUERY_KEY });
+    } catch (error) { toast.error(errorText(error)); }
   };
 
   const openGroupMenu = (room: GroupRoomSummary, anchor: LayoutRectangle, source: MenuSource) => {
@@ -475,6 +588,8 @@ function BotsSurfaceContent({ theme, layout, host, navigation, params, screen = 
               .catch((err: unknown) => toast.error(errorText(err)));
           },
         },
+        { kind: "separator" },
+        { label: t("group.delete.title"), icon: "Trash2", destructive: true, onSelect: () => void deleteGroup(room) },
       ],
     });
   };
@@ -665,12 +780,14 @@ function BotsSurfaceContent({ theme, layout, host, navigation, params, screen = 
       hostKey: botHost.key,
       botId: bot.id,
       chatId,
+      deletedChatKeys: () => currentUi().deletedChatKeys ?? [],
       refreshChat,
     });
     toast.show(t("archive.restored"), { variant: "success" });
   };
 
   const continueArchivedChat = async (bot: Bot, botHost: BotHost, chatId: string) => {
+    assertChatNotDeleted(botHost.key, chatId, () => currentUi().deletedChatKeys ?? []);
     if (!botHost.isLocal) {
       toast.error(t("model.remoteUnsupported"));
       throw new Error(t("model.remoteUnsupported"));
@@ -710,6 +827,7 @@ function BotsSurfaceContent({ theme, layout, host, navigation, params, screen = 
 
     const ok = await commit((values) => {
       const latestPersisted = values.ui ?? DEFAULT_BOT_LIST_UI;
+      if (isChatDeleted(latestPersisted.deletedChatKeys, target.host.key, target.chatId)) return values;
       return {
         ...values,
         ui: {
@@ -726,6 +844,63 @@ function BotsSurfaceContent({ theme, layout, host, navigation, params, screen = 
     const agentRef = target.host.api?.agents.ref(target.chatId) as { setMetadata?: (meta: Record<string, unknown>) => Promise<unknown> } | undefined;
     if (typeof agentRef?.setMetadata === "function") {
       void agentRef.setMetadata({ botChatTitle: normalized || null }).catch(() => {});
+    }
+  };
+
+  const deleteDirectChat = async (bot: Bot, botHost: BotHost, chat: PaseoAgent) => {
+    const title = resolveChatTitle({ hostKey: botHost.key, chatId: chat.id, nativeTitle: chat.title, chatTitles: currentUi().chatTitles, fallback: t("chat.newChat") });
+    const retrying = isChatDeletionPending(botHost.key, chat.id);
+    if (!retrying && !(await confirmDialog({ title: t("dialog.deleteChat.title"), message: t("dialog.deleteChat.message", { title }), confirmLabel: t("common.delete"), cancelLabel: t("common.cancel"), destructive: true }))) return;
+    if (!retrying && !botHost.api) { toast.error(t("common.hostNotConnected")); return; }
+    const draftKey = composerDraftKey(botHost.key, bot.id, chat.id);
+    const wasPaused = isQueuePaused(draftKey);
+    let deleted = false;
+    setQueuePaused(draftKey, true);
+    try {
+      await blockChatSends(draftKey);
+      const agent = botHost.api?.agents.ref(chat.id);
+      let stageError: unknown;
+      try { await archiveAndPersistDeletedChat({
+        hostKey: botHost.key, chatId: chat.id, botId: bot.id, title,
+        needsPurge: (!bot.hostId || bot.hostId === host.id) && botHost.key === host.id,
+        archive: async () => { await stopAgent(botHost.api!, chat.id); await agent!.archive(); },
+        // RPC 只运行在插件宿主；远程目标绝不能清理本机同 ID 镜像。
+        purge: async () => {
+          if ((bot.hostId && bot.hostId !== host.id) || botHost.key !== host.id) return;
+          return purgeChatHistory({ chatId: chat.id, botId: bot.id, hostId: botHost.key });
+        },
+        save: () => commit((values) => {
+          const cleaned = deleteChatUi({ ui: values.ui ?? DEFAULT_BOT_LIST_UI, bookmarks: values.bookmarks, hostKey: botHost.key, botId: bot.id, chatId: chat.id });
+          return { ...values, ...cleaned };
+        }),
+      }); } catch (error) {
+        if (!isChatDeletionPending(botHost.key, chat.id)) throw error;
+        stageError = error;
+      }
+      deleted = true;
+      clearQueuedMessages(draftKey);
+      const cleanedUi = deleteChatUi({ ui: currentUi(), bookmarks: [], hostKey: botHost.key, botId: bot.id, chatId: chat.id }).ui;
+      uiRef.current = cleanedUi;
+      setUiOverride(cleanedUi);
+      const pending = { ...pendingChatTitlesRef.current };
+      delete pending[chatTitleKey(botHost.key, chat.id)];
+      pendingChatTitlesRef.current = pending;
+      setPendingChatTitles(pending);
+      draftStore.set(composerDraftKey(botHost.key, bot.id, chat.id), null);
+      clearScrollMemory(directScrollMemoryKey(botHost.key, bot.id, chat.id));
+      clearDirectViewMemory(host.id, bot.id, chat.id);
+      const currentSelection = back.current.selection;
+      if (currentSelection?.botId === bot.id && currentSelection.chatId === chat.id) { setSelection(null); setPanel({ open: false, section: null }); setReturnToGroup(null); }
+      if (archiveUndo?.host.key === botHost.key && archiveUndo.chatId === chat.id) setArchiveUndo(null);
+      // 宿主元数据是补充墓碑；插件持久化墓碑成功后，不因旧宿主不支持元数据而撤销删除。
+      await agent?.setMetadata({ paseoBotsDeleted: true }).catch(() => {});
+      await invalidateBotChatQueries(queryClient, botHost.key, bot.id);
+      if (stageError) throw stageError;
+    } catch (error) {
+      toast.error(errorText(error));
+    }
+    finally {
+      if (!deleted && !isChatDeletionPending(botHost.key, chat.id)) { unblockChatSends(draftKey); setQueuePaused(draftKey, wasPaused); }
     }
   };
 
@@ -746,6 +921,7 @@ function BotsSurfaceContent({ theme, layout, host, navigation, params, screen = 
       entries: chatMenuEntries({
         pinned: context.pinned,
         archived,
+        onDelete: () => deleteDirectChat(bot, botHost, chat),
         onRename: () => setRenamingChat({ bot, host: botHost, chatId: chat.id, nativeTitle: chat.title ?? null }),
         onCopyPath: () => (chat.cwd ? copy(chat.cwd, t("chat.pathCopied")) : toast.error(t("chat.pathUnavailable"))),
         onCopyId: () => copy(chat.id, t("chat.chatIdCopied")),
@@ -769,7 +945,7 @@ function BotsSurfaceContent({ theme, layout, host, navigation, params, screen = 
             context.pinned ? unpin(current) : { ...current, pinnedChats: [...current.pinnedChats, { botId: bot.id, chatId: chat.id }] },
           ),
         move: context.pinned || listUi.chatSort !== "manual" ? null : { up: move(-1), down: move(1) },
-        onOpenInPaseo: openAgent && botHost.online ? () => openAgent({ agentId: chat.id, serverId: botHost.key }) : undefined,
+        onOpenInPaseo: openAgent && botHost.online ? () => { openChatInPaseo(bot, chat.id); } : undefined,
         onOpenInBots: listUi.openChatsInPaseo ? () => select({ botId: bot.id, chatId: chat.id }, panel, { forceEmbedded: true }) : undefined,
         onArchive: async () => {
           if (!botHost.api) {
@@ -865,6 +1041,8 @@ function BotsSurfaceContent({ theme, layout, host, navigation, params, screen = 
       }}
       onOpenSettings={openSettings ? () => openSettings("bots-settings") : undefined}
       onGroupMenu={openGroupMenu}
+      onDeleteGroup={deleteGroup}
+      onDeleteChat={(bot, chat) => deleteDirectChat(bot, resolveHost(bot.hostId), chat)}
       onChatMenu={openChatMenu}
     />
   ) : (
@@ -891,6 +1069,7 @@ function BotsSurfaceContent({ theme, layout, host, navigation, params, screen = 
       onNewBot={() => setCreating(true)}
       onBotMenu={openBotMenu}
       onChatMenu={openChatMenu}
+      onDeleteChat={(bot, chat) => deleteDirectChat(bot, resolveHost(bot.hostId), chat)}
       onDisplayMenu={openDisplayMenu}
       onEditTeam={setEditingTeam}
       onTeamMap={() => routed ? openScreen!(teamMapScreen()) : setTeamMap(true)}
@@ -902,7 +1081,14 @@ function BotsSurfaceContent({ theme, layout, host, navigation, params, screen = 
     ? { colors, tabs, openTab, onTab: (tab: string) => updateUi((current) => ({ ...current, tab })), onTeamMenu: openTeamMenu, onNewTeam: () => setEditingTeam("new" as const) }
     : null;
 
-  const selectedChat = () => selectedBot && selection ? (
+  const selectedChat = () => {
+    if (!selectedBot || !selection) return null;
+    const targetHost = resolveHost(selectedBot.hostId);
+    if (!isChatDeletionStorageReady(targetHost.key, deviceStorage)) {
+      return <ActivityIndicator accessibilityLabel={t("common.loading")} color={colors.foregroundMuted} />;
+    }
+    if (selection.chatId && isChatDeleted(latestDeletedChatKeys(currentUi().deletedChatKeys), targetHost.key, selection.chatId)) return null;
+    return (
     <SelectedChat
       key={`${selectedBot.hostId ?? host.id}:${selectedBot.id}:${selection.chatId ?? "new"}`}
       colors={colors}
@@ -962,7 +1148,8 @@ function BotsSurfaceContent({ theme, layout, host, navigation, params, screen = 
           : undefined
       }
     />
-  ) : null;
+    );
+  };
 
   const groupLoopCap = persistedUi.groupLoopCap ?? DEFAULT_GROUP_LOOP_CAP;
 
@@ -1016,6 +1203,7 @@ function BotsSurfaceContent({ theme, layout, host, navigation, params, screen = 
       bots={allBots}
       groups={groups}
       loopCap={groupLoopCap}
+      enableGenUi={persistedUi.enableGenUi}
       localApi={localBotHost.api}
       localHost={localBotHost}
       compact={layout.compact}
@@ -1069,6 +1257,10 @@ function BotsSurfaceContent({ theme, layout, host, navigation, params, screen = 
       }}
       onContinueLoop={async () => {
         await groupActions.continueLoop({ roomId: activeGroupRoomId });
+      }}
+      onOpenNativeAgentSession={(botId, agentId) => {
+        const bot = allBots.find((entry) => entry.id === botId);
+        if (!bot || !openChatInPaseo(bot, agentId)) toast.error(t("common.hostNotConnected"));
       }}
       onOpenAgentSession={(botId, agentId) => {
         const roomName =
@@ -1139,8 +1331,34 @@ function BotsSurfaceContent({ theme, layout, host, navigation, params, screen = 
     return <View ref={surfaceVisibility.ref} collapsable={false} style={{ flex: 1, minHeight: 0, overflow: "hidden", backgroundColor: colors.surface0, paddingBottom: keyboardHeight }}>{libraryScreen}</View>;
   }
 
+  const markdownHost = selectedBot && !activeGroupRoomId ? resolveHost(selectedBot.hostId) : localBotHost;
+  const markdownHostContext = {
+    hostId: markdownHost.key,
+    rpcHostId: host.id,
+    isLocal: markdownHost.key !== host.id ? false : confirmedDeviceHosts.has(host.id) ? true : null,
+    confirmLocal: async () => {
+      if (confirmedDeviceHosts.has(host.id)) return true;
+      const confirmed = await confirmDialog({ title: t("markdown.confirmLocalTitle"), message: t("markdown.confirmLocalMessage", { host: host.label }), confirmLabel: t("markdown.confirmLocalAction"), cancelLabel: t("common.cancel") });
+      if (confirmed) confirmedDeviceHosts.add(host.id);
+      return confirmed;
+    },
+  };
+
   return (
+    <MarkdownHostProvider value={markdownHostContext}>
     <LibraryNavigation.Provider value={(target = null) => enterLibrary(target)}>
+    {getPendingChatDeletions().filter((entry) => deletionHostKeys.includes(entry.hostKey)).map((entry) => (
+      <View key={JSON.stringify([entry.hostKey, entry.chatId])} style={{ padding: 12, backgroundColor: colors.surface1, flexDirection: "row", gap: 12 }}>
+        <Text style={{ color: colors.statusDanger, flex: 1 }}>{entry.title ?? entry.chatId}：{entry.needsSave ? "会话已归档并封锁发送，删除记录尚未保存。" : "会话已删除，历史记录尚未清理。"}</Text>
+        <Pressable accessibilityRole="button" onPress={() => {
+          const bot = allBots.find((bot) => bot.id === entry.botId && resolveHost(bot.hostId).key === entry.hostKey);
+          if (bot) void deleteDirectChat(bot, resolveHost(bot.hostId), { id: entry.chatId, title: entry.title ?? null } as PaseoAgent);
+          else toast.error("目标 Bot 不可用，无法重试删除。");
+        }}>
+          <Text style={{ color: colors.accent }}>{entry.needsSave ? "重试保存删除记录" : "重试清理历史记录"}</Text>
+        </Pressable>
+      </View>
+    ))}
     {/* The host gives plugin surfaces no keyboard handling; lift everything above the keyboard. */}
     <View
       ref={surfaceVisibility.ref}
@@ -1429,6 +1647,7 @@ function BotsSurfaceContent({ theme, layout, host, navigation, params, screen = 
       ) : null}
     </View>
     </LibraryNavigation.Provider>
+    </MarkdownHostProvider>
   );
 }
 
@@ -1495,6 +1714,7 @@ function SelectedChat({ colors, bot, library, selection, selectionIdentity, loca
   const { t } = useI18n();
   const host = useBotHost(bot.hostId, localHost);
   const chat = useChat(host.api, selection.chatId, host.isLocal);
+  const deletedChatKeys = useDeletedChatKeys();
   const ensureHome = useRpc(ensureBotHomeRpc);
   const compose = useRpc(systemPromptRpc);
   const mountServers = useRpc(mountRpc);
@@ -1618,6 +1838,7 @@ function SelectedChat({ colors, bot, library, selection, selectionIdentity, loca
                 hostKey: host.key,
                 botId: bot.id,
                 chatId: selection.chatId!,
+                deletedChatKeys,
                 refreshChat: async () => {
                   await chat.refreshAgent?.();
                   chat.retry();

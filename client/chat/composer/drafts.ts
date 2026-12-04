@@ -1,3 +1,4 @@
+import { isChatSendBlocked } from "./deletion";
 import { useSyncExternalStore } from "react";
 import { appendDraftText, enqueue, takeQueued, type QueuedMessage } from "./logic";
 import { useDeviceStorage } from "./storage";
@@ -64,7 +65,10 @@ function writeQueue(key: string, next: QueuedMessage[]): void {
   emit();
 }
 
+export function clearQueuedMessages(key: string): void { writeQueue(key, []); }
+
 export function queueMessage(key: string, message: QueuedMessage): void {
+  if (isChatSendBlocked(key)) return;
   writeQueue(key, enqueue(readQueue(key), message));
 }
 
@@ -76,6 +80,7 @@ export function takeQueuedMessage(key: string, id: string): QueuedMessage | null
 
 /** Puts a message back at the front after a failed send. */
 export function requeueFront(key: string, message: QueuedMessage): void {
+  if (isChatSendBlocked(key)) return;
   writeQueue(key, [message, ...readQueue(key).filter((entry) => entry.id !== message.id)]);
 }
 

@@ -18,8 +18,8 @@ export function directScrollMemoryKey(
 }
 
 /** 构造群聊会话滚动记忆 Key。 */
-export function groupScrollMemoryKey(roomId: string): string {
-  return `group:${roomId}`;
+export function groupScrollMemoryKey(roomId: string, hostId?: string): string {
+  return hostId ? `group:${JSON.stringify([hostId, roomId])}` : `group:${roomId}`;
 }
 
 /** 读取会话滚动位置（命中时刷新 LRU 顺序）。 */

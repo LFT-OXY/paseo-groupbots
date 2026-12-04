@@ -174,6 +174,8 @@ export const GroupMessageSchema = z.object({
   threadId: z.string().nullable().default(null),
   /** 当 kind === "bot" 且该消息正在流式/异步执行中时的标记。 */
   pending: z.boolean().optional(),
+  /** 当 kind === "bot" 时产生该消息的真实来源 Agent ID（用于成员换模后旧降级卡精准溯源）。 */
+  sourceAgentId: z.string().min(1).nullable().optional(),
   /** 客户端乐观消息去重键。 */
   clientMessageId: z.string().max(120).optional(),
   /** 本条消息携带的附件（图片/文本/文件），供用户气泡渲染与历史回显。 */
@@ -463,5 +465,17 @@ export const groupLibraryPreviewRpc = defineRpc({
     content: z.string(),
     truncated: z.boolean().default(false),
     error: z.string().nullable().default(null),
+  }),
+});
+
+/** 永久物理删除协作群：中止并归档关联 Agent，移除索引并删除磁盘目录。 */
+export const groupDeleteRoomRpc = defineRpc({
+  name: "bots.groups.delete",
+  input: z.object({
+    roomId: RoomIdSchema,
+  }),
+  output: z.object({
+    ok: z.literal(true),
+    roomId: RoomIdSchema,
   }),
 });

@@ -1,3 +1,4 @@
+import { chatWriteGuard, isChatSendBlocked, runChatSend, runChatSendAcross } from "./composer/deletion";
 import type { PluginTheme } from "@getpaseo/plugin";
 import type { PaseoAgent, PaseoAgentSendOptions } from "../paseo";
 import { useRpc, useSettings } from "@getpaseo/plugin/client";
@@ -13,7 +14,9 @@ import { expandLearn, LEARN_COMMAND } from "../../shared/skills";
 import { AttachmentPill, PendingAttachmentPill } from "../AttachmentPill";
 import { Avatar } from "../Avatar";
 import { listBotChats, type BotChat } from "../chat-directory";
-import type { BotHost } from "../data";
+import { useDeletedChatKeys, type BotHost } from "../data";
+import { isChatDeleted } from "../../shared/chat";
+import { assertChatNotDeleted, isChatDeletionPending, getLatestDeletedChatKeys, hasActiveSettingsObserver } from "../lib/delete-chat";
 import { homeIndicatorInset } from "../keyboard";
 import { CONTENT_MAX_WIDTH, errorText, nativeTokens, placeholderColor, useHover } from "../native";
 import { forgetSent, newMessageId, rememberSent } from "../sent-attachments";
@@ -135,6 +138,12 @@ function ChatComposer({ colors, bot, host, agentId, running, layout, keyboardOpe
   const tokens = nativeTokens(colors);
   const { height: windowHeight } = useWindowDimensions();
   const drafts = useDraftStore();
+  const deletedKeys = useDeletedChatKeys();
+  const canWriteDraft = () => !isChatSendBlocked(draftKey) && (!agentId || (
+    !isChatDeletionPending(host.key, agentId) && !isChatDeleted([...deletedKeys(), ...getLatestDeletedChatKeys(host.key, queryClient)], host.key, agentId)
+  ));
+  // 卸载且无任何活跃设置观察者时，无法感知外部新修订，禁止凭旧授权落盘。
+  const canPersistDraft = () => (mounted.current || hasActiveSettingsObserver()) && canWriteDraft();
   const creationPending = useDraftCreationPending(drafts, draftKey) && agentId === null;
   const attachmentsPending = useDraftAttachmentPending(drafts, draftKey) && agentId === null;
   const initial = useMemo(() => drafts.get(draftKey), [drafts, draftKey]);
@@ -236,7 +245,7 @@ function ChatComposer({ colors, bot, host, agentId, running, layout, keyboardOpe
   }, [drafts, draftKey]);
 
   useEffect(() => {
-    if (touched.current) drafts.set(draftKey, latest.current);
+    if (touched.current && canWriteDraft()) drafts.set(draftKey, latest.current);
   }, [draftKey, text, attachments]);
 
   // ------------------------------------------------------------ input
@@ -265,7 +274,9 @@ function ChatComposer({ colors, bot, host, agentId, running, layout, keyboardOpe
 
   // ------------------------------------------------------------ attachments
 
-  const addFiles = async (files: FileHandle[]) => {
+  const addFiles = async (files: FileHandle[], stillCurrent = chatWriteGuard(draftKey)) => {
+    const canAttach = () => stillCurrent() && canWriteDraft();
+    if (!canAttach()) return;
     if (agentId === null && isDraftCreationPending(drafts, draftKey)) {
       if (files.length) toast.error("Wait for the new chat to open before adding attachments.");
       return;
@@ -288,21 +299,31 @@ function ChatComposer({ colors, bot, host, agentId, running, layout, keyboardOpe
       for (const { file, kind, mimeType, pendingId } of accepted) {
         try {
           const base64 = await file.readBase64();
+          if (!canAttach()) return;
           let attachment: ComposerAttachment;
           if (kind === "image") attachment = { kind, id: newAttachmentId(), name: file.name, mimeType, size: file.size, data: base64 };
           else if (kind === "text") attachment = { kind, id: newAttachmentId(), name: file.name, size: file.size, text: decodeUtf8(base64) };
           else {
+            if (!canPersistDraft()) return;
             const stored = await upload({ botId: bot.id, fileName: file.name, dataBase64: base64 });
             attachment = { kind, id: newAttachmentId(), name: file.name, mimeType, size: stored.size, path: stored.path };
           }
-          await mutateDraft(drafts, draftKey, (current) => ({ ...current, attachments: [...current.attachments, attachment] }));
+          if (!canAttach()) return;
+          await mutateDraft(drafts, draftKey, (current) => {
+            // mutateDraft 可能还需等待存储载入，必须在真正写入前再次裁决，且无活跃观察者时禁止凭旧授权落盘。
+            if (!stillCurrent() || !canPersistDraft()) throw new Error(t("chat.deletingBlocked"));
+            return { ...current, attachments: [...current.attachments, attachment] };
+          });
         } catch (error) {
           toast.error(error instanceof Error ? error.message : "Failed to upload file");
         } finally {
           if (mounted.current) setPending((current) => current.filter((entry) => entry.id !== pendingId));
         }
       }
-    } finally { release(); }
+    } finally {
+      release();
+      if (mounted.current) setPending((current) => current.filter((entry) => !accepted.some((file) => file.pendingId === entry.id)));
+    }
   };
 
   const addFilesRef = useRef(addFiles);
@@ -312,12 +333,13 @@ function ChatComposer({ colors, bot, host, agentId, running, layout, keyboardOpe
     try {
       if (agentId === null && isDraftCreationPending(drafts, draftKey)) return;
       const stillCurrent = draftCreationGuard(drafts, draftKey);
+      const canWrite = chatWriteGuard(draftKey);
       const files = await pickFileHandles({ accept });
       if (agentId === null && files.length && !stillCurrent()) {
         toast.error("The chat changed while choosing files. Add the attachment to the open thread.");
         return;
       }
-      await addFiles(files);
+      await addFiles(files, canWrite);
     } catch (error) {
       toast.error(error instanceof Error ? error.message : bi("Failed to upload file", "上传文件失败"));
     }
@@ -359,7 +381,7 @@ function ChatComposer({ colors, bot, host, agentId, running, layout, keyboardOpe
 
   // ------------------------------------------------------------ sending
 
-  const deliver = async (message: { text: string; attachments: ComposerAttachment[] }, deliverOptions?: { userInitiated?: boolean }) => {
+  const deliver = async (message: { text: string; attachments: ComposerAttachment[] }, deliverOptions?: { userInitiated?: boolean }) => runChatSend(draftKey, async () => {
     const typed = message.text.trim();
     // /learn only works where the plugin's tools are mounted (bots on this host).
     const outgoing = (agentId && host.isLocal ? expandLearn(typed) : null) ?? (typed || "See the attached files.");
@@ -404,7 +426,7 @@ function ChatComposer({ colors, bot, host, agentId, running, layout, keyboardOpe
       forgetSent(messageId);
       throw error;
     }
-  };
+  }, t("chat.deletingBlocked"));
 
   const errorMessage = (error: unknown) => (error instanceof Error && error.message ? error.message : FAILED_TO_SEND);
 
@@ -453,11 +475,11 @@ function ChatComposer({ colors, bot, host, agentId, running, layout, keyboardOpe
     queryKey: ["paseo-bots", "chats", host.key, transferTarget?.bot.id ?? ""],
     enabled: Boolean(transferTarget && host.api),
     staleTime: 10_000,
-    queryFn: ({ signal }): Promise<BotChat[]> => listBotChats(host.api!, transferTarget!.bot.id, signal, host.key),
+    queryFn: ({ signal }): Promise<BotChat[]> => listBotChats(host.api!, transferTarget!.bot.id, signal, host.key, deletedKeys),
   });
   const eligibleTargetChats = useMemo(
-    () => filterTransferTargetChats(targetChatsQuery.data ?? []),
-    [targetChatsQuery.data],
+    () => filterTransferTargetChats(targetChatsQuery.data ?? []).filter((chat) => !isChatDeleted(deletedKeys(), host.key, chat.id)),
+    [targetChatsQuery.data, deletedKeys, host.key],
   );
 
   const openTargetChatMenu = async () => {
@@ -494,14 +516,19 @@ function ChatComposer({ colors, bot, host, agentId, running, layout, keyboardOpe
     setSendError(null);
     setTransferring(true);
     try {
-      const result = await chatTransfer({
+      if (agentId) assertChatNotDeleted(host.key, agentId, deletedKeys);
+      if (target.targetAgentId) assertChatNotDeleted(host.key, target.targetAgentId, deletedKeys);
+      const transferKeys = target.targetAgentId
+        ? [draftKey, composerDraftKey(host.key, target.bot.id, target.targetAgentId)]
+        : [draftKey];
+      const result = await runChatSendAcross(transferKeys, () => chatTransfer({
         sourceBotId: bot.id,
         sourceAgentId: agentId,
         targetBotId: target.bot.id,
         targetAgentId: target.targetAgentId,
         message: trimmed,
         includeContext: agentId !== null ? target.includeContext : false,
-      });
+      }), "该会话已删除，无法继续发送。");
       if (mounted.current) {
         setTransferTarget(null);
         setTransferBanner({ targetBotId: result.targetBotId, targetName: target.bot.name, agentId: result.agentId });

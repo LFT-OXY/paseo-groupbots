@@ -29,4 +29,8 @@ Bot settings, memory, logs, skills and MCP server definitions are stored on the 
 
 委派完成事件读取失败后进入恢复队列，相关新事件恢复前不投递旧答案。已投递回执保留 30 天后清理，未投递回执不因超期删除。
 
+私聊永久删除按宿主核验归属；无法确认目标属于本机时跳过镜像清理，不以本机数据代替远端数据。`chat-history/.purged/` 保存永久墓碑，与普通历史换代失效标记分离；新代次完整页和插件重载均不会恢复已删除镜像。换模续聊、转交在提取来源历史及创建或发送前检查磁盘与配置墓碑。
+
+群删除用 `group-rooms/<roomId>/.deleting.json` 持久化 `archiving`、`removing` 两阶段及待归档 Agent 清单。归档失败保留群供重试；只有全部归档完成才移除索引、清理目录。单群目录清理失败不阻断其他群。旧 `.deleting` 标记按未完成归档处理，不能作为自动清理依据。回滚到不认识新墓碑的版本会失去永久删除与两阶段恢复保护；回滚前应停止写入并保留插件数据目录备份，不删除或转换这些墓碑。
+
 Built-in avatars are generated locally.

@@ -1,10 +1,11 @@
 import type { PluginTheme } from "@getpaseo/plugin";
 import type { PaseoAgent } from "./paseo";
 import { Icon, ScrollView } from "@getpaseo/plugin/client/ui";
-import { memo, useEffect, useLayoutEffect, useRef, useState, type ReactNode, type RefObject } from "react";
+import { memo, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore, type ReactNode, type RefObject } from "react";
 import { Animated, Easing, Platform, Pressable, Text, View, type LayoutRectangle, type ScrollView as NativeScrollView } from "react-native";
 import type { Bot, BotGroup, BotListUi } from "../shared/bot";
-import { resolveChatTitle } from "../shared/chat";
+import { deletedChatKey, isChatDeleted, resolveChatTitle } from "../shared/chat";
+import { getChatDeletionVersion, isChatDeletionPending, subscribeChatDeletions } from "./lib/delete-chat";
 import type { TeamTab } from "../shared/groups";
 import { aggregateBuckets, BUCKET_LABELS, chatBucket, orderChats, SIDEBAR_GROUP_LIMIT, type ChatBucket } from "../shared/sidebar";
 import { Avatar } from "./Avatar";
@@ -41,6 +42,8 @@ export interface ChatMenuContext {
   /** Every unpinned chat of the bot in list order, for Move up / Move down. */
   siblings: string[];
   pinned: boolean;
+  /** 已绑定目标会话；主容器接入菜单并负责确认。 */
+  onDelete?: () => Promise<void>;
 }
 
 interface BotSidebarProps {
@@ -66,6 +69,7 @@ interface BotSidebarProps {
   onNewBot(): void;
   onBotMenu(bot: Bot, anchor: LayoutRectangle, source: MenuSource): void;
   onChatMenu(bot: Bot, chat: PaseoAgent, anchor: LayoutRectangle, source: MenuSource, context: ChatMenuContext): void;
+  onDeleteChat?(bot: Bot, chat: PaseoAgent): Promise<void>;
   onDisplayMenu(anchor: LayoutRectangle): void;
   onEditTeam(group: BotGroup): void;
   onTeamMap(): void;
@@ -77,6 +81,7 @@ const noSelect = { userSelect: "none" } as object;
 const CHEVRON_COLOR = "#9ca3af";
 
 export function BotSidebar(props: BotSidebarProps) {
+  useSyncExternalStore(subscribeChatDeletions, getChatDeletionVersion, getChatDeletionVersion);
   const { colors, bots, openTab, ui: listUi, hiddenArchivedCount, bottomInset, onNewBot, onShowArchived, onTeamMap, onEditTeam, onOpenSettings } = props;
   const { t } = useI18n();
   const tokens = nativeTokens(colors);
@@ -93,16 +98,28 @@ export function BotSidebar(props: BotSidebarProps) {
     capturePosition.current = tracking.capture;
     return () => { capturePosition.current = () => {}; tracking.dispose(); };
   }, [positionKey]);
-  const rowProps = { ...props, onSelect: (next: Selection) => { capturePosition.current(); props.onSelect(next); } };
+  const rowProps = {
+    ...props,
+    onSelect: (next: Selection) => { capturePosition.current(); props.onSelect(next); },
+    onChatMenu: (bot: Bot, chat: PaseoAgent, anchor: LayoutRectangle, source: MenuSource, context: ChatMenuContext) =>
+      props.onChatMenu(bot, chat, anchor, source, { ...context, onDelete: props.onDeleteChat ? () => props.onDeleteChat!(bot, chat) : undefined }),
+  };
   const terms = query.trim().toLocaleLowerCase().split(/\s+/).filter(Boolean);
   const available = openTab?.bots ?? bots;
   const shown = available.filter((bot) => {
     const text = `${bot.name} ${bot.title} ${bot.description}`.toLocaleLowerCase();
     return terms.every((term) => text.includes(term));
   });
-  const pinnedIds = new Set(listUi.pinnedChats.map((pin) => pin.chatId));
+  const botsById = new Map(bots.map((bot) => [bot.id, bot]));
+  const pinnedIds = new Set(listUi.pinnedChats.flatMap((pin) => {
+    const bot = botsById.get(pin.botId);
+    return bot ? [deletedChatKey(bot.hostId ?? props.localHost.id, pin.chatId)] : [];
+  }));
   const listedBots = new Map(shown.map((bot) => [bot.id, bot]));
-  const pins = listUi.pinnedChats.filter((pin) => listedBots.has(pin.botId));
+  const pins = listUi.pinnedChats.filter((pin) => {
+    const bot = listedBots.get(pin.botId);
+    return bot && !isChatDeleted(listUi.deletedChatKeys, bot.hostId ?? props.localHost.id, pin.chatId) && !isChatDeletionPending(bot.hostId ?? props.localHost.id, pin.chatId);
+  });
   const leadId = openTab?.group?.leadId ?? null;
   if (props.splash && bots.length === 0 && hiddenArchivedCount === 0 && pins.length === 0 && !openTab) {
     return (
@@ -311,7 +328,7 @@ function PinnedChatRow({ colors, tokens, bot, chatId, selection, ui: listUi, loc
   const host = useBotHost(bot.hostId, localHost);
   const chats = useBotChats(host, bot.id);
   const chat = chats.data?.find((entry) => entry.id === chatId);
-  if (!chat) return null;
+  if (!chat || isChatDeleted(listUi.deletedChatKeys, host.key, chat.id) || isChatDeletionPending(host.key, chat.id)) return null;
   return (
     <ChatRow
       colors={colors}
@@ -344,7 +361,8 @@ function BotGroup(props: GroupProps) {
   const botSelected = selection?.botId === bot.id;
   const draftSelected = botSelected && selection?.chatId === null;
 
-  const unpinned = (chats.data ?? []).filter((chat) => !pinnedIds.has(chat.id));
+  const visibleArchivedChats = archivedChats.data?.filter((chat) => !isChatDeleted(listUi.deletedChatKeys, host.key, chat.id) && !isChatDeletionPending(host.key, chat.id)) ?? null;
+  const unpinned = (chats.data ?? []).filter((chat) => !pinnedIds.has(deletedChatKey(host.key, chat.id)) && !isChatDeleted(listUi.deletedChatKeys, host.key, chat.id) && !isChatDeletionPending(host.key, chat.id));
   const ordered = orderChats(unpinned, listUi.chatSort, listUi.chatOrder[bot.id]);
   const siblings = ordered.map((chat) => chat.id);
   const visible = expanded ? ordered : ordered.slice(0, SIDEBAR_GROUP_LIMIT);
@@ -387,7 +405,7 @@ function BotGroup(props: GroupProps) {
               selection={selection}
               expanded={archivedOpen}
               loading={archivedChats.isLoading}
-              chats={archivedChats.data ?? null}
+              chats={visibleArchivedChats}
               onToggle={() => setArchivedOpen((open) => !open)}
               onSelect={onSelect}
               onChatMenu={onChatMenu}
@@ -409,7 +427,7 @@ function BotGroup(props: GroupProps) {
             selection={selection}
             expanded={archivedOpen}
             loading={archivedChats.isLoading}
-            chats={archivedChats.data ?? null}
+            chats={visibleArchivedChats}
             onToggle={() => setArchivedOpen((open) => !open)}
             onSelect={onSelect}
             onChatMenu={onChatMenu}

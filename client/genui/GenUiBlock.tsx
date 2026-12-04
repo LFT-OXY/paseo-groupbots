@@ -35,6 +35,8 @@ export interface GenUiBlockProps {
   stateKey: string;
   /** 宿主标识，用于按 host + agent 隔离 GenUI 队列、组件状态与表单提交记录。 */
   hostKey?: string;
+  /** 群成员的稳定回复队列标识，不随主线 Agent 换模而变化。 */
+  replyQueueKey?: string;
   agentId: string | null;
   compact: boolean;
   platform: "ios" | "android" | "web";
@@ -358,6 +360,7 @@ function UiSpecView({
   messageComplete = true,
   stateKey,
   hostKey,
+  replyQueueKey,
   agentId,
   compact,
   platform,
@@ -371,6 +374,7 @@ function UiSpecView({
   messageComplete?: boolean;
   stateKey: string;
   hostKey?: string;
+  replyQueueKey?: string;
   agentId: string | null;
   compact: boolean;
   platform: "ios" | "android" | "web";
@@ -385,7 +389,7 @@ function UiSpecView({
   const scopedBlockKey = `${scopePrefix}${stateKey}`;
   const storageKey = `paseo-bots:genui:v1:${scopedBlockKey}`;
   const answerKey = `paseo-bots:genui:answer:v1:${scopedBlockKey}`;
-  const queueScopeKey = agentId ? `${hostKey ?? "local"}:${agentId}` : null;
+  const queueScopeKey = replyQueueKey ?? (agentId ? `${hostKey ?? "local"}:${agentId}` : null);
   const lastGoodRef = useRef<Program | null>(null);
 
   // 终态但围栏未闭合：不再用流式补全渲染可能截断的交互按钮，直接降级展示源码与原生跳转。
@@ -797,6 +801,7 @@ export const GenUiBlock = memo(function GenUiBlock(props: GenUiBlockProps) {
       messageComplete={props.messageComplete}
       stateKey={props.stateKey}
       hostKey={props.hostKey}
+      replyQueueKey={props.replyQueueKey}
       agentId={props.agentId}
       compact={props.compact}
       platform={props.platform}

@@ -16,6 +16,7 @@ import type {
   RoomMember,
   RoomMemberStatus,
 } from "../../shared/group-room";
+import { groupMemberActions } from "./v53-view";
 import { Avatar } from "../Avatar";
 import { ModelPicker } from "../chat/composer/ModelPicker";
 import type { BotHost } from "../data";
@@ -553,6 +554,8 @@ function MemberCard({
   const sleeping = member.status === "sleeping";
   const isWorking = workState.kind === "working";
   const isPermission = workState.kind === "permission";
+  const actions = groupMemberActions(readOnly, isPrimary, canRemove);
+  const canViewSession = Boolean(member.agentId && onOpenAgentSession);
 
   const handleWorkStatusPress = () => {
     if (workState.targetSession && onOpenAgentSession) {
@@ -566,21 +569,14 @@ function MemberCard({
     void measureAnchor(moreRef).then((anchor) => {
       if (!anchor) return;
       const entries: MenuEntry[] = [];
-      if (!readOnly && !isPrimary) {
+      if (actions.setPrimary) {
         entries.push({
           label: t("group.member.setPrimary"),
           icon: "Crown",
           onSelect: onSetPrimary,
         });
       }
-      if (member.agentId && onOpenAgentSession) {
-        entries.push({
-          label: t("group.member.viewSession"),
-          icon: "ExternalLink",
-          onSelect: () => onOpenAgentSession(member.botId, member.agentId!),
-        });
-      }
-      if (!readOnly && canRemove) {
+      if (actions.remove) {
         if (entries.length > 0) entries.push({ kind: "separator" });
         entries.push({
           label: t("group.member.remove"),
@@ -600,8 +596,7 @@ function MemberCard({
     });
   };
 
-  const hasMoreMenuItems =
-    (!readOnly && (!isPrimary || canRemove)) || Boolean(member.agentId && onOpenAgentSession);
+  const hasMoreMenuItems = actions.setPrimary || actions.remove;
 
   const workingLabel =
     workState.activeTaskCount > 0
@@ -741,13 +736,6 @@ function MemberCard({
                     </View>
                   ) : null}
                 </>
-              ) : member.agentId && onOpenAgentSession ? (
-                <CompactIconButton
-                  colors={colors}
-                  icon="ExternalLink"
-                  label={t("group.member.viewSession")}
-                  onPress={() => onOpenAgentSession(member.botId, member.agentId!)}
-                />
               ) : null}
             </View>
           </View>
@@ -832,6 +820,20 @@ function MemberCard({
         </View>
       </View>
 
+      <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel={t("group.member.viewSession")}
+          accessibilityState={{ disabled: !canViewSession }}
+          disabled={!canViewSession}
+          {...tooltip(canViewSession ? t("group.member.viewSession") : t("group.member.noExecutionHistory"))}
+          onPress={() => { if (member.agentId) onOpenAgentSession?.(member.botId, member.agentId); }}
+          style={({ pressed }) => ({ flexDirection: "row", alignItems: "center", gap: 4, minHeight: 28, paddingHorizontal: 8, borderRadius: 6, borderWidth: 1, borderColor: colors.border, backgroundColor: pressed ? colors.surface2 : colors.surface0, opacity: canViewSession ? 1 : 0.5 })}
+        >
+          <Icon name="FileText" size={12} color={canViewSession ? colors.accent : colors.foregroundMuted} />
+          <Text style={{ fontSize: ui(11), color: canViewSession ? colors.foreground : colors.foregroundMuted }}>{t("group.member.executionHistory")}</Text>
+        </Pressable>
+      </View>
       {bot && localHost ? (
         <View style={{ flexDirection: "row", alignItems: "center", minWidth: 0 }}>
           <ModelPicker

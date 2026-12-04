@@ -2,7 +2,8 @@ import type { PluginTheme } from "@getpaseo/plugin";
 import { Modal, SettingsAction, SettingsCard, SettingsInput, SettingsRow, SettingsSection, useToast } from "@getpaseo/plugin/client/ui";
 import { Fragment, useEffect, useMemo, useRef, useState } from "react";
 import { bookmarkKey, setMessageBookmark, type MessageBookmark } from "../../shared/bookmarks";
-import { resolveChatTitle } from "../../shared/chat";
+import { isChatDeleted, resolveChatTitle } from "../../shared/chat";
+import { isChatDeletionPending } from "../lib/delete-chat";
 import { errorText } from "../native";
 import { useBotSettings } from "../useBotSettings";
 import { useI18n } from "../i18n";
@@ -22,8 +23,12 @@ export function useMessageBookmarks(botId: string, hostId: string, chatId: strin
     if (pending.current.has(key)) return;
     pending.current.add(key);
     try {
-      const ok = await commit((values) => ({ ...values, bookmarks: setMessageBookmark(values.bookmarks ?? [], bookmark, saved) }));
-      if (ok) toast.show(saved ? bi("Message saved", "已收藏消息") : bi("Bookmark removed", "已取消收藏"), { variant: "success" });
+      let skipped = false;
+      const ok = await commit((values) => {
+        skipped = saved && (isChatDeleted(values.ui?.deletedChatKeys, bookmark.hostId, bookmark.chatId) || isChatDeletionPending(bookmark.hostId, bookmark.chatId));
+        return skipped ? values : { ...values, bookmarks: setMessageBookmark(values.bookmarks ?? [], bookmark, saved) };
+      });
+      if (ok && !skipped) toast.show(saved ? bi("Message saved", "已收藏消息") : bi("Bookmark removed", "已取消收藏"), { variant: "success" });
     } catch (error) { toast.error(errorText(error)); }
     finally { pending.current.delete(key); }
   };

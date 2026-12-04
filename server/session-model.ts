@@ -1,17 +1,17 @@
 import type { RpcInput } from "@getpaseo/plugin";
 import type { PaseoAgentHandle } from "@getpaseo/client";
-import { access, chmod, constants, lstat, mkdir, rm, truncate } from "node:fs/promises";
+import { access, chmod, constants, lstat, mkdir, readdir, rm, truncate } from "node:fs/promises";
 import { join } from "node:path";
 import { z } from "zod";
 import { applyModelOverride, BOT_LABEL, extractProviderEntries, type Bot } from "../shared/bot";
 import { displayTitle, FORKED_FROM_LABEL, startBotChat } from "../shared/chat";
-import type { chatForkWithModelRpc, chatSetModelRpc, chatSetThinkingRpc } from "../shared/rpc";
+import type { chatForkWithModelRpc, chatPurgeHistoryRpc, chatSetModelRpc, chatSetThinkingRpc } from "../shared/rpc";
 import { newUuid } from "../shared/uuid";
 import { chatTranscript } from "../shared/transcript";
 import { ensureBotHome, pluginDataPath } from "./bot-home";
 import { atomicWrite, ensureRealDirectory, missingFile, readRegularText } from "./files";
 import type { ForkContext, LocalDaemonBridge } from "./connection";
-import type { BotsHost } from "./host";
+import { localHostId, type BotsHost } from "./host";
 import { systemPrompt } from "./prompt";
 import type { Relay } from "./relay";
 
@@ -43,6 +43,64 @@ const historyWrites = new Map<string, Promise<void>>();
  */
 const verifiedMirrors = new Set<string>();
 const invalidatedMirrors = new Set<string>();
+// 永久删除与宿主历史换代失效不同：晚到的权威页也不得恢复该会话。
+const purgedChats = new Set<string>();
+function historyChatKey(agentId: string, botId?: string): string {
+  return `${pluginDataPath()}:${botId ?? "*"}:${agentId}`;
+}
+
+/** 永久墓碑独立于可被新 epoch 解除的普通失效墓碑。 */
+export async function isChatHistoryPermanentlyPurged(botId: string, agentId: string): Promise<boolean> {
+  if (purgedChats.has(historyChatKey(agentId)) || purgedChats.has(historyChatKey(agentId, botId))) return true;
+  if (!process.env.PASEO_HOME?.trim()) return false;
+  const location = historyLocation(botId, agentId);
+  for (const scope of ["_all", botId]) {
+    const marker = join(location.root, "chat-history", ".purged", scope, `${agentId}.json`);
+    const info = await lstat(marker).catch((error: unknown) => { if (missingFile(error)) return null; throw error; });
+    if (info) return true;
+  }
+  return false;
+}
+
+/** 所有携带来源上下文的新建入口共用同一永久删除判定。 */
+export async function assertChatHistoryNotPurged(host: BotsHost, botId: string, chatId: string, hostId: string): Promise<void> {
+  const deleted = (await host.values())?.ui?.deletedChatKeys;
+  if (deleted?.includes(chatId) || deleted?.includes(`${hostId}:${chatId}`) || await isChatHistoryPermanentlyPurged(botId, chatId)) {
+    throw new Error("来源会话已永久删除，本地历史镜像已失效，无法携带上下文续聊。");
+  }
+}
+
+async function writePermanentTombstone(chatId: string, botId?: string): Promise<void> {
+  const root = pluginDataPath();
+  const directory = join(root, "chat-history", ".purged", botId ?? "_all");
+  await ensureRealDirectory(root);
+  for (const path of [join(root, "chat-history"), join(root, "chat-history", ".purged"), directory]) {
+    await mkdir(path, { mode: 0o700 }).catch((error: unknown) => { if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error; });
+    await ensureRealDirectory(root, path);
+    await chmod(path, 0o700);
+  }
+  await atomicWrite(join(directory, `${chatId}.json`), JSON.stringify({ version: 1, chatId, botId: botId ?? null, permanent: true, permanentlyPurged: true }));
+}
+
+/** RPC 只允许已核验为本机的目标清理本地镜像。 */
+export async function purgeChatHistoryForHost(host: BotsHost, input: RpcInput<typeof chatPurgeHistoryRpc>) {
+  const values = await host.values();
+  const localId = localHostId(host.paseo);
+  const bot = input.botId ? values?.bots.find((candidate) => candidate.id === input.botId) : undefined;
+  if (!localId || (input.hostId && input.hostId !== localId) || (input.botId && (!bot || (bot.hostId && bot.hostId !== localId)))) {
+    return { ok: true as const, skipped: true };
+  }
+  await purgeChatHistory(input.chatId, input.botId);
+  return { ok: true as const, skipped: false };
+}
+
+function queueHistoryWrite(location: HistoryLocation, action: () => Promise<void>): Promise<void> {
+  const work = (historyWrites.get(location.file) ?? Promise.resolve()).catch(() => {}).then(action);
+  historyWrites.set(location.file, work);
+  const finish = () => { if (historyWrites.get(location.file) === work) historyWrites.delete(location.file); };
+  void work.then(finish, finish);
+  return work;
+}
 function mirrorKey(botId: string, agentId: string): string {
   const scope = process.env.PASEO_HOME?.trim() ? pluginDataPath() : "";
   return `${scope}:${botId}:${agentId}`;
@@ -94,6 +152,7 @@ async function hasTombstone(location: HistoryLocation): Promise<boolean> {
 }
 
 async function readHistory(botId: string, agentId: string) {
+  if (await isChatHistoryPermanentlyPurged(botId, agentId)) return null;
   const location = historyLocation(botId, agentId);
   for (const directory of [location.root, join(location.root, "chat-history"), location.directory]) {
     const info = await lstat(directory).catch((error: unknown) => { if (missingFile(error)) return null; throw error; });
@@ -105,6 +164,7 @@ async function readHistory(botId: string, agentId: string) {
   if (text === null || text.length === 0) return null;
   const history = HistorySchema.parse(JSON.parse(text));
   if (history.botId !== botId || history.agentId !== agentId) throw new Error("会话历史镜像归属不一致。");
+  if (await isChatHistoryPermanentlyPurged(botId, agentId)) return null;
   return history;
 }
 
@@ -122,7 +182,9 @@ export async function recordChatHistory(
 ): Promise<void> {
   const location = historyLocation(botId, agentId);
   const incomingEpoch = options.epoch ?? null;
-  const work = (historyWrites.get(location.file) ?? Promise.resolve()).catch(() => {}).then(async () => {
+  if (await isChatHistoryPermanentlyPurged(botId, agentId)) return;
+  return queueHistoryWrite(location, async () => {
+    if (await isChatHistoryPermanentlyPurged(botId, agentId)) return;
     const previous = await readHistory(botId, agentId);
     // 任何 epoch 不一致（含旧 v1 无 epoch 镜像遇到首个带 epoch 的非完整页）均整批替换，绝不将旧时代条目误标为新 epoch。
     const epochMismatch = previous !== null && previous.epoch !== incomingEpoch;
@@ -166,14 +228,12 @@ export async function recordChatHistory(
       epoch: incomingEpoch ?? (shouldReplace ? null : (previous?.epoch ?? null)),
       entries: [...merged.values()].sort((a, b) => a.seqStart - b.seqStart).slice(-200),
     }));
+    if (await isChatHistoryPermanentlyPurged(botId, agentId)) return;
     // 仅在新的可信历史成功落盘后，才标记本进程可信并解除失效状态。
     await clearTombstone(location);
     invalidatedMirrors.delete(mirrorKey(botId, agentId));
     verifiedMirrors.add(mirrorKey(botId, agentId));
   });
-  historyWrites.set(location.file, work);
-  void work.then(() => { if (historyWrites.get(location.file) === work) historyWrites.delete(location.file); }, () => { if (historyWrites.get(location.file) === work) historyWrites.delete(location.file); });
-  return work;
 }
 
 /** 显式失效并删除指定会话的本地明文历史镜像（同步置内存失效 + 持久化墓碑 + 尽力删文件/截断，跨进程重启仍有效）。 */
@@ -181,23 +241,49 @@ export async function deleteChatHistory(botId: string, agentId: string): Promise
   verifiedMirrors.delete(mirrorKey(botId, agentId));
   invalidatedMirrors.add(mirrorKey(botId, agentId));
   const location = historyLocation(botId, agentId);
-  await historyWrites.get(location.file)?.catch(() => {});
-  await writeTombstone(location, botId, agentId).catch(() => {});
-  try {
-    await rm(location.file, { force: true });
-  } catch {
-    // 目录只读导致 unlink 失败时，尽力截断文件以清除明文；即使截断也失败，持久化墓碑仍跨进程阻止任何离线复用。
-    await truncate(location.file, 0).catch(() => {});
-  }
+  return queueHistoryWrite(location, async () => {
+    await writeTombstone(location, botId, agentId).catch(() => {});
+    try {
+      await rm(location.file, { force: true });
+    } catch {
+      // 目录只读导致 unlink 失败时，尽力截断文件以清除明文；即使截断也失败，持久化墓碑仍跨进程阻止任何离线复用。
+      await truncate(location.file, 0).catch(() => {});
+    }
+  });
+}
+
+/** 永久删除指定 Bot 镜像；无 Bot 的旧调用清理全部同 ID 镜像。 */
+export async function purgeChatHistory(chatId: string, botId?: string): Promise<void> {
+  if (!/^[A-Za-z0-9_-]{1,200}$/.test(chatId)) throw new Error("会话历史标识无效。");
+  if (!process.env.PASEO_HOME?.trim()) throw new Error("未设置 PASEO_HOME，无法访问会话历史镜像。");
+  if (botId) historyLocation(botId, chatId);
+  const root = pluginDataPath();
+  const directory = join(root, "chat-history");
+  purgedChats.add(historyChatKey(chatId, botId));
+  // 先持久化永久墓碑，再等待在途写入；即使没有镜像也保留删除事实。
+  await writePermanentTombstone(chatId, botId);
+  await Promise.all([...historyWrites].filter(([file]) => file.startsWith(`${directory}/${botId ? `${botId}/` : ""}`) && file.endsWith(`/${chatId}.json`)).map(([, work]) => work.catch(() => {})));
+  const bots = botId ? [{ name: botId, isDirectory: () => true }] : await readdir(directory, { withFileTypes: true });
+  await Promise.all(bots.filter((bot) => bot.isDirectory() && /^[a-z0-9-]{1,200}$/.test(bot.name)).map((bot) => {
+    const location = historyLocation(bot.name, chatId);
+    const key = mirrorKey(bot.name, chatId);
+    verifiedMirrors.delete(key);
+    invalidatedMirrors.add(key);
+    return queueHistoryWrite(location, async () => {
+      await writeTombstone(location, bot.name, chatId).catch(() => {});
+      // 永久删除必须真正移除明文文件，失败交给调用方重试；内存墓碑仍保持有效。
+      await rm(location.file, { force: true });
+    });
+  }));
 }
 async function mirroredContext(bot: Bot, agentId: string): Promise<ForkContext> {
   const key = mirrorKey(bot.id, agentId);
-  if (invalidatedMirrors.has(key) || !verifiedMirrors.has(key)) {
+  if (await isChatHistoryPermanentlyPurged(bot.id, agentId) || invalidatedMirrors.has(key) || !verifiedMirrors.has(key)) {
     throw new Error("本地历史镜像已失效或尚未经当前宿主验证，请待宿主历史恢复后重试。");
   }
   const location = historyLocation(bot.id, agentId);
   await historyWrites.get(location.file)?.catch(() => {});
-  if (invalidatedMirrors.has(key) || !verifiedMirrors.has(key) || (await hasTombstone(location))) {
+  if (await isChatHistoryPermanentlyPurged(bot.id, agentId) || invalidatedMirrors.has(key) || !verifiedMirrors.has(key) || (await hasTombstone(location))) {
     throw new Error("本地历史镜像已失效或尚未经当前宿主验证，请待宿主历史恢复后重试。");
   }
   const history = await readHistory(bot.id, agentId);
@@ -209,6 +295,7 @@ async function mirroredContext(bot: Bot, agentId: string): Promise<ForkContext> 
   } catch {
     throw new Error("本地历史镜像已处于只读不可信状态，请待宿主历史恢复后重试。");
   }
+  if (await isChatHistoryPermanentlyPurged(bot.id, agentId)) throw new Error("本地历史镜像已永久删除。");
   return { itemCount, error: null, attachment: {
     type: "text", mimeType: "text/plain", contextKind: "chat_history", title: "Prior conversation history",
     text: "[Source: Plugin local history mirror; recent 200 entries only; individual entries may be shortened.]\n\n" + chatTranscript({ title: history.title, botName: bot.name, entries: history.entries, exportedAt: new Date() }),
@@ -346,13 +433,14 @@ export async function forkChatWithModel(
   relay: Relay,
   bridge: LocalDaemonBridge,
   input: RpcInput<typeof chatForkWithModelRpc>,
-  options: { extraLabels?: Record<string, string> } = {},
+  options: { extraLabels?: Record<string, string>; agentId?: string } = {},
 ) {
   const bot = await host.bot(input.botId);
   if (!bot) throw new Error("Bot 不存在。");
   const sourceChat = await readChat(host, input.sourceAgentId);
   requireLocal(bot, sourceChat.localServerId);
   if (sourceChat.botId !== bot.id) throw new Error("来源会话不属于此 Bot，无法提取上下文。");
+  await assertChatHistoryNotPurged(host, bot.id, input.sourceAgentId, sourceChat.localServerId);
   const daemon = await bridge.client(sourceChat.localServerId);
   let forkContext: ForkContext;
   try {
@@ -393,7 +481,9 @@ export async function forkChatWithModel(
   const home = await ensureBotHome({ botId: bot.id });
   const prompt = input.prompt?.trim() || "Continue from the attached conversation history. Briefly confirm you have the context and wait for my next instruction.";
   const { systemPrompt: system } = await systemPrompt({ bot: effectiveBot, local: true, message: prompt }, library, paseo, await host.values());
-  const agentId = newUuid();
+  const agentId = options.agentId ?? newUuid();
+  // 提取上下文期间也可能完成删除，创建前再次读取权威墓碑。
+  await assertChatHistoryNotPurged(host, bot.id, input.sourceAgentId, sourceChat.localServerId);
   const createdId = await startBotChat(paseo, {
     bot, library, agentId, modelOverride: override,
     placement: bot.cwd ? { path: bot.cwd, projectRoot: null } : { path: home.path, projectRoot: home.root },
@@ -401,6 +491,7 @@ export async function forkChatWithModel(
     systemPrompt: system, prompt, title,
     attachments: forkContext.attachment ? [{ ...forkContext.attachment, contextKind: "chat_history" }] : undefined,
     labels: { ...options.extraLabels, [FORKED_FROM_LABEL]: input.sourceAgentId },
+    beforeCreate: () => assertChatHistoryNotPurged(host, bot.id, input.sourceAgentId, sourceChat.localServerId),
   });
   return { agentId: createdId, title, itemCount: forkContext.itemCount };
 }

@@ -10,6 +10,8 @@ export interface DraftStorage {
   readItem(key: string): Promise<string | null>;
   readItemSync(key: string): string | null;
   writeItem(key: string, value: string): Promise<void>;
+  /** 可丢弃的界面记忆：配额不足时不得淘汰草稿。 */
+  writeAuxiliaryItem?(key: string, value: string): Promise<void>;
   subscribe(listener: () => void): () => void;
   reportError?(error: unknown): void;
 }
@@ -19,6 +21,7 @@ export class DeviceStore implements DraftStorage {
   private state: DeviceSettingsSnapshot | null = null;
   private revision: string | null = null;
   private values: Record<string, Item> = {};
+  private auxiliaryKeys = new Set<string>();
   private dirty = new Map<string, Item>();
   private listeners = new Set<() => void>();
   private flushing: Promise<void> | null = null;
@@ -34,6 +37,10 @@ export class DeviceStore implements DraftStorage {
       this.revision = state.revision;
       this.blockedRevision = null;
       this.values = { ...state.values.items, ...Object.fromEntries(this.dirty) };
+      // 重新加载后也按视图记忆的专用命名空间恢复低优先级，不能让它淘汰草稿。
+      for (const key of Object.keys(this.values)) {
+        if (key.startsWith("@paseo-bots:view-memory:")) this.auxiliaryKeys.add(key);
+      }
       for (const listener of this.listeners) listener();
     }
     if (state.status === "ready" && this.dirty.size && this.blockedRevision !== state.revision) void this.flush().catch(() => {});
@@ -80,6 +87,11 @@ export class DeviceStore implements DraftStorage {
     return legacy;
   }
 
+  writeAuxiliaryItem(key: string, value: string): Promise<void> {
+    this.auxiliaryKeys.add(key);
+    return this.writeItem(key, value);
+  }
+
   writeItem(key: string, value: string): Promise<void> {
     if (key.length > 500 || value.length > 2_100_000) return Promise.reject(new Error("This draft is too large to save on the device."));
     const item = { value, updatedAt: Date.now() };
@@ -97,14 +109,14 @@ export class DeviceStore implements DraftStorage {
         if (state?.status !== "ready") return;
         const changes = new Map(this.dirty);
         const items = { ...state.values.items, ...Object.fromEntries(changes) };
-        const newest = Object.entries(items).sort((a, b) => Number(changes.has(b[0])) - Number(changes.has(a[0])) || b[1].updatedAt - a[1].updatedAt);
+        const newest = Object.entries(items).sort((a, b) => Number(this.auxiliaryKeys.has(a[0])) - Number(this.auxiliaryKeys.has(b[0])) || Number(changes.has(b[0])) - Number(changes.has(a[0])) || b[1].updatedAt - a[1].updatedAt);
         let bytes = 0;
         const bounded: Record<string, Item> = {};
         for (const [key, item] of newest) {
           // Four bytes per UTF-16 code unit is a conservative bound on encoded JSON.
           const size = JSON.stringify([key, item]).length * 4;
           if (Object.keys(bounded).length >= 100 || bytes + size > 12_000_000) {
-            if (changes.has(key)) throw new Error("Your unfinished drafts exceed device storage limits. Shorten a draft or remove large attachments before saving.");
+            if (changes.has(key) && !this.auxiliaryKeys.has(key)) throw new Error("Your unfinished drafts exceed device storage limits. Shorten a draft or remove large attachments before saving.");
             continue;
           }
           bytes += size;

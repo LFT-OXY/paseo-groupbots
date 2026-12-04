@@ -80,6 +80,7 @@ vi.mock("../client/useChat", () => ({ useChat: () => ({ entries: [], loading: fa
 vi.mock("../client/chat/Permission", () => ({ PermissionCard: "PermissionCard" }));
 vi.mock("../client/chat/stream/InteractionCard", () => ({ InteractionCard: "InteractionCard" }));
 vi.mock("../client/data", () => ({
+  useDeletedChatKeys: () => () => [],
   useProviders: () => ({
     isLoading: false,
     data: [

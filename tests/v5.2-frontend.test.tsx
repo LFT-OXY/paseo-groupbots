@@ -73,6 +73,7 @@ vi.mock("../client/chat/Bookmarks", () => ({
   useMessageBookmarks: () => ({ ready: false, bookmarks: [], savedRows: new Set(), change: vi.fn() }),
 }));
 vi.mock("../client/data", () => ({
+  useDeletedChatKeys: () => () => [],
   useDelegations: () => ({ data: [] }),
   useProviders: () => ({ isLoading: false, data: [] }),
   useHostResolver: () => () => ({ key: "local", isLocal: true, api: null }),
@@ -93,7 +94,7 @@ import {
   groupThreadsAndDelegations,
   resolveMemberWorkState,
 } from "../client/group/GroupRightDrawer";
-import { GroupChatPane } from "../client/group/GroupChatPane";
+import { GroupChatPane, type GroupChatPaneProps } from "../client/group/GroupChatPane";
 import { ChatPane } from "../client/ChatPane";
 
 (globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -323,7 +324,7 @@ describe("v5.2 UI: 成员卡片方案 A、Threads 委派透出与一键跳转/�
     [botBe.id, botBe],
   ]);
 
-  it("成员卡片移除底部 4 个文字胶囊与空闲「活跃」标签，顶部右侧露出紧凑图标与更多菜单", async () => {
+  it("成员卡片保留紧凑管理操作，明面展示执行记录且更多菜单去重", async () => {
     const onOpenAgentSession = vi.fn();
     const room = GroupRoomSnapshotSchema.parse({
       room: {
@@ -374,7 +375,7 @@ describe("v5.2 UI: 成员卡片方案 A、Threads 委派透出与一键跳转/�
     });
 
     const allTexts = tree!.root.findAllByType("Text" as never).map((n) => String(n.props.children));
-    // 不再渲染冗余的「活跃/在席」边框胶囊，也不再渲染底部文字操作按钮
+    // 不再渲染冗余的「活跃/在席」胶囊，低频管理操作仍收在菜单中。
     expect(allTexts).not.toContain("在席");
     expect(allTexts).not.toContain("Active");
     expect(allTexts).not.toContain("带摘要转 1v1");
@@ -388,7 +389,16 @@ describe("v5.2 UI: 成员卡片方案 A、Threads 委派透出与一键跳转/�
     await act(async () => { workingBtn!.props.onPress(); });
     expect(onOpenAgentSession).toHaveBeenCalledWith("bot-fe", "agent-fe-1");
 
-    // 点击非主控成员的 ··· 更多菜单，包含「设为主控」「查看本群执行记录」「移出本群」
+    // 执行记录提升为明面按钮，跳转成员在本群的会话，而非当前运行的委派。
+    const recordButtons = tree!.root.findAllByType("Pressable" as never).filter((node) =>
+      node.findAllByType("Text" as never).some((text) => text.props.children === "Execution history"),
+    );
+    expect(recordButtons).toHaveLength(2);
+    expect(recordButtons.every((node) => node.props.disabled === false)).toBe(true);
+    await act(async () => { recordButtons[1]!.props.onPress(); });
+    expect(onOpenAgentSession).toHaveBeenLastCalledWith("bot-be", "agent-be");
+
+    // 更多菜单只保留「设为主控」「移出本群」，不重复提供执行记录入口。
     const moreButtons = tree!.root.findAllByType("Pressable" as never).filter((node) =>
       ["更多操作", "More actions"].includes(String(node.props.accessibilityLabel ?? "")),
     );
@@ -397,11 +407,11 @@ describe("v5.2 UI: 成员卡片方案 A、Threads 委派透出与一键跳转/�
     expect(mocked.menuOpen).toHaveBeenCalledTimes(1);
     const menuEntries = mocked.menuOpen.mock.calls[0]![0].entries as { icon?: string; destructive?: boolean }[];
     expect(menuEntries.some((e) => e.icon === "Crown")).toBe(true);
-    expect(menuEntries.some((e) => e.icon === "ExternalLink")).toBe(true);
+    expect(menuEntries.some((e) => e.icon === "ExternalLink" || e.icon === "FileText")).toBe(false);
     expect(menuEntries.some((e) => e.icon === "UserMinus" && e.destructive)).toBe(true);
   });
 
-  it("Threads 面板聚合展示群线程与 ask_bot 委派，顶栏计数与可点击运行提示条同步，且支持查看会话跳转", async () => {
+  it("Threads 聚合计数与无转圈内联状态胶囊同步，运行和待审批均可直达抽屉", async () => {
     const onOpenAgentSession = vi.fn();
     const snapshot = GroupRoomSnapshotSchema.parse({
       room: {
@@ -457,12 +467,19 @@ describe("v5.2 UI: 成员卡片方案 A、Threads 委派透出与一键跳转/�
     const textsBefore = tree!.root.findAllByType("Text" as never).map((n) => String(n.props.children));
     expect(textsBefore).toContain("2/2");
 
-    // 点击输入框上方的非阻塞运行提示条，自动打开右侧 Threads 面板
-    const hintButton = tree!.root.findAllByType("Pressable" as never).find((node) =>
+    // 独立运行横条已移除；工具栏胶囊显示数量且不包含转圈。
+    const oldHint = tree!.root.findAllByType("Pressable" as never).find((node) =>
       /2.*background|2 项任务后台运行中/.test(String(node.props.accessibilityLabel ?? "")),
     );
-    expect(hintButton).toBeTruthy();
-    await act(async () => { hintButton!.props.onPress(); });
+    expect(oldHint).toBeUndefined();
+    const statusCapsule = tree!.root.findAllByType("Pressable" as never).find((node) =>
+      node.props.accessibilityLabel === "2 in progress",
+    );
+    expect(statusCapsule).toBeTruthy();
+    expect(statusCapsule!.findAllByType("ActivityIndicator" as never)).toHaveLength(0);
+    expect(statusCapsule!.findByType("Text" as never).props.children).toBe("· 2 in progress");
+    await act(async () => { statusCapsule!.props.onPress(); });
+    expect(tree!.root.findByType(GroupRightDrawer).props.mode).toBe("threads");
 
     const textsAfter = tree!.root.findAllByType("Text" as never).map((n) => String(n.props.children));
     expect(textsAfter).toContain("技术总管 → 前端研发");
@@ -476,6 +493,19 @@ describe("v5.2 UI: 成员卡片方案 A、Threads 委派透出与一键跳转/�
     expect(openSessionBtns.length).toBe(2);
     await act(async () => { openSessionBtns[0]!.props.onPress(); });
     expect(onOpenAgentSession).toHaveBeenCalledWith("bot-fe", "agent-fe-del");
+
+    // 待审批优先于运行数量，仍在同一工具栏槽位内并直达 Threads。
+    const paneProps = tree!.root.findByType(GroupChatPane).props as GroupChatPaneProps;
+    await act(async () => {
+      tree!.update(createElement(GroupChatPane, { ...paneProps, snapshot: { ...snapshot, permissionBotIds: ["bot-lead"] } }));
+    });
+    await act(async () => { tree!.root.findByType(GroupRightDrawer).props.onClose(); });
+    const permissionCapsule = tree!.root.findAllByType("Pressable" as never).find((node) => node.props.accessibilityLabel === "Approval needed");
+    expect(permissionCapsule).toBeTruthy();
+    expect(permissionCapsule!.findByType("Text" as never).props.children).toBe("Approval needed");
+    expect(permissionCapsule!.findAllByType("ActivityIndicator" as never)).toHaveLength(0);
+    await act(async () => { permissionCapsule!.props.onPress(); });
+    expect(tree!.root.findByType(GroupRightDrawer).props.mode).toBe("members");
   });
 
   it("ChatPane 在 returnToGroup 存在时显示返回原群面包屑，点击触发 onReturnToGroup", async () => {

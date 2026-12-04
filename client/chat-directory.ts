@@ -1,3 +1,5 @@
+import { latestDeletedChatKeys, type DeletedChatKeys } from "./lib/delete-chat";
+import { isChatDeleted } from "../shared/chat";
 import { ROOM_ID_LABEL } from "../shared/group-room";
 import { BOT_LABEL } from "../shared/bot";
 import { ASKED_BY_LABEL, ASKED_IN_LABEL } from "../shared/handoff";
@@ -39,7 +41,7 @@ export function sortDelegations<T extends Pick<PaseoAgent, "archivedAt" | "pendi
 }
 
 /** Read every page: the host's default list window is not a bot's entire chat history. */
-export async function listBotChats(api: PaseoApi, botId: string, signal?: AbortSignal, host = "local"): Promise<BotChat[]> {
+export async function listBotChats(api: PaseoApi, botId: string, signal?: AbortSignal, host = "local", deletedChatKeys?: DeletedChatKeys): Promise<BotChat[]> {
   const agents = new Map<string, PaseoAgent>();
   const cursors = new Set<string>();
   let cursor: string | null = null;
@@ -59,7 +61,7 @@ export async function listBotChats(api: PaseoApi, botId: string, signal?: AbortS
     if (result.pageInfo?.hasMore && (!cursor || cursors.has(cursor))) throw new Error("Paseo could not load the next page of chats. Retry the chat list.");
     if (cursor) cursors.add(cursor);
   } while (cursor);
-  return orderChats([...agents.values()].filter((agent) => !agent.archivedAt && !agent.labels?.[ROOM_ID_LABEL])
+  return orderChats([...agents.values()].filter((agent) => !agent.archivedAt && !agent.labels?.[ROOM_ID_LABEL] && !isChatDeleted(latestDeletedChatKeys(deletedChatKeys), host, agent.id))
     .map((agent) => ({ ...agent, activityAt: observeChatActivity(host, agent) })), "activity");
 }
 
@@ -67,7 +69,7 @@ export async function listBotChats(api: PaseoApi, botId: string, signal?: AbortS
  * 按需拉取某 Bot 的已归档会话列表：
  * 绝不调用 `observeChatActivity`，确保只读查看已归档会话不会污染活跃排序。
  */
-export async function listArchivedBotChats(api: PaseoApi, botId: string, signal?: AbortSignal): Promise<BotChat[]> {
+export async function listArchivedBotChats(api: PaseoApi, botId: string, signal?: AbortSignal, host = "local", deletedChatKeys?: DeletedChatKeys): Promise<BotChat[]> {
   const agents = new Map<string, PaseoAgent>();
   const cursors = new Set<string>();
   let cursor: string | null = null;
@@ -89,6 +91,7 @@ export async function listArchivedBotChats(api: PaseoApi, botId: string, signal?
     if (cursor) cursors.add(cursor);
   } while (cursor);
   return [...agents.values()]
+    .filter((agent) => !isChatDeleted(latestDeletedChatKeys(deletedChatKeys), host, agent.id))
     .sort((a, b) => {
       const ta = Date.parse(a.archivedAt ?? a.updatedAt) || Date.parse(a.updatedAt) || 0;
       const tb = Date.parse(b.archivedAt ?? b.updatedAt) || Date.parse(b.updatedAt) || 0;
@@ -98,7 +101,7 @@ export async function listArchivedBotChats(api: PaseoApi, botId: string, signal?
 }
 
 /** 查询当前父会话派出的活跃子会话（排除已归档），按告警/运行状态优先排序。 */
-export async function listChatDelegations(api: PaseoApi, botId: string, chatId: string, signal?: AbortSignal): Promise<PaseoAgent[]> {
+export async function listChatDelegations(api: PaseoApi, botId: string, chatId: string, signal?: AbortSignal, host = "local", deletedChatKeys?: DeletedChatKeys): Promise<PaseoAgent[]> {
   const agents = new Map<string, PaseoAgent>();
   const cursors = new Set<string>();
   let cursor: string | null = null;
@@ -111,7 +114,7 @@ export async function listChatDelegations(api: PaseoApi, botId: string, chatId: 
       ...(signal ? { signal } : {}),
     });
     for (const { agent } of result.entries) {
-      if (agent.archivedAt) continue;
+      if (agent.archivedAt || isChatDeleted(latestDeletedChatKeys(deletedChatKeys), host, agent.id)) continue;
       const previous = agents.get(agent.id);
       if (!previous || (Date.parse(agent.updatedAt) || 0) >= (Date.parse(previous.updatedAt) || 0)) agents.set(agent.id, agent);
     }
@@ -119,5 +122,5 @@ export async function listChatDelegations(api: PaseoApi, botId: string, chatId: 
     if (result.pageInfo?.hasMore && (!cursor || cursors.has(cursor))) break;
     if (cursor) cursors.add(cursor);
   } while (cursor);
-  return sortDelegations([...agents.values()]);
+  return sortDelegations([...agents.values()].filter((agent) => !isChatDeleted(latestDeletedChatKeys(deletedChatKeys), host, agent.id)));
 }

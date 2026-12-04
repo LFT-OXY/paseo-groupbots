@@ -10,6 +10,8 @@ export function mergeSidebarUi(persisted: BotListUi, sidebarNext: BotListUi): Bo
     density: persisted.density,
     enableGenUi: persisted.enableGenUi,
     chatTitles: persisted.chatTitles,
+    // 墓碑只能追加，旧窗口的侧栏快照不能复活已删除会话。
+    deletedChatKeys: [...new Set([...(persisted.deletedChatKeys ?? []), ...(sidebarNext.deletedChatKeys ?? [])])],
     workspaceMode: persisted.workspaceMode,
     groupLoopCap: persisted.groupLoopCap,
   };

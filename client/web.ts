@@ -1,4 +1,5 @@
 import { Platform } from "react-native";
+import { classifyMarkdownLink, parseMarkdownLocalPath, type MarkdownLink } from "./lib/markdown-links";
 import type { MountAppIframeOptions } from "./genui";
 // Web-only DOM helpers for the composer and avatars: file picking, clipboard images, drag and
 // drop, picture scaling, textarea measuring and focus. Pickers are no-ops off the web.
@@ -1056,7 +1057,8 @@ export function ensureMarkdownStyle(colors: {
 }): void {
   const css = `
 [data-pbot-md] {
-  line-height: 1.6;
+  line-height: 1.65;
+  color: ${colors.foreground};
   max-width: 100%;
   min-width: 0;
   overflow-wrap: anywhere;
@@ -1065,21 +1067,59 @@ export function ensureMarkdownStyle(colors: {
 [data-pbot-md] p,
 [data-pbot-md] li,
 [data-pbot-md] a {
-  line-height: 1.6;
+  line-height: 1.65;
   overflow-wrap: anywhere;
   word-break: break-word;
 }
+[data-pbot-md] p { margin: 0 0 8px; }
+[data-pbot-md] :is(h1, h2, h3, h4, h5, h6) {
+  margin: 20px 0 8px;
+  font-weight: 600;
+  line-height: 1.3;
+  text-wrap: balance;
+}
+[data-pbot-md] h1 { font-size: 1.6em; font-weight: 700; }
+[data-pbot-md] h2 { font-size: 1.4em; }
+[data-pbot-md] h3 { font-size: 1.2em; }
+[data-pbot-md] :is(h4, h5, h6) { font-size: 1em; }
+[data-pbot-md] :is(ul, ol) { margin: 8px 0; padding-left: 24px; }
+[data-pbot-md] li { margin: 4px 0; }
+[data-pbot-md] li > p { margin: 4px 0; }
+[data-pbot-md] :is(a, [data-pbot-local-path]) {
+  cursor: pointer;
+  text-underline-offset: 3px;
+  text-decoration-thickness: 1px;
+}
+[data-pbot-md] a { color: ${colors.accent}; }
+[data-pbot-md] [data-pbot-local-path]:hover { text-decoration: underline; }
+[data-pbot-md] :is(a, [data-pbot-local-path]):focus-visible {
+  outline: 2px solid ${colors.accent};
+  outline-offset: 3px;
+  border-radius: 4px;
+}
+[data-pbot-md] ::selection { background: ${colors.accent}; color: ${colors.surface1}; }
 [data-pbot-md] code {
   overflow-wrap: anywhere;
   word-break: break-word;
 }
+[data-pbot-md] :not(pre) > code {
+  background: ${colors.surface2};
+  color: ${colors.foreground};
+  border: 1px solid ${colors.border};
+  border-radius: 4px;
+  padding: 1px 4px;
+}
 [data-pbot-md] pre code {
   overflow-wrap: normal;
   word-break: normal;
+  border: 0;
+  padding: 0;
 }
 [data-pbot-md] blockquote {
-  border-left: 3px solid ${colors.border};
-  padding-left: 12px;
+  border: 1px solid ${colors.border};
+  border-radius: 8px;
+  background: ${colors.surface1};
+  padding: 8px 12px;
   margin: 8px 0;
   color: ${colors.foregroundMuted};
 }
@@ -1098,7 +1138,8 @@ export function ensureMarkdownStyle(colors: {
 [data-pbot-md] td {
   border-bottom: 1px solid ${colors.border};
   border-right: 1px solid ${colors.border};
-  padding: 6px 10px;
+  padding: 10px 14px;
+  line-height: 1.65;
   text-align: left;
 }
 [data-pbot-md] tr:last-child td {
@@ -1113,6 +1154,10 @@ export function ensureMarkdownStyle(colors: {
   font-weight: 600;
 }
 [data-pbot-md] pre {
+  margin: 12px 0;
+  padding: 12px 16px;
+  background: ${colors.surface2};
+  color: ${colors.foreground};
   max-width: 100%;
   overflow-x: auto;
   border: 1px solid ${colors.border};
@@ -1128,8 +1173,115 @@ export function ensureMarkdownStyle(colors: {
   background: ${colors.border};
   border-radius: 3px;
 }
+[data-pbot-md] > :first-child,
+[data-pbot-md] > div > :first-child { margin-top: 0; }
+[data-pbot-md] > :last-child,
+[data-pbot-md] > div > :last-child { margin-bottom: 0; }
 `;
   ensureStyle(MARKDOWN_STYLE_ID, css);
+}
+
+interface MarkdownElement {
+  textContent: string | null;
+  parentElement?: MarkdownElement | null;
+  closest(selector: string): MarkdownElement | null;
+  contains(node: unknown): boolean;
+  querySelectorAll(selector: string): ArrayLike<MarkdownElement>;
+  getAttribute(name: string): string | null;
+  setAttribute(name: string, value: string): void;
+  removeAttribute(name: string): void;
+  addEventListener(type: string, listener: (event: MarkdownEvent) => void, capture: boolean): void;
+  removeEventListener(type: string, listener: (event: MarkdownEvent) => void, capture: boolean): void;
+}
+interface MarkdownEvent {
+  target: unknown;
+  key?: string;
+  repeat?: boolean;
+  button?: number;
+  preventDefault(): void;
+  stopPropagation(): void;
+  stopImmediatePropagation?(): void;
+}
+
+/** 捕获早于宿主链接处理器；流式新增节点可键盘操作，卸载时恢复属性与监听。 */
+export function listenForMarkdownLinks(
+  ref: unknown,
+  activate: (link: MarkdownLink) => void,
+  labels: { openLocal: string; localLabel(path: string): string },
+): () => void {
+  if (!web) return () => {};
+  const root = domNode(ref) as unknown as MarkdownElement | null;
+  if (!root?.querySelectorAll) return () => {};
+  const saved = new Map<MarkdownElement, Map<string, string | null>>();
+  const set = (node: MarkdownElement, name: string, value: string | null) => {
+    if (node.getAttribute(name) === value) return;
+    let attributes = saved.get(node);
+    if (!attributes) { attributes = new Map(); saved.set(node, attributes); }
+    if (!attributes.has(name)) attributes.set(name, node.getAttribute(name));
+    if (value === null) node.removeAttribute(name); else node.setAttribute(name, value);
+  };
+  const restore = () => {
+    for (const [node, attributes] of saved) for (const [name, value] of attributes) {
+      if (value === null) node.removeAttribute(name); else node.setAttribute(name, value);
+    }
+    saved.clear();
+  };
+  const decorate = () => {
+    // 流式文本可能从路径变为普通代码，先撤销旧装饰，防止打开过期路径。
+    restore();
+    for (const node of Array.from(root.querySelectorAll("a, code"))) {
+      const anchor = node.closest("a");
+      if (anchor && anchor !== node) continue;
+      const raw = anchor ? node.getAttribute("href") ?? node.getAttribute("data-pbot-link") : null;
+      const path = !anchor && !node.closest("pre") ? parseMarkdownLocalPath(node.textContent ?? "", true) : null;
+      const link = raw !== null ? classifyMarkdownLink(raw) : path ? { kind: "local" as const, path } : null;
+      if (!link) continue;
+      if (anchor && raw !== null) {
+        set(node, "data-pbot-link", raw);
+        if (link.kind !== "external") set(node, "href", null);
+      }
+      if (link.kind === "local") {
+        set(node, "data-pbot-local-path", link.path);
+        set(node, "title", labels.openLocal);
+        set(node, "data-pb-tip", labels.openLocal);
+        set(node, "aria-label", labels.localLabel(link.path));
+      }
+      if (anchor || path) {
+        set(node, "role", "link");
+        set(node, "tabindex", "0");
+      }
+    }
+  };
+  const handle = (event: MarkdownEvent) => {
+    const target = event.target as MarkdownElement | null;
+    const node = (typeof target?.closest === "function" ? target : target?.parentElement)
+      ?.closest("a, [data-pbot-local-path]");
+    if (!node || !root.contains(node)) return;
+    const raw = node.getAttribute("href") ?? node.getAttribute("data-pbot-link");
+    const path = node.getAttribute("data-pbot-local-path");
+    const link = raw !== null ? classifyMarkdownLink(raw) : path ? { kind: "local" as const, path } : null;
+    if (!link) return;
+    if (event.key !== undefined && event.key !== "Enter" && event.key !== " ") return;
+    event.preventDefault();
+    event.stopPropagation();
+    event.stopImmediatePropagation?.();
+    if (event.repeat || (event.button !== undefined && event.button > 1)) return;
+    if (event.key === undefined && hasWebTextSelection() && link.kind === "local") return;
+    activate(link);
+  };
+  decorate();
+  const Mutation = (globalThis as { MutationObserver?: new (callback: () => void) => {
+    observe(target: unknown, options: { childList: boolean; subtree: boolean; characterData: boolean }): void;
+    disconnect(): void;
+  } }).MutationObserver;
+  const observer = Mutation ? new Mutation(decorate) : null;
+  observer?.observe(root, { childList: true, subtree: true, characterData: true });
+  for (const type of ["click", "auxclick", "keydown"]) root.addEventListener(type, handle, true);
+  return () => {
+    observer?.disconnect();
+    for (const type of ["click", "auxclick", "keydown"]) root.removeEventListener(type, handle, true);
+    restore();
+  };
 }
 
 export interface AssistantTextSelection {

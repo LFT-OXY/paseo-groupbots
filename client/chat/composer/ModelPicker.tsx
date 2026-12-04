@@ -6,7 +6,10 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { ActivityIndicator, Platform, Pressable, Text, TextInput, View } from "react-native";
 import type { Bot, ChatModelOverride } from "../../../shared/bot";
 import { chatForkWithModelRpc, chatSetModelRpc, chatSetThinkingRpc } from "../../../shared/rpc";
-import { useProviders, type BotHost } from "../../data";
+import { useProviders, useDeletedChatKeys, type BotHost } from "../../data";
+import { assertChatNotDeleted } from "../../lib/delete-chat";
+import { runChatSend } from "./deletion";
+import { composerDraftKey } from "./logic";
 import { useI18n } from "../../i18n";
 import { confirmDialog, errorText, MONO_FONT, MONO_PROPS, nativeTokens, useHover, withAlpha } from "../../native";
 import type { PaseoAgent } from "../../paseo";
@@ -491,6 +494,7 @@ export function ModelPicker({
   const toast = useToast();
   const queryClient = useQueryClient();
   const providersQuery = useProviders(host);
+  const deletedChatKeys = useDeletedChatKeys();
   const setChatModel = useRpc(chatSetModelRpc);
   const setChatThinking = useRpc(chatSetThinkingRpc);
   const forkChatWithModel = useRpc(chatForkWithModelRpc);
@@ -768,7 +772,8 @@ export function ModelPicker({
 
     setSwitchingTarget("model");
     try {
-      const result = await forkChatWithModel({
+      assertChatNotDeleted(host.key, sourceAgentId, deletedChatKeys);
+      const result = await runChatSend(composerDraftKey(host.key, bot.id, sourceAgentId), () => forkChatWithModel({
         botId: bot.id,
         sourceAgentId,
         provider: providerEntry.provider,
@@ -777,7 +782,8 @@ export function ModelPicker({
         // H7：Fork 回 bot.provider 时省略 modeId，由服务端沿用 bot.modeId，绝不覆盖专属权限模式。
         ...(resolvedModeId !== undefined ? { modeId: resolvedModeId } : {}),
         prompt: t("model.fork.prompt"),
-      });
+      }), "该会话已删除，无法续聊。");
+      assertChatNotDeleted(host.key, sourceAgentId, deletedChatKeys);
       void queryClient.invalidateQueries({ queryKey: ["paseo-bots", "chats", host.key, bot.id] });
       toast.show(t("model.fork.success", { model: modelInfo.label }), { variant: "success" });
       // 优先交由父层（BotsSurface）校验最新 selectionRef 与 surfaceVisibility 决定是否跳转，防止旧组件卸载后残留 ref 抢跳。

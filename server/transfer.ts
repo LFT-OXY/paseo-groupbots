@@ -8,7 +8,8 @@ import { BOT_LABEL } from "../shared/bot";
 import { ASKED_BY_LABEL, TRANSFER_CARD, TRANSFER_PROPOSAL_CARD, TRANSFERRED_FROM_BOT_LABEL, TRANSFERRED_FROM_CHAT_LABEL, TRANSFERRED_FROM_TITLE_LABEL, TransferProposalCardSchema, type TransferProposalCard } from "../shared/handoff";
 import type { chatTransferRpc, transferProposalDismissRpc } from "../shared/rpc";
 import { startChat } from "./chats";
-import type { BotsHost } from "./host";
+import { localHostId, type BotsHost } from "./host";
+import { assertChatHistoryNotPurged } from "./session-model";
 import type { Relay } from "./relay";
 import type { PaseoAgentHandle } from "@getpaseo/client";
 
@@ -130,6 +131,7 @@ export async function transferChat(host: BotsHost, relay: Relay, input: RpcInput
 }
 
 async function performTransfer(host: BotsHost, relay: Relay, input: RpcInput<typeof chatTransferRpc>) {
+  if (input.sourceAgentId) await assertChatHistoryNotPurged(host, input.sourceBotId, input.sourceAgentId, localHostId(host.paseo) ?? "");
   const source = input.sourceAgentId ? await sourceChat(host, input.sourceBotId, input.sourceAgentId) : null;
   const decision = input.proposalId && source ? await readDecision(host, input.sourceAgentId!, input.proposalId) : null;
   const prior = decision ?? (input.proposalId && source ? await readProposal(source.ref, input.proposalId) : null);
@@ -158,10 +160,14 @@ async function performTransfer(host: BotsHost, relay: Relay, input: RpcInput<typ
   }
   const context = input.includeContext && source ? await recentContext(source.ref) : "";
   const prompt = `${input.message}${context ? `\n\n--- 转交上下文（来自 ${sourceBotName} / ${sourceTitle}，仅供参考）---\n${context}\n--- 上下文结束 ---` : ""}`;
+  if (input.sourceAgentId) await assertChatHistoryNotPurged(host, input.sourceBotId, input.sourceAgentId, localHostId(host.paseo) ?? "");
   const targetAgentId = targetRef && input.targetAgentId
     ? (await targetRef.send(prompt, { messageId: `bots-transfer-${randomUUID()}`, activeTurnBehavior: "steer" }), input.targetAgentId)
     : await startChat(host, relay, target, {
       prompt, title: finalTitle,
+      beforeCreate: input.sourceAgentId
+        ? () => assertChatHistoryNotPurged(host, input.sourceBotId, input.sourceAgentId!, localHostId(host.paseo) ?? "")
+        : undefined,
       labels: {
         [TRANSFERRED_FROM_BOT_LABEL]: input.sourceBotId,
         ...(input.sourceAgentId ? { [TRANSFERRED_FROM_CHAT_LABEL]: input.sourceAgentId } : {}),

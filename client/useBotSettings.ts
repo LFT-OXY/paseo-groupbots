@@ -1,7 +1,8 @@
 import { useSettings } from "@getpaseo/plugin/client";
 import { useToast } from "@getpaseo/plugin/client/ui";
-import { useRef } from "react";
+import { useEffect, useRef } from "react";
 import { botSettings, type BotSettingsValues } from "../shared/bot";
+import { retainSettingsObserver, syncLatestDeletedChatKeys } from "./lib/delete-chat";
 
 export type BotSettingsState = ReturnType<typeof useBotSettingsState>;
 
@@ -19,6 +20,8 @@ export function useBotSettings() {
   const toast = useToast();
   const latest = useRef(settings);
   latest.current = settings;
+  useEffect(() => retainSettingsObserver(), []);
+  if (settings.status === "ready") syncLatestDeletedChatKeys(settings.values.ui?.deletedChatKeys);
   const queue = useRef<Promise<unknown>>(Promise.resolve());
 
   const commit = (mutate: (values: BotSettingsValues) => BotSettingsValues): Promise<boolean> => {
@@ -26,7 +29,9 @@ export function useBotSettings() {
       for (let attempt = 0; attempt < 3; attempt++) {
         const current = latest.current;
         if (current.status !== "ready") return false;
-        if (await current.save(mutate(current.values), current.revision)) {
+        const next = mutate(current.values);
+        if (await current.save(next, current.revision)) {
+          syncLatestDeletedChatKeys(next.ui?.deletedChatKeys);
           // Let the hook render the new revision before the next queued write reads it.
           await new Promise((resolve) => setTimeout(resolve, 0));
           return true;

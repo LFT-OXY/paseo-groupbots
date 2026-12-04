@@ -13,6 +13,24 @@ export function chatTitleKey(hostKey: string, chatId: string): string {
   return `${hostKey}:${chatId}`;
 }
 
+/** 生成永久删除私聊墓碑键（与 chatTitleKey 同格式）。 */
+export function deletedChatKey(hostKey: string, chatId: string): string {
+  return chatTitleKey(hostKey, chatId);
+}
+
+/** 判断某私聊是否已被用户永久删除。 */
+export function isChatDeleted(deletedChatKeys: readonly string[] | undefined, hostKey: string, chatId: string): boolean {
+  if (!deletedChatKeys?.length) return false;
+  return deletedChatKeys.includes(deletedChatKey(hostKey, chatId));
+}
+
+/** 将私聊加入永久删除墓碑集合（去重）。 */
+export function addDeletedChatKey(deletedChatKeys: readonly string[] | undefined, hostKey: string, chatId: string): string[] {
+  const key = deletedChatKey(hostKey, chatId);
+  const current = deletedChatKeys ?? [];
+  return current.includes(key) ? [...current] : [...current, key];
+}
+
 /** 规范化用户输入的会话标题（去除首尾空白并按 Paseo 标题上限截断）。 */
 export function normalizeChatTitle(title: string | null | undefined): string {
   return (title ?? "").trim().slice(0, MAX_TITLE_CHARS);
@@ -174,6 +192,8 @@ export interface StartChatInput {
   clientMessageId?: string;
   /** 仅针对本次新会话生效的临时模型/思考强度覆盖，不修改 Bot 持久化配置。 */
   modelOverride?: ChatModelOverride | null;
+  /** 内部创建边界校验：所有异步准备完成后、真正创建 Agent 前执行。 */
+  beforeCreate?: () => Promise<void>;
 }
 
 /**
@@ -185,6 +205,7 @@ export async function startBotChat(api: ChatApi, input: StartChatInput): Promise
   const effectiveBot = applyModelOverride(bot, input.modelOverride);
   const model = effectiveBot.model ?? (await resolveDefaultModel(api, effectiveBot.provider));
   const workspace = await ensureBotWorkspace(api, bot, input.placement);
+  if (input.beforeCreate) await input.beforeCreate();
   const agent = await workspace.agents.create({
     ...(input.agentId ? { agentId: input.agentId } : {}),
     config: buildAgentConfig(effectiveBot, input.library, model, input.systemPrompt, input.plugin),

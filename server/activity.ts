@@ -42,7 +42,7 @@ async function latestItems(host: BotsHost, agentId: string, botId: string, title
   if (page && !page.error) {
     const pageEpoch = "epoch" in page && typeof page.epoch === "string" ? page.epoch : null;
     const epoch = page.endCursor?.epoch ?? page.startCursor?.epoch ?? pageEpoch;
-    void recordChatHistory(botId, agentId, title, page.entries, { epoch, replace: !page.hasOlder }).catch((error: unknown) => {
+    await recordChatHistory(botId, agentId, title, page.entries, { epoch, replace: !page.hasOlder }).catch((error: unknown) => {
       console.warn("paseo-bots: 无法保存会话历史镜像", error);
     });
   }

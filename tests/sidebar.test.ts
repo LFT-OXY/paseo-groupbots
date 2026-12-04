@@ -73,7 +73,7 @@ describe("bot list UI state", () => {
   it("is optional in the settings document and fills its defaults", () => {
     expect(botSettings.schema.parse({}).ui).toBeUndefined();
     expect(botSettings.schema.parse({ ui: {} }).ui).toEqual(DEFAULT_BOT_LIST_UI);
-    expect(DEFAULT_BOT_LIST_UI).toEqual({ collapsed: [], pinnedCollapsed: false, pinnedChats: [], chatOrder: {}, chatSort: "manual", showArchived: false, tab: null, listWidth: 320, panelWidth: 320, openChatsInPaseo: false, language: "auto", density: "normal", enableGenUi: false, chatTitles: {}, workspaceMode: "classic", groupLoopCap: 3, pinnedRooms: [], streamFilter: "all" });
+    expect(DEFAULT_BOT_LIST_UI).toEqual({ collapsed: [], pinnedCollapsed: false, pinnedChats: [], chatOrder: {}, chatSort: "manual", showArchived: false, tab: null, listWidth: 320, panelWidth: 320, openChatsInPaseo: false, language: "auto", density: "normal", enableGenUi: false, chatTitles: {}, workspaceMode: "classic", groupLoopCap: 3, pinnedRooms: [], streamFilter: "all", deletedChatKeys: [] });
   });
 
   it("rejects an unknown sort", () => {

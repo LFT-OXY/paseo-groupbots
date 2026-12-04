@@ -10,6 +10,7 @@ import {
   Text,
   View,
   useWindowDimensions,
+  type GestureResponderEvent,
   type LayoutRectangle,
   type NativeScrollEvent,
   type NativeSyntheticEvent,
@@ -47,7 +48,12 @@ import { Markdown } from "../Markdown";
 import { useI18n } from "../i18n";
 import { scrollMenuItemIntoView, type MenuItemLayout, type ScrollableMenuRef } from "../lib/menu-scroll";
 import { getScrollMemory, groupScrollMemoryKey, setScrollMemory } from "../lib/scroll-memory";
-import { CONTENT_MAX_WIDTH, errorText, nativeTokens, placeholderColor, useHover, withAlpha } from "../native";
+import { getGroupDrawer, setGroupDrawer } from "../lib/view-memory";
+import { GenUiBlock } from "../genui";
+import { TurnProgressRail } from "../chat/TurnProgressRail";
+import { isReducedMotion, ScrollToBottomButton } from "../chat/ScrollToBottomButton";
+import { activeGroupTurn, GROUP_CONTENT_MAX_WIDTH, groupGenUiScope, groupMessageSegments, groupNearBottom, groupSystemText, groupTurnAnchors } from "./v53-view";
+import { errorText, nativeTokens, placeholderColor, useHover, withAlpha } from "../native";
 import type { PaseoApi } from "../paseo";
 import { content, ui } from "../typography";
 import {
@@ -70,6 +76,9 @@ import { measureAnchor, useMenu, type MenuEntry } from "../ui/Menu";
 import { tooltip } from "../ui/Tooltip";
 import { useChat } from "../useChat";
 import {
+  canRenderWebIframe,
+  mountSandboxedAppIframe,
+  measureWebRowTop,
   decodeUtf8,
   domNode,
   listenForFileDrop,
@@ -84,7 +93,6 @@ import { countActiveWorkItems, GroupRightDrawer, toggleRightDrawer, type GroupDr
 
 type Colors = PluginTheme["colors"];
 const isWeb = Platform.OS === "web";
-const GROUP_BOTTOM_THRESHOLD = 40;
 
 export type BubbleAlignment = "right" | "left" | "center";
 
@@ -113,6 +121,7 @@ export interface GroupChatPaneProps {
   localApi: PaseoApi | null;
   localHost?: BotHost | null;
   compact: boolean;
+  enableGenUi?: boolean;
   bottomInset: number;
   onBack?(): void;
   onRenameRoom(): void;
@@ -135,6 +144,7 @@ export interface GroupChatPaneProps {
   onStopThread(threadId: string): Promise<void>;
   onContinueLoop(): Promise<void>;
   onOpenAgentSession?(botId: string, agentId: string): void;
+  onOpenNativeAgentSession?(botId: string, agentId: string): void;
 }
 
 export function GroupChatPane(props: GroupChatPaneProps) {
@@ -153,6 +163,7 @@ function GroupChatPaneContent({
   localApi,
   localHost = null,
   compact,
+  enableGenUi = false,
   bottomInset,
   onBack,
   onRenameRoom,
@@ -167,6 +178,7 @@ function GroupChatPaneContent({
   onStopThread,
   onContinueLoop,
   onOpenAgentSession,
+  onOpenNativeAgentSession,
 }: GroupChatPaneProps) {
   const { t, bi } = useI18n();
   const tokens = nativeTokens(colors);
@@ -177,7 +189,12 @@ function GroupChatPaneContent({
   // 遵循用户发送行为偏好（群聊为非阻塞异步路由，桌面端 Enter 发送、Shift+Enter 换行）。
   useSendBehavior();
 
-  const [drawer, setDrawer] = useState<GroupDrawerTab | null>(null);
+  const [drawer, updateDrawer] = useState<GroupDrawerTab | null>(() => getGroupDrawer(hostId, roomId));
+  const setDrawer = (next: GroupDrawerTab | null | ((current: GroupDrawerTab | null) => GroupDrawerTab | null)) => {
+    const value = typeof next === "function" ? next(drawer) : next;
+    setGroupDrawer(hostId, roomId, value);
+    updateDrawer(value);
+  };
   const [inviteOpen, setInviteOpen] = useState(false);
   const [expandedThreadId, setExpandedThreadId] = useState<string | null>(null);
   const draftKey = groupDraftKey(hostId, roomId);
@@ -208,7 +225,7 @@ function GroupChatPaneContent({
   }, []);
 
   // 会话滚动位置记忆（PRD 2.4）：首次进入滚底，切回时恢复上次停留位置或保持贴底。
-  const scrollMemoryKey = groupScrollMemoryKey(roomId);
+  const scrollMemoryKey = groupScrollMemoryKey(roomId, hostId);
   const initialMemoryRef = useRef<ReturnType<typeof getScrollMemory> | undefined>(undefined);
   if (initialMemoryRef.current === undefined) {
     initialMemoryRef.current = getScrollMemory(scrollMemoryKey);
@@ -216,6 +233,26 @@ function GroupChatPaneContent({
   const initialOffset = initialMemoryRef.current?.mode === "offset" ? initialMemoryRef.current.scrollTop : null;
   const scrollRef = useRef<(NativeScrollView & { getScrollableNode?: () => unknown }) | null>(null);
   const isAtBottomRef = useRef(initialOffset === null);
+  const scrollingToBottomRef = useRef(false);
+  const lastRequestedBottomHeightRef = useRef<number | null>(null);
+  const userScrollGestureRef = useRef(false);
+  const touchYRef = useRef<number | null>(null);
+  const cancelBottomFollow = () => {
+    pendingRestoreOffsetRef.current = null;
+    initialScrollPendingRef.current = false;
+    scrollingToBottomRef.current = false;
+    isAtBottomRef.current = false;
+  };
+  const [nearBottom, setNearBottom] = useState(initialOffset === null);
+  const [hasUnread, setHasUnread] = useState(false);
+  const [streamWidth, setStreamWidth] = useState(0);
+  const [activeTurnId, setActiveTurnId] = useState<string | null>(null);
+  const [highlightedTurnId, setHighlightedTurnId] = useState<string | null>(null);
+  const highlightTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  useEffect(() => () => { if (highlightTimer.current) clearTimeout(highlightTimer.current); }, []);
+  const turns = useMemo(() => groupTurnAnchors(snapshot?.messages ?? []), [snapshot?.messages]);
+  const turnPositions = useRef(new Map<string, number>());
+  const showRail = isWeb && !compact && streamWidth >= 720 && turns.length >= 2;
   const pendingRestoreOffsetRef = useRef<number | null>(initialOffset);
   const initialScrollPendingRef = useRef(initialOffset === null);
   const scrollMetricsRef = useRef({ offset: initialOffset ?? 0, content: 0, viewport: 0 });
@@ -233,6 +270,11 @@ function GroupChatPaneContent({
     clearRestoreSettleTimer();
     pendingRestoreOffsetRef.current = null;
     isAtBottomRef.current = true;
+    setNearBottom(true);
+    setHasUnread(false);
+    animated = animated && !isReducedMotion();
+    scrollingToBottomRef.current = true;
+    lastRequestedBottomHeightRef.current = scrollMetricsRef.current.content;
     setScrollMemory(scrollMemoryKey, { mode: "bottom" });
     if (isWeb && scrollRef.current && typeof scrollRef.current.getScrollableNode === "function") {
       scrollWebListToEnd(scrollRef.current as { getScrollableNode(): unknown }, animated);
@@ -422,6 +464,15 @@ function GroupChatPaneContent({
 
   // 快照就绪后执行首次滚底或恢复历史偏移
   const messageCount = snapshot?.messages.length ?? 0;
+  const previousMessages = useRef<Map<string, boolean> | null>(null);
+  useEffect(() => {
+    if (!snapshot) return;
+    const previous = previousMessages.current;
+    if (previous && !isAtBottomRef.current && snapshot.messages.some((message) =>
+      !previous.has(message.id) || (previous.get(message.id) === true && !message.pending),
+    )) setHasUnread(true);
+    previousMessages.current = new Map(snapshot.messages.map((message) => [message.id, Boolean(message.pending)]));
+  }, [snapshot]);
   useEffect(() => {
     if (!snapshot || messageCount === 0) return;
     if (pendingRestoreOffsetRef.current !== null) {
@@ -464,6 +515,28 @@ function GroupChatPaneContent({
   const activeWorkCount = workCounts.activeTotal;
   const totalWorkCount = workCounts.total;
   const backgroundRunningCount = runningBotIds.length + activeWorkCount;
+  const hasWorkPermission = threads.some((thread) => thread.status === "permission") || delegations.some((item) => item.status === "permission");
+  const needsPermission = permissionBotIds.length > 0 || hasWorkPermission;
+  const warningColor = colors.statusWarning ?? colors.statusDanger ?? colors.accent;
+
+  const jumpToTurn = (id: string) => {
+    const top = measureWebRowTop(scrollRef.current, id) ?? turnPositions.current.get(id);
+    if (top === undefined || top === null) return;
+    cancelBottomFollow();
+    const { content, viewport } = scrollMetricsRef.current;
+    const offset = Math.min(Math.max(0, top - 16), Math.max(0, content - viewport));
+    const atBottom = groupNearBottom(offset, content, viewport);
+    isAtBottomRef.current = atBottom;
+    setNearBottom(atBottom);
+    if (atBottom) setHasUnread(false);
+    setActiveTurnId(id);
+    setHighlightedTurnId(id);
+    if (highlightTimer.current) clearTimeout(highlightTimer.current);
+    highlightTimer.current = setTimeout(() => setHighlightedTurnId(null), 1200);
+    if (isWeb) scrollWebListToOffset(scrollRef.current, offset, !isReducedMotion());
+    else scrollRef.current?.scrollTo({ y: offset, animated: !isReducedMotion() });
+    setScrollMemory(scrollMemoryKey, atBottom ? { mode: "bottom" } : { mode: "offset", scrollTop: offset });
+  };
 
   const openBotQuickMenu = (botId: string, anchor: LayoutRectangle) => {
     if (readOnly) return;
@@ -627,18 +700,28 @@ function GroupChatPaneContent({
 
   const handleMessageScroll = (event: NativeSyntheticEvent<NativeScrollEvent>) => {
     const { contentOffset, contentSize, layoutMeasurement } = event.nativeEvent;
+    if (userScrollGestureRef.current && contentOffset.y < scrollMetricsRef.current.offset) cancelBottomFollow();
     scrollMetricsRef.current = {
       offset: contentOffset.y,
       content: contentSize.height,
       viewport: layoutMeasurement.height,
     };
     if (pendingRestoreOffsetRef.current !== null) return;
-    const distance = contentSize.height - (contentOffset.y + layoutMeasurement.height);
-    const atBottom = distance <= GROUP_BOTTOM_THRESHOLD;
+    // 尺寸事件可能晚于滚动事件；与已请求目标比较，而非已观测高度。
+    if (scrollingToBottomRef.current && contentSize.height > (lastRequestedBottomHeightRef.current ?? 0)) {
+      scrollToEndNow(false);
+    }
+    const atBottom = groupNearBottom(contentOffset.y, contentSize.height, layoutMeasurement.height);
+    setActiveTurnId(activeGroupTurn(turns, turnPositions.current, contentOffset.y));
     // 首次滚底期间（用户尚未主动滚轮/触摸前），忽略尚未滚到底的程序性 onScroll，防止首屏撑高中断滚底。
-    if (initialScrollPendingRef.current && !atBottom) return;
-    if (atBottom) initialScrollPendingRef.current = false;
+    if ((initialScrollPendingRef.current || scrollingToBottomRef.current) && !atBottom) return;
+    if (atBottom) {
+      initialScrollPendingRef.current = false;
+      scrollingToBottomRef.current = false;
+    }
+    setNearBottom(atBottom);
     isAtBottomRef.current = atBottom;
+    if (atBottom) setHasUnread(false);
     setScrollMemory(scrollMemoryKey, atBottom ? { mode: "bottom" } : { mode: "offset", scrollTop: contentOffset.y });
   };
 
@@ -649,7 +732,10 @@ function GroupChatPaneContent({
       tryRestoreGroupScroll(pendingRestoreOffsetRef.current);
       return;
     }
-    if ((initialScrollPendingRef.current || isAtBottomRef.current) && height !== prevHeight) {
+    const targetChanged = scrollingToBottomRef.current
+      ? height !== lastRequestedBottomHeightRef.current
+      : height !== prevHeight;
+    if ((initialScrollPendingRef.current || scrollingToBottomRef.current || isAtBottomRef.current) && targetChanged) {
       scrollToEndNow(false);
     }
   };
@@ -811,20 +897,27 @@ function GroupChatPaneContent({
 
         {/* 主消息流（修订①：用户靠右、Bot 靠左、系统居中、Thread 折叠卡；PRD 2.4 记忆滚动位置） */}
         <View
+          onLayout={(event) => setStreamWidth(event.nativeEvent.layout.width)}
           style={{ flex: 1, minHeight: 0 }}
           {...(isWeb
             ? {
-                onWheel: () => {
-                  pendingRestoreOffsetRef.current = null;
-                  initialScrollPendingRef.current = false;
+                onWheel: (event: { deltaY: number }) => {
+                  if (event.deltaY < 0) cancelBottomFollow();
                 },
-                onTouchStart: () => {
-                  pendingRestoreOffsetRef.current = null;
-                  initialScrollPendingRef.current = false;
+                onTouchStart: (event: GestureResponderEvent) => {
+                  touchYRef.current = event.nativeEvent.touches[0]?.pageY ?? null;
                 },
-                onPointerDown: () => {
-                  pendingRestoreOffsetRef.current = null;
-                  initialScrollPendingRef.current = false;
+                onTouchMove: (event: GestureResponderEvent) => {
+                  const y = event.nativeEvent.touches[0]?.pageY ?? null;
+                  if (y !== null && touchYRef.current !== null && y > touchYRef.current) cancelBottomFollow();
+                  touchYRef.current = y;
+                },
+                onPointerDown: () => { userScrollGestureRef.current = true; },
+                onPointerUp: () => { userScrollGestureRef.current = false; },
+                onPointerCancel: () => { userScrollGestureRef.current = false; },
+                onKeyDown: (event: { key: string; shiftKey?: boolean; target?: { tagName?: string; isContentEditable?: boolean } }) => {
+                  if (event.target?.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(event.target?.tagName ?? "")) return;
+                  if (["ArrowUp", "PageUp", "Home"].includes(event.key) || (event.key === " " && event.shiftKey)) cancelBottomFollow();
                 },
               }
             : {})}
@@ -835,15 +928,18 @@ function GroupChatPaneContent({
           keyboardShouldPersistTaps="handled"
           scrollEventThrottle={16}
           onScroll={handleMessageScroll}
+          onScrollBeginDrag={() => { userScrollGestureRef.current = true; }}
+          onScrollEndDrag={() => { userScrollGestureRef.current = false; }}
           onContentSizeChange={handleMessageContentSizeChange}
           onLayout={(event) => {
             scrollMetricsRef.current.viewport = event.nativeEvent.layout.height;
           }}
           contentContainerStyle={{
-            paddingHorizontal: compact ? 12 : 20,
+            paddingLeft: showRail ? 32 : compact ? 12 : 20,
+            paddingRight: compact ? 12 : 20,
             paddingVertical: 16,
             gap: 12,
-            maxWidth: CONTENT_MAX_WIDTH,
+            maxWidth: GROUP_CONTENT_MAX_WIDTH,
             width: "100%",
             alignSelf: "center",
           }}
@@ -876,7 +972,7 @@ function GroupChatPaneContent({
                     }}
                   >
                     <Text style={{ fontSize: ui(11), color: colors.foregroundMuted, textAlign: "center" }}>
-                      {message.text}
+                      {groupSystemText(message.text, botsById)}
                     </Text>
                   </View>
                 </View>
@@ -961,12 +1057,23 @@ function GroupChatPaneContent({
               return (
                 <View
                   key={message.id}
+                  collapsable={false}
+                  {...({ dataSet: { rowKey: message.id } } as object)}
+                  onLayout={(event) => {
+                    const top = measureWebRowTop(scrollRef.current, message.id) ?? event.nativeEvent.layout.y;
+                    turnPositions.current.set(message.id, top);
+                    setActiveTurnId(activeGroupTurn(turns, turnPositions.current, scrollMetricsRef.current.offset));
+                  }}
                   style={{
                     alignSelf: "flex-end",
                     maxWidth: "80%",
                     minWidth: 0,
                     alignItems: "flex-end",
                     gap: 4,
+                    borderWidth: 1,
+                    borderRadius: 14,
+                    borderColor: highlightedTurnId === message.id ? colors.accent : "transparent",
+                    ...(isWeb && !isReducedMotion() ? { transition: "border-color 1.2s ease-out" } : {}),
                   }}
                 >
                   {messageAttachments.length > 0 ? (
@@ -990,8 +1097,8 @@ function GroupChatPaneContent({
                         maxWidth: "100%",
                         minWidth: 0,
                         overflow: "hidden",
-                        paddingHorizontal: 12,
-                        paddingVertical: 9,
+                        paddingHorizontal: 14,
+                        paddingVertical: 10,
                         borderRadius: 14,
                         borderBottomRightRadius: 4,
                         backgroundColor: withAlpha(colors.accent, 0.16),
@@ -1032,6 +1139,17 @@ function GroupChatPaneContent({
                 teamName={message.senderBotId ? teamNameByBotId.get(message.senderBotId) : undefined}
                 isPrimary={Boolean(message.senderBotId && message.senderBotId === room.primaryBotId)}
                 onOpenBotMenu={openBotQuickMenu}
+                enableGenUi={enableGenUi}
+                hostId={hostId}
+                roomId={roomId}
+                compact={compact}
+                agentId={message.senderBotId ? membersById.get(message.senderBotId)?.agentId ?? null : null}
+                onOpenAgentSession={onOpenNativeAgentSession ?? onOpenAgentSession}
+                readOnly={readOnly}
+                onSendPrompt={readOnly ? undefined : async (text) => {
+                  await onSendMessage(roomId, text, resolveGroupMentions(text, memberDescriptors));
+                  scrollToEndNow(true);
+                }}
               />
             );
           })}
@@ -1052,10 +1170,12 @@ function GroupChatPaneContent({
             }}
           />) : null}
         </ScrollView>
+        {showRail ? <TurnProgressRail colors={colors} turns={turns} activeId={activeTurnId} onJump={jumpToTurn} /> : null}
+        <ScrollToBottomButton colors={colors} visible={!nearBottom && messageCount > 0} hasUnreadDot={hasUnread} onPress={() => scrollToEndNow(true)} />
         </View>
 
         {!readOnly ? <>
-        {/* 非阻塞运行提示条 + 与原版 Composer 统一外观的智能输入框（绝不锁死输入框） */}
+        {/* 非阻塞智能输入框：运行状态收敛到底部工具栏，不增加独立提示条 */}
         <View
           style={{
             width: "100%",
@@ -1066,34 +1186,7 @@ function GroupChatPaneContent({
             flexShrink: 0,
           }}
         >
-          <View style={{ maxWidth: CONTENT_MAX_WIDTH, width: "100%", gap: 10 }}>
-            {backgroundRunningCount > 0 ? (
-              <Pressable
-                accessibilityRole="button"
-                accessibilityLabel={t("group.composer.asyncHint", { count: backgroundRunningCount })}
-                onPress={() => setDrawer("threads")}
-                style={({ pressed }) => ({
-                  flexDirection: "row",
-                  alignItems: "center",
-                  gap: 6,
-                  paddingHorizontal: 10,
-                  paddingVertical: 5,
-                  borderRadius: 8,
-                  backgroundColor: pressed
-                    ? withAlpha(tokens.statusDotRunning, 0.18)
-                    : withAlpha(tokens.statusDotRunning, 0.1),
-                  borderWidth: 1,
-                  borderColor: withAlpha(tokens.statusDotRunning, 0.25),
-                })}
-              >
-                <ActivityIndicator size="small" color={tokens.statusDotRunning} />
-                <Text numberOfLines={1} style={{ flex: 1, fontSize: ui(11), color: colors.foregroundMuted }}>
-                  {t("group.composer.asyncHint", { count: backgroundRunningCount })}
-                </Text>
-                <Icon name="ChevronRight" size={12} color={colors.foregroundMuted} />
-              </Pressable>
-            ) : null}
-
+          <View style={{ maxWidth: GROUP_CONTENT_MAX_WIDTH, width: "100%", gap: 10 }}>
             <View style={{ position: "relative" }}>
               {/* @mention 成员选择浮层：实时筛选 + 上下键导航 + 键盘/鼠标 hover 互斥防打架 */}
               {mentionsVisible ? (
@@ -1315,6 +1408,15 @@ function GroupChatPaneContent({
                     <Text numberOfLines={1} style={{ fontSize: ui(12), color: colors.foregroundMuted, flex: 1, minWidth: 0 }}>
                       {primaryBot ? t("group.primaryLabel", { name: primaryBot.name }) : t("group.noPrimary")}
                     </Text>
+                    <View style={{ minHeight: 24, justifyContent: "center" }}>
+                      {backgroundRunningCount > 0 || needsPermission ? (
+                        <Pressable accessibilityRole="button" accessibilityLabel={needsPermission ? t("group.thread.statusPermission") : t("group.composer.processing", { count: backgroundRunningCount })} onPress={() => setDrawer(needsPermission && !hasWorkPermission ? "members" : "threads")} style={({ pressed }) => ({ paddingHorizontal: 7, paddingVertical: 3, borderRadius: 999, backgroundColor: pressed ? colors.surface2 : colors.surface0, borderWidth: 1, borderColor: needsPermission ? warningColor : colors.border })}>
+                          <Text style={{ fontSize: ui(11), color: needsPermission ? warningColor : colors.foregroundMuted }}>
+                            {needsPermission ? t("group.thread.statusPermission") : `· ${t("group.composer.processing", { count: backgroundRunningCount })}`}
+                          </Text>
+                        </Pressable>
+                      ) : null}
+                    </View>
                   </View>
                   <Pressable
                     accessibilityRole="button"
@@ -1407,6 +1509,7 @@ function BotMessageBubble({
   teamName,
   isPrimary,
   onOpenBotMenu,
+  enableGenUi, hostId, roomId, compact, agentId, readOnly, onSendPrompt, onOpenAgentSession,
 }: {
   colors: Colors;
   message: GroupMessage;
@@ -1414,10 +1517,21 @@ function BotMessageBubble({
   teamName: string | undefined;
   isPrimary: boolean;
   onOpenBotMenu(botId: string, anchor: LayoutRectangle): void;
+  enableGenUi: boolean;
+  hostId: string;
+  roomId: string;
+  compact: boolean;
+  agentId: string | null;
+  readOnly: boolean;
+  onSendPrompt?(text: string): Promise<void>;
+  onOpenAgentSession?(botId: string, agentId: string): void;
 }) {
   const { t } = useI18n();
   const tokens = nativeTokens(colors);
   const triggerRef = useRef<View>(null);
+  // 仅使用持久记录的消息来源 Agent；旧消息缺省或显式为 null 时绝不猜测成员当前主线。
+  const sourceAgentId = message.sourceAgentId ?? null;
+  const segments = useMemo(() => groupMessageSegments(message.text, Boolean(message.pending), enableGenUi), [message.text, message.pending, enableGenUi]);
 
   const handleOpenMenu = () => {
     if (!message.senderBotId) return;
@@ -1425,7 +1539,7 @@ function BotMessageBubble({
   };
 
   return (
-    <View style={{ alignSelf: "flex-start", maxWidth: "85%", minWidth: 0, flexDirection: "row", alignItems: "flex-start", gap: 10 }}>
+    <View style={{ alignSelf: "flex-start", maxWidth: "92%", minWidth: 0, flexDirection: "row", alignItems: "flex-start", gap: 10 }}>
       <View ref={triggerRef} collapsable={false}>
         <Pressable accessibilityRole="button" onPress={handleOpenMenu}>
           {bot ? (
@@ -1487,8 +1601,8 @@ function BotMessageBubble({
             maxWidth: "100%",
             minWidth: 0,
             overflow: "hidden",
-            paddingHorizontal: 12,
-            paddingVertical: 9,
+            paddingHorizontal: 16,
+            paddingVertical: 12,
             borderRadius: 14,
             borderTopLeftRadius: 4,
             backgroundColor: colors.surface1,
@@ -1502,7 +1616,40 @@ function BotMessageBubble({
               <Text style={{ fontSize: ui(12), color: colors.foregroundMuted }}>{t("common.loading")}</Text>
             </View>
           ) : (
-            <Markdown colors={colors} text={message.text} />
+            <View style={{ minWidth: 0, gap: 8 }}>
+              {segments.map((segment, index) => segment.kind === "text" ? (
+                <Markdown key={`text:${index}`} colors={colors} text={segment.text} />
+              ) : (
+                <View
+                  key={`fence:${segment.fenceIndex}`}
+                  pointerEvents={readOnly ? "none" : "auto"}
+                  ref={(node) => {
+                    // React Native Web 未必转发 inert，直接同步 DOM 以拦截键盘交互。
+                    const element = domNode(node) as { inert?: boolean } | null;
+                    if (element) element.inert = readOnly;
+                  }}
+                  {...(isWeb && readOnly ? { inert: true } : {})}
+                >
+                <GenUiBlock
+                  colors={colors}
+                  language={segment.language}
+                  code={segment.code}
+                  complete={segment.complete}
+                  messageComplete={!message.pending}
+                  stateKey={groupGenUiScope(hostId, roomId, message.id, segment.fenceIndex)}
+                  hostKey={JSON.stringify([hostId, roomId, message.senderBotId])}
+                  replyQueueKey={JSON.stringify([hostId, roomId, message.senderBotId])}
+                  agentId={sourceAgentId}
+                  compact={compact}
+                  platform={Platform.OS === "ios" ? "ios" : Platform.OS === "android" ? "android" : "web"}
+                  onSend={onSendPrompt}
+                  onOpenInPaseo={sourceAgentId && message.senderBotId && onOpenAgentSession ? () => onOpenAgentSession(message.senderBotId!, sourceAgentId) : undefined}
+                  canRenderAppIframe={canRenderWebIframe()}
+                  mountAppIframe={mountSandboxedAppIframe}
+                />
+                </View>
+              ))}
+            </View>
           )}
         </View>
       </View>
