@@ -7,6 +7,7 @@ import { applyModelOverride, BOT_LABEL, extractProviderEntries, type Bot } from 
 import { displayTitle, FORKED_FROM_LABEL, startBotChat } from "../shared/chat";
 import type { chatForkWithModelRpc, chatPurgeHistoryRpc, chatSetModelRpc, chatSetThinkingRpc } from "../shared/rpc";
 import { newUuid } from "../shared/uuid";
+import { chatScopeOf } from "../shared/groups";
 import { chatTranscript } from "../shared/transcript";
 import { ensureBotHome, pluginDataPath } from "./bot-home";
 import { atomicWrite, ensureRealDirectory, missingFile, readRegularText } from "./files";
@@ -433,7 +434,7 @@ export async function forkChatWithModel(
   relay: Relay,
   bridge: LocalDaemonBridge,
   input: RpcInput<typeof chatForkWithModelRpc>,
-  options: { extraLabels?: Record<string, string>; agentId?: string } = {},
+  options: { extraLabels?: Record<string, string>; agentId?: string; groupContext?: string; playbookMessage?: string } = {},
 ) {
   const bot = await host.bot(input.botId);
   if (!bot) throw new Error("Bot 不存在。");
@@ -480,7 +481,7 @@ export async function forkChatWithModel(
   const library = await host.library();
   const home = await ensureBotHome({ botId: bot.id });
   const prompt = input.prompt?.trim() || "Continue from the attached conversation history. Briefly confirm you have the context and wait for my next instruction.";
-  const { systemPrompt: system } = await systemPrompt({ bot: effectiveBot, local: true, message: prompt }, library, paseo, await host.values());
+  const { systemPrompt: system } = await systemPrompt({ bot: effectiveBot, local: true, message: options.playbookMessage ?? prompt, chatScope: chatScopeOf(options.extraLabels) }, library, paseo, await host.values());
   const agentId = options.agentId ?? newUuid();
   // 提取上下文期间也可能完成删除，创建前再次读取权威墓碑。
   await assertChatHistoryNotPurged(host, bot.id, input.sourceAgentId, sourceChat.localServerId);
@@ -488,7 +489,7 @@ export async function forkChatWithModel(
     bot, library, agentId, modelOverride: override,
     placement: bot.cwd ? { path: bot.cwd, projectRoot: null } : { path: home.path, projectRoot: home.root },
     plugin: { tools: await relay.mountTools(bot.id, agentId), apps: bot.apps.length ? await relay.mountApps(bot.id) : null },
-    systemPrompt: system, prompt, title,
+    systemPrompt: options.groupContext ? `${system}\n\n${options.groupContext}` : system, prompt, title,
     attachments: forkContext.attachment ? [{ ...forkContext.attachment, contextKind: "chat_history" }] : undefined,
     labels: { ...options.extraLabels, [FORKED_FROM_LABEL]: input.sourceAgentId },
     beforeCreate: () => assertChatHistoryNotPurged(host, bot.id, input.sourceAgentId, sourceChat.localServerId),

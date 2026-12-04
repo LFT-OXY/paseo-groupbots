@@ -4,7 +4,7 @@ import { useQuery } from "@tanstack/react-query";
 import { copyText, Icon, ScrollView, useToast } from "@getpaseo/plugin/client/ui";
 import { useMemo, useRef, useState } from "react";
 import { Linking, Pressable, Text, TextInput, View } from "react-native";
-import { groupLibraryPreviewRpc } from "../../shared/group-room";
+import { groupLibraryPreviewRpc, ROOM_INSTRUCTIONS_MAX } from "../../shared/group-room";
 import type { Bot, ChatModelOverride } from "../../shared/bot";
 import type {
   GroupAutonomyMode,
@@ -271,6 +271,7 @@ export interface GroupRightDrawerProps {
   onClose(): void;
   onInviteMembers(): void;
   onChangeAutonomyMode?(mode: GroupAutonomyMode): Promise<void>;
+  onSaveInstructions?(text: string): Promise<void>;
   onSetPrimary(botId: string): void;
   onToggleMemberStatus(botId: string, nextStatus: RoomMemberStatus): void;
   onContinue1v1(botId: string): void;
@@ -304,6 +305,7 @@ export function GroupRightDrawer({
   onClose,
   onInviteMembers,
   onChangeAutonomyMode,
+  onSaveInstructions,
   onSetPrimary,
   onToggleMemberStatus,
   onContinue1v1,
@@ -387,6 +389,7 @@ export function GroupRightDrawer({
           readOnly={readOnly}
           onInviteMembers={onInviteMembers}
           onChangeAutonomyMode={onChangeAutonomyMode}
+          onSaveInstructions={onSaveInstructions}
           onSetPrimary={onSetPrimary}
           onToggleMemberStatus={onToggleMemberStatus}
           onContinue1v1={onContinue1v1}
@@ -416,6 +419,66 @@ export function GroupRightDrawer({
   );
 }
 
+function RoomInstructions({ colors, value, readOnly, onSave }: {
+  colors: Colors;
+  value: string;
+  readOnly: boolean;
+  onSave?(text: string): Promise<void>;
+}) {
+  const { t } = useI18n();
+  const toast = useToast();
+  const [editing, setEditing] = useState(false);
+  const [expanded, setExpanded] = useState(false);
+  const [draft, setDraft] = useState(value);
+  const [saving, setSaving] = useState(false);
+  const saveLock = useRef(false);
+  const save = async () => {
+    if (!onSave || readOnly || saveLock.current) return;
+    saveLock.current = true;
+    setSaving(true);
+    try {
+      await onSave(draft);
+      setEditing(false);
+      toast.show(t("group.instructions.updated"));
+    } catch (error) {
+      toast.error(errorText(error));
+    } finally {
+      saveLock.current = false;
+      setSaving(false);
+    }
+  };
+  return (
+    <View style={{ gap: 8 }}>
+      <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+        <Text style={{ fontSize: ui(11), fontWeight: "600", color: colors.foregroundMuted }}>{t("group.instructions.label")}</Text>
+        {!readOnly && onSave && !editing ? <Button colors={colors} size="sm" variant="secondary" label={t("group.instructions.edit")} onPress={() => { setDraft(value); setEditing(true); }} /> : null}
+      </View>
+      {editing && !readOnly ? <>
+        <TextInput
+          accessibilityLabel={t("group.instructions.label")}
+          value={draft}
+          onChangeText={setDraft}
+          editable={!saving}
+          multiline
+          maxLength={ROOM_INSTRUCTIONS_MAX}
+          placeholder={t("group.instructions.placeholder")}
+          placeholderTextColor={colors.foregroundMuted}
+          style={{ minHeight: 120, textAlignVertical: "top", borderWidth: 1, borderColor: colors.border, borderRadius: 8, padding: 8, fontSize: ui(12), color: colors.foreground, backgroundColor: colors.surface0 }}
+        />
+        <View style={{ flexDirection: "row", gap: 8 }}>
+          <Button colors={colors} size="sm" label={t("common.save")} loading={saving} disabled={saving} onPress={() => void save()} />
+          <Button colors={colors} size="sm" variant="secondary" label={t("common.cancel")} disabled={saving} onPress={() => setEditing(false)} />
+        </View>
+      </> : <>
+        <Text numberOfLines={expanded ? undefined : 2} style={{ fontSize: ui(12), color: value ? colors.foreground : colors.foregroundMuted }}>
+          {value ? expanded || value.length <= 120 ? value : value.slice(0, 120) + "…" : t("group.instructions.empty")}
+        </Text>
+        {value ? <Button colors={colors} size="sm" variant="secondary" label={t(expanded ? "group.instructions.collapse" : "group.instructions.expand")} onPress={() => setExpanded(!expanded)} /> : null}
+      </>}
+    </View>
+  );
+}
+
 // ---------------------------------------------------------------- 群成员面板
 
 function MembersDrawerBody({
@@ -432,6 +495,7 @@ function MembersDrawerBody({
   readOnly,
   onInviteMembers,
   onChangeAutonomyMode,
+  onSaveInstructions,
   onSetPrimary,
   onToggleMemberStatus,
   onContinue1v1,
@@ -453,6 +517,7 @@ function MembersDrawerBody({
   readOnly: boolean;
   onInviteMembers(): void;
   onChangeAutonomyMode?(mode: GroupAutonomyMode): Promise<void>;
+  onSaveInstructions?(text: string): Promise<void>;
   onSetPrimary(botId: string): void;
   onToggleMemberStatus(botId: string, nextStatus: RoomMemberStatus): void;
   onContinue1v1(botId: string): void;
@@ -622,6 +687,8 @@ function MembersDrawerBody({
           </View>
         )}
       </View>
+
+      <RoomInstructions key={room.id} colors={colors} value={room.instructions ?? ""} readOnly={readOnly} onSave={onSaveInstructions} />
 
       {readOnly ? (
         <View

@@ -1,5 +1,6 @@
 import type { PluginHookEvents } from "@getpaseo/plugin/server";
 import { lastTurn, logLine } from "../shared/activity";
+import { ROOM_ID_LABEL } from "../shared/group-room";
 import type { BotsHost } from "./host";
 import type { MemoryJournal } from "./journal";
 import { appendDailyLog } from "./memory";
@@ -26,7 +27,7 @@ export async function turnEnded(host: BotsHost, journal: MemoryJournal, schedule
   const { reply, tools } = lastTurn(await latestItems(host, agent.id, botId, title));
   if (chat.routineId) await scheduler.finished(chat.routineId, agent.id, outcome, reply);
   if (outcome.kind === "canceled") return;
-  const line = logLine({ at: new Date(), chat: title, reply, tools, failure: outcome.kind === "failed" ? outcome.error.message : null });
+  const line = logLine({ at: new Date(), chat: title, reply, tools, group: Boolean(chat.labels[ROOM_ID_LABEL]), failure: outcome.kind === "failed" ? outcome.error.message : null });
   if (line) await appendDailyLog(botId, line);
 }
 

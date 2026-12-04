@@ -7,7 +7,7 @@ import { z } from "zod";
 import { lastTurn } from "../shared/activity";
 import { WireAttachmentSchema, WireImageSchema, wireToComposerAttachments, type WireAttachment, type WireImage } from "../shared/attachments";
 import { applyModelOverride, BOT_LABEL, type Bot, type BotGroup, type ChatModelOverride } from "../shared/bot";
-import { ASKED_BY_LABEL, ASKED_IN_LABEL } from "../shared/handoff";
+import { ASKED_BY_LABEL, ASKED_IN_LABEL, type TransferProposalCard } from "../shared/handoff";
 import * as groups from "../shared/group-room";
 import type { GroupRoomSnapshot, GroupThread } from "../shared/group-room";
 import { botDataPath } from "./bot-home";
@@ -19,6 +19,8 @@ import { GroupStore } from "./group-store";
 import { readRegularText } from "./files";
 import { interactions, type InteractionStore } from "./interactions";
 import { forkChatWithModel, setChatModel } from "./session-model";
+import { roomProposalIds } from "./proposals";
+import { transferDecision } from "./transfer";
 
 const now = () => new Date().toISOString();
 const INITIAL_MESSAGE_LABEL = "paseo-bots.room-initial-message";
@@ -39,6 +41,7 @@ const JobSchema = z.object({
   chainId: z.string(), sent: z.boolean().default(false), canceled: z.boolean().default(false),
   kind: z.enum(["user", "auto_relay"]).optional(),
   promptTail: z.string().optional(),
+  playbookMessage: z.string().optional(),
   images: z.array(WireImageSchema).optional(),
   attachments: z.array(WireAttachmentSchema).optional(),
 }).transform(job => ({
@@ -182,6 +185,7 @@ export class GroupOrchestrator {
     readonly store: GroupStore,
     private readonly interactionStore: Pick<InteractionStore, "pendingIds"> & Partial<Pick<InteractionStore, "pendingAgentIds">> = interactions,
     private readonly bridge?: LocalDaemonBridge,
+    private readonly proposalStore: { pendingIds(agentIds: ReadonlySet<string>): Promise<string[]> } = { pendingIds: roomProposalIds },
   ) {}
 
   private requireBridge(): LocalDaemonBridge {
@@ -452,6 +456,7 @@ export class GroupOrchestrator {
     const room = groups.GroupRoomSchema.parse({
       id: groups.newRoomId(),
       name: input.name,
+      instructions: input.instructions ?? "",
       primaryBotId: primary,
       autonomyMode: input.autonomyMode ?? "milestone_auto",
       members: ids.map(botId => ({ botId, joinedAt: at })),
@@ -495,10 +500,15 @@ export class GroupOrchestrator {
     let resumedAutoRelay = false;
     const archiveIds = new Map<string, string>();
     await this.dispatchGate(input.roomId, () => this.store.mutate(input.roomId, s => {
+      if (s.room.archivedAt && input.instructions !== undefined) requireOpen(s);
       if (s.room.archivedAt && input.archived !== false
         && (input.autonomyMode !== undefined || input.autoRelayPaused !== undefined || input.primaryBotId !== undefined
-          || input.memberStatus !== undefined || input.name !== undefined || input.pinned !== undefined)) requireOpen(s);
+          || input.memberStatus !== undefined || input.name !== undefined || input.pinned !== undefined || input.instructions !== undefined)) requireOpen(s);
       if (input.name !== undefined) s.room.name = input.name;
+      if (input.instructions !== undefined && input.instructions !== s.room.instructions) {
+        s.room.instructions = input.instructions;
+        this.store.append(s, { kind: "system", text: input.instructions ? "本群专属指令已更新" : "本群专属指令已清空" });
+      }
       if (input.primaryBotId !== undefined) {
         if (!s.room.members.some(m => m.botId === input.primaryBotId)) throw new Error("主控人必须是群成员。");
         s.room.primaryBotId = input.primaryBotId;
@@ -700,9 +710,13 @@ export class GroupOrchestrator {
           thinkingOptionId: effectiveTarget.thinkingOptionId ?? null,
           modeId: effectiveTarget.modeId,
           title: current.room.name,
+          prompt: `${this.buildGroupContextBlock(current, bot.id, await this.host.bots(), (await this.host.values())?.groups ?? [], "main")}\n\nContinue from the attached conversation history. Briefly confirm you have the context and wait for my next instruction.`,
         },
         {
           agentId,
+          // 首条 prompt 含群上下文块，Playbook 只按续聊提示匹配，避免块内 PRD/QA 等词误命中。
+          playbookMessage: "Continue from the attached conversation history. Briefly confirm you have the context and wait for my next instruction.",
+          groupContext: this.buildGroupContextBlock(current, bot.id, await this.host.bots(), (await this.host.values())?.groups ?? [], "main", { includeInstructions: false }),
           extraLabels: {
             [groups.ROOM_ID_LABEL]: input.roomId,
             [groups.ROOM_ROLE_LABEL]: "main",
@@ -751,6 +765,7 @@ export class GroupOrchestrator {
     bots: readonly Bot[],
     botGroups: readonly BotGroup[],
     role: "main" | "thread" = "main",
+    { includeInstructions = true }: { includeInstructions?: boolean } = {},
   ): string {
     const primaryBot = snapshot.room.primaryBotId ? bots.find(b => b.id === snapshot.room.primaryBotId) : null;
     const primaryName = primaryBot?.name ?? snapshot.room.primaryBotId ?? "未指定";
@@ -785,7 +800,12 @@ export class GroupOrchestrator {
       toolBoundaryRule,
       "  3. 请按当前自治模式自主推进闭环；仅当整个任务已完全闭环交付、或遇到需用户拍板的阻塞项/里程碑确认节点时，再向用户汇报。",
       "  4. 若你是团队负责人（Chief of Staff），且本群花名册中存在对口专员（如后端/前端/设计/调研/QA），在主线或工作线程接到多模块、跨端或需独立审查的任务时，应优先定好契约并并行调用 `group_delegate` 给同群对口专员执行（编排器会自动等本批全部完成后续跑你的线程进行集成联调与验收），不要无故一人包办全部编码实现。",
+      ...(includeInstructions ? ["", this.instructionsBlock(snapshot.room.instructions)] : []),
     ].join("\n");
+  }
+
+  private instructionsBlock(instructions: string) {
+    return `本群专属指令（仅在当前协作群生效，以本条为准）：\n${instructions.trim() || "（当前未设置）"}`;
   }
 
   private buildBatchReceipt(batchThreads: readonly GroupThread[], bots: readonly Bot[]): string {
@@ -985,6 +1005,7 @@ export class GroupOrchestrator {
       agentId: member.agentId,
       prompt: `群任务标识：${pending.id}\n\n${prompt}`,
       promptTail,
+      playbookMessage: s.messages.filter(m => !m.pending && m.kind === "user" && m.seq > previous && m.seq <= seq).map(m => m.text.trim()).filter(Boolean).join("\n\n"),
       seq,
       chainId: s.room.relayChain?.chainId ?? "",
       kind,
@@ -1214,7 +1235,8 @@ export class GroupOrchestrator {
           }
           const groupContext = this.buildGroupContextBlock(latestSnap, found.botId, bots, botGroups, "main");
           let promptToSend = found.prompt;
-          if (found.kind === "auto_relay" && found.promptTail !== undefined) {
+          const currentAgent = existing ?? await ref.refresh();
+          if (found.promptTail !== undefined && currentAgent?.agent.labels?.[INITIAL_MESSAGE_LABEL] !== job.id) {
             const nextPrompt = `群任务标识：${found.id}\n\n${[groupContext, found.promptTail].filter(Boolean).join("\n\n")}`;
             if (nextPrompt !== found.prompt) {
               promptToSend = nextPrompt;
@@ -1224,7 +1246,6 @@ export class GroupOrchestrator {
               });
             }
           }
-          const currentAgent = existing ?? await ref.refresh();
           if (currentAgent) {
             this.checkAgent(currentAgent.agent.labels, roomId, bot.id, "main");
             // 首次创建携带不可变消息标签；恢复时不把已经原子提交的初始 prompt 再发送一次。
@@ -1241,11 +1262,12 @@ export class GroupOrchestrator {
               agentId: job.agentId,
               title: latestSnap.room.name,
               prompt: promptToSend,
+              playbookMessage: found.playbookMessage ?? "",
               labels: { [groups.ROOM_ID_LABEL]: roomId, [groups.ROOM_ROLE_LABEL]: "main", [INITIAL_MESSAGE_LABEL]: job.id },
               ...(images ? { images } : {}),
               ...(attachments ? { attachments } : {}),
               modelOverride: latestTarget.modelOverride ?? null,
-              groupContext,
+              groupContext: this.buildGroupContextBlock(latestSnap, found.botId, bots, botGroups, "main", { includeInstructions: false }),
             });
           }
           await this.store.mutate(roomId, s => {
@@ -1395,7 +1417,7 @@ export class GroupOrchestrator {
         } else this.threadCard(s, thread);
         state.threadRequests[requestKey] = thread.id;
         state.threadChains[thread.id] = chainId;
-        state.threadInputs[thread.id] = { generation: thread.steerGeneration, prompt: this.threadPrompt(thread) };
+        state.threadInputs[thread.id] = { generation: thread.steerGeneration, prompt: this.threadPrompt(thread, s.room.instructions) };
         state.threadDispatched[thread.id] = false;
         state.threadReservations[thread.id] = true;
         return structuredClone(thread);
@@ -1406,7 +1428,7 @@ export class GroupOrchestrator {
     });
   }
 
-  private threadPrompt(thread: GroupThread) { return `任务 Brief：\n${thread.brief}${thread.artifactRefs.length ? `\n\n指定产出物引用：\n${thread.artifactRefs.join("\n")}` : ""}`; }
+  private threadPrompt(thread: GroupThread, instructions?: string) { return `任务 Brief：\n${thread.brief}${thread.artifactRefs.length ? `\n\n指定产出物引用：\n${thread.artifactRefs.join("\n")}` : ""}${instructions !== undefined ? `\n\n${this.instructionsBlock(instructions)}` : ""}`; }
 
   private async dispatchThread(roomId: string, threadId: string) {
     const snapshot = await this.snapshot(roomId);
@@ -1425,13 +1447,21 @@ export class GroupOrchestrator {
       else {
         const bots = await this.host.bots();
         const botGroups = (await this.host.values())?.groups ?? [];
+        const prompt = await this.store.mutate(roomId, s => {
+          const current = s.threads.find(t => t.id === threadId)!;
+          const state = runtime(s);
+          const next = this.threadPrompt(current, s.room.instructions);
+          state.threadInputs[threadId] = { generation: current.steerGeneration, prompt: next };
+          return next;
+        });
         await startChat(this.host, this.relay, target, {
           agentId: thread.agentId,
           title: thread.title,
-          prompt: this.threadPrompt(thread),
+          prompt,
+          playbookMessage: thread.brief,
           labels: { [groups.ROOM_ID_LABEL]: roomId, [groups.ROOM_ROLE_LABEL]: "thread", [groups.ROOM_THREAD_ID_LABEL]: threadId },
           modelOverride: member?.modelOverride ?? null,
-          groupContext: this.buildGroupContextBlock(snapshot, thread.targetBotId, bots, botGroups, "thread"),
+          groupContext: this.buildGroupContextBlock(snapshot, thread.targetBotId, bots, botGroups, "thread", { includeInstructions: false }),
         });
       }
       await this.store.mutate(roomId, s => { runtime(s).threadDispatched[threadId] = true; });
@@ -1762,6 +1792,28 @@ export class GroupOrchestrator {
     if (roomId && await this.store.get(roomId)) await this.refreshPermissions(roomId);
   }
 
+  async trackTransferProposal(roomId: string, card: TransferProposalCard): Promise<void> {
+    await this.requireWritable(roomId);
+    await this.store.mutate(roomId, s => {
+      requireOpen(s);
+      if (s.pendingTransferProposals.some(item => item.proposalId === card.proposalId)) return;
+      s.pendingTransferProposals.push(card);
+      s.pendingTransferProposals = s.pendingTransferProposals.slice(-50);
+      s.room.needsYou = true;
+      if (s.room.needsYouReason !== "permission") s.room.needsYouReason = "decision";
+    });
+  }
+
+  async untrackTransferProposal(roomId: string, proposalId: string): Promise<void> {
+    await this.store.mutate(roomId, s => {
+      s.pendingTransferProposals = s.pendingTransferProposals.filter(card => card.proposalId !== proposalId);
+      if (s.room.needsYouReason === "decision" && !s.pendingTransferProposals.length && !s.pendingProposalIds.length && !s.pendingInteractionIds.length) {
+        s.room.needsYouReason = s.room.relayChain?.capped ? "loop_cap" : null;
+        s.room.needsYou = s.room.needsYouReason !== null;
+      }
+    });
+  }
+
   private async refreshPermissions(roomId: string) {
     return this.roomWork(roomId, async () => {
     const s = await this.snapshot(roomId);
@@ -1769,12 +1821,21 @@ export class GroupOrchestrator {
     const permissions = new Set<string>();
     await Promise.all(ids.map(async id => { const agent = (await this.host.requirePaseo().agents.ref(id).refresh())?.agent; if (agent?.labels?.[groups.ROOM_ID_LABEL] === roomId && agent.pendingPermissions?.length) permissions.add(id); }));
     const pendingInteractionIds = await this.interactionStore.pendingIds(new Set(ids));
+    const proposalAgentIds = new Set([...ids, ...runtime(s).retiredAgentIds]);
+    const pendingProposalIds = await this.proposalStore.pendingIds(proposalAgentIds).catch(() => null);
+    const decided = new Set<string>();
+    await Promise.all(s.pendingTransferProposals.map(async card => {
+      const decision = await transferDecision(this.host, card.sourceAgentId, card.proposalId).catch(() => null);
+      if (decision) decided.add(card.proposalId);
+    }));
     await this.store.mutate(roomId, current => {
       current.pendingInteractionIds = pendingInteractionIds;
+      if (pendingProposalIds !== null) current.pendingProposalIds = pendingProposalIds;
+      current.pendingTransferProposals = current.pendingTransferProposals.filter(card => !decided.has(card.proposalId));
       for (const thread of current.threads) {
         if (!thread.endedAt && (thread.status === "running" || thread.status === "permission")) { thread.status = permissions.has(thread.agentId) ? "permission" : "running"; this.threadCard(current, thread); }
       }
-      const reason = permissions.size ? "permission" : pendingInteractionIds.length ? "decision" : current.room.relayChain?.capped ? "loop_cap" : null;
+      const reason = permissions.size ? "permission" : pendingInteractionIds.length || current.pendingProposalIds.length || current.pendingTransferProposals.length ? "decision" : current.room.relayChain?.capped ? "loop_cap" : null;
       current.room.needsYou = reason !== null;
       current.room.needsYouReason = reason;
     });

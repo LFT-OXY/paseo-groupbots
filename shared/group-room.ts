@@ -2,6 +2,7 @@ import { defineRpc } from "@getpaseo/plugin";
 import { z } from "zod";
 import { ComposerAttachmentSchema, WireAttachmentSchema, WireImageSchema } from "./attachments";
 import { ChatModelOverrideSchema } from "./bot";
+import { TransferProposalCardSchema } from "./handoff";
 
 /** 协作群底层 Paseo Agent 标签常量。 */
 export const ROOM_ID_LABEL = "paseo-bots.room-id";
@@ -12,6 +13,8 @@ export const DEFAULT_GROUP_LOOP_CAP = 8;
 export const MAX_GROUP_LOOP_CAP = 20;
 export const MAX_THREAD_TREE_DEPTH = 4;
 export const MAIN_CONTEXT_WINDOW = 12;
+/** 本群专属指令最大长度（仅注入当前协作群的主线与工作线程）。 */
+export const ROOM_INSTRUCTIONS_MAX = 12_000;
 
 /** 协作群自治模式：节点确认后全自动 / 全自动跑到底。 */
 export const GroupAutonomyModeSchema = z.enum(["milestone_auto", "full_auto"]);
@@ -72,6 +75,8 @@ export const GroupRoomSchema = z.object({
   members: z.array(RoomMemberSchema).default([]),
   /** 结构化滚动摘要：供主群新成员与主控人轻量共享共识，避免全量重读历史。 */
   rollingSummary: z.string().max(16_000).default(""),
+  /** 本群专属指令：仅在当前协作群主线与工作线程生效（历史快照默认为空串）。 */
+  instructions: z.string().max(ROOM_INSTRUCTIONS_MAX).default(""),
   /** 协作群自治模式（默认节点确认后全自动，兼容旧快照）。 */
   autonomyMode: GroupAutonomyModeSchema.default("milestone_auto"),
   /** 是否已由用户手动暂停自动接力（暂停后正在运行的线程可自然结束，但不再触发下一轮自动回流）。 */
@@ -228,6 +233,10 @@ export const GroupRoomSnapshotSchema = z.object({
   delegations: z.array(GroupDelegationSchema).default([]),
   /** 本群当前待用户确认的显式决策卡（Interaction）ID 列表。 */
   pendingInteractionIds: z.array(z.string()).default([]),
+  /** 归属于本群主线或工作线程 Agent、仍需在群内展示的提案（propose_changes/skill/routine）ID 列表。 */
+  pendingProposalIds: z.array(z.string()).default([]),
+  /** 本群主线向群外成员发起、尚未确认或取消的 propose_transfer 转交卡（决议账本有结果后移除）。 */
+  pendingTransferProposals: z.array(TransferProposalCardSchema).default([]),
 });
 export type GroupRoomSnapshot = z.infer<typeof GroupRoomSnapshotSchema>;
 
@@ -333,11 +342,12 @@ export const groupCreateRpc = defineRpc({
     memberBotIds: z.array(BotIdRefSchema).min(1).max(50),
     primaryBotId: BotIdRefSchema.nullable().optional(),
     autonomyMode: GroupAutonomyModeSchema.optional(),
+    instructions: z.string().trim().max(ROOM_INSTRUCTIONS_MAX).optional(),
   }),
   output: z.object({ snapshot: GroupRoomSnapshotSchema }),
 });
 
-/** 更新协作群配置（重命名、切换主控、成员在席/休眠、自治模式、暂停/恢复自动接力、置顶、归档）。 */
+/** 更新协作群配置（重命名、切换主控、成员在席/休眠、自治模式、暂停/恢复自动接力、置顶、归档、本群专属指令）。 */
 export const groupUpdateRpc = defineRpc({
   name: "bots.groups.update",
   input: z.object({
@@ -349,6 +359,7 @@ export const groupUpdateRpc = defineRpc({
     autoRelayPaused: z.boolean().optional(),
     pinned: z.boolean().optional(),
     archived: z.boolean().optional(),
+    instructions: z.string().trim().max(ROOM_INSTRUCTIONS_MAX).optional(),
   }),
   output: z.object({ snapshot: GroupRoomSnapshotSchema }),
 });

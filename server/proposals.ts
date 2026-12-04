@@ -62,6 +62,11 @@ export async function getProposal(id: string): Promise<Proposal | null> {
   return (await load()).find((proposal) => proposal.id === id) ?? null;
 }
 
+/** 群内保留待决定或通知尚未送达的卡片；顺序沿用提案文件。 */
+export async function roomProposalIds(agentIds: ReadonlySet<string>): Promise<string[]> {
+  return (await load()).filter(p => agentIds.has(p.agentId) && (p.status === "pending" || p.notification?.status === "pending" || p.notification?.status === "waiting")).map(p => p.id);
+}
+
 /** Preparing a skill never writes its file or marks the proposal accepted. */
 export async function prepareProposal(id: string, receiptIds: readonly string[] = []) {
   const proposals = await load();

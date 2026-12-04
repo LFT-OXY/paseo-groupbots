@@ -21,7 +21,7 @@ vi.mock("../client/ui/Menu", () => ({ useMenu: () => ({ open: mocks.menu }), mea
 vi.mock("../client/useChat", () => ({ useChat: () => ({ entries: [], loading: false, hasOlder: false }) }));
 vi.mock("../client/chat/Permission", () => ({ PermissionCard: "PermissionCard" }));
 vi.mock("../client/genui", () => ({ GenUiBlock: "GenUiBlock" }));
-vi.mock("@tanstack/react-query", () => ({ useQuery: () => ({ data: { pendingPermissions: [] } }), useQueries: () => [] }));
+vi.mock("@tanstack/react-query", () => ({ useQuery: () => ({ data: { pendingPermissions: [] } }), useQueries: () => [], useQueryClient: () => ({ invalidateQueries: vi.fn() }) }));
 vi.mock("../client/web", async (original) => ({
   ...await original<object>(), measureWebRowTop: () => null, scrollWebListToOffset: mocks.offset, scrollWebListToEnd: mocks.end, prefersReducedMotion: () => mocks.reduced,
 }));

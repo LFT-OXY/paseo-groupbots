@@ -3,7 +3,7 @@ import { Icon, Modal, SettingsCard, SettingsSwitch, TextInput, useToast } from "
 import { useMemo, useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import type { Bot, BotGroup } from "../../shared/bot";
-import type { GroupAutonomyMode } from "../../shared/group-room";
+import { ROOM_INSTRUCTIONS_MAX, type GroupAutonomyMode } from "../../shared/group-room";
 import { Avatar, TeamLogo } from "../Avatar";
 import { useI18n } from "../i18n";
 import { errorText, nativeTokens, withAlpha } from "../native";
@@ -30,6 +30,7 @@ export function CreateGroupDialog({
     memberBotIds: string[];
     primaryBotId: string | null;
     autonomyMode: GroupAutonomyMode;
+    instructions: string;
   }): Promise<void>;
 }) {
   const { t, bi } = useI18n();
@@ -39,6 +40,7 @@ export function CreateGroupDialog({
   const [selectedIds, setSelectedIds] = useState<string[]>(() => (activeBots[0] ? [activeBots[0].id] : []));
   const [primaryBotId, setPrimaryBotId] = useState<string | null>(() => activeBots[0]?.id ?? null);
   const [autonomyMode, setAutonomyMode] = useState<GroupAutonomyMode>("milestone_auto");
+  const [instructions, setInstructions] = useState("");
   const [submitting, setSubmitting] = useState(false);
 
   const toggleBot = (botId: string) => {
@@ -223,6 +225,20 @@ export function CreateGroupDialog({
             </Text>
           </View>
 
+          <View style={{ gap: 6 }}>
+            <Text style={{ fontSize: ui(12), fontWeight: "600", color: colors.foregroundMuted }}>{t("group.instructions.optionalLabel")}</Text>
+            <TextInput
+              accessibilityLabel={t("group.instructions.optionalLabel")}
+              value={instructions}
+              onChangeText={setInstructions}
+              multiline
+              maxLength={ROOM_INSTRUCTIONS_MAX}
+              placeholder={t("group.instructions.placeholder")}
+              placeholderTextColor={colors.foregroundMuted}
+              style={{ minHeight: 88, textAlignVertical: "top", borderWidth: 1, borderColor: colors.border, borderRadius: 8, padding: 10, fontSize: ui(13), color: colors.foreground, backgroundColor: colors.surface1 }}
+            />
+          </View>
+
           <SheetFooter>
             <Button colors={colors} variant="secondary" label={t("common.cancel")} onPress={onClose} style={{ flex: 1 }} />
             <Button
@@ -239,6 +255,7 @@ export function CreateGroupDialog({
                   memberBotIds: selectedIds,
                   primaryBotId: primaryBotId ?? selectedIds[0] ?? null,
                   autonomyMode,
+                  instructions,
                 })
                   .then(() => onClose())
                   .catch((err: unknown) => toast.error(errorText(err)))

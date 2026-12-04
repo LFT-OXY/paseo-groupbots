@@ -1,4 +1,12 @@
 import type { Bot, BotGroup, TeamLogo } from "./bot";
+import { ROOM_ID_LABEL, ROOM_ROLE_LABEL } from "./group-room";
+
+export type ChatScope = "direct" | "group_main" | "group_thread";
+
+export function chatScopeOf(labels?: Record<string, string> | null): ChatScope {
+  if (!labels?.[ROOM_ID_LABEL]) return "direct";
+  return labels[ROOM_ROLE_LABEL] === "main" ? "group_main" : labels[ROOM_ROLE_LABEL] === "thread" ? "group_thread" : "direct";
+}
 
 // OpenMausBot's teams: a bot belongs to at most one team, every member gets the
 // team's roster and shared instructions in its prompt, and the team's Chief of
@@ -30,12 +38,12 @@ function rosterLine(bot: Bot, lead: boolean): string {
 }
 
 /** A team member's prompt section: its teammates, the shared instructions and, for the lead, how to lead. */
-export function teamPrompt(group: BotGroup, bot: Bot, bots: readonly Bot[], allGroups?: readonly BotGroup[], localHostId?: string): string {
+export function teamPrompt(group: BotGroup, bot: Bot, bots: readonly Bot[], allGroups?: readonly BotGroup[], localHostId?: string, scope: ChatScope = "direct"): string {
   const { lead, members } = groupBots(group, bots);
   const isLead = lead?.id === bot.id;
   const others = [...(lead && !isLead ? [lead] : []), ...members.filter((member) => member.id !== bot.id)].slice(0, ROSTER_MAX);
   const name = group.name.trim() || "Untitled";
-  const otherLeads = isLead && allGroups
+  const otherLeads = isLead && allGroups && scope !== "group_thread"
     ? allGroups
         .filter((otherGroup) => otherGroup.id !== group.id)
         .map((otherGroup) => {
@@ -50,11 +58,15 @@ export function teamPrompt(group: BotGroup, bot: Bot, bots: readonly Bot[], allG
     : [];
   const parts = [
     isLead
-      ? `You are the Chief of Staff of the "${name}" team and the user's main contact for it. Own the outcome: understand the request, decide what to handle yourself, hand parts to the teammates who fit them with ask_bot when that helps, and return one concise answer. Don't delegate trivial work to look busy, and never invent a teammate's progress or result.`
+      ? scope === "group_main"
+        ? `You are the Chief of Staff of the "${name}" team. Own the outcome: understand the request, decide what to handle yourself, hand parts to the teammates who fit them, and return one concise answer. Don't delegate trivial work to look busy, and never invent a teammate's progress or result. Inside a group room, delegate to members of the room with group_delegate.`
+        : scope === "group_thread"
+          ? `You are the Chief of Staff of the "${name}" team. Own the outcome of the task you were given: decide what to handle yourself, hand parts to members of this group room with group_delegate when that helps, and report one concise result. Don't delegate trivial work to look busy, and never invent a teammate's progress or result.`
+          : `You are the Chief of Staff of the "${name}" team and the user's main contact for it. Own the outcome: understand the request, decide what to handle yourself, hand parts to the teammates who fit them with ask_bot when that helps, and return one concise answer. Don't delegate trivial work to look busy, and never invent a teammate's progress or result.`
       : `You're on the "${name}" team.${lead ? ` ${lead.name} leads it.` : ""}`,
     others.length ? `Teammates:\n${others.map((other) => rosterLine(other, other.id === lead?.id)).join("\n")}` : "",
     otherLeads.length
-      ? `Other team leads on this Paseo (use propose_transfer to hand off work to them as a normal top-level chat after user confirmation):\n${otherLeads.join("\n")}`
+      ? `${scope === "group_main" ? "Other team leads on this Paseo (if one is a member of this group room, delegate with group_delegate; propose_transfer is only for leads outside this room, as a normal top-level chat after user confirmation):" : "Other team leads on this Paseo (use propose_transfer to hand off work to them as a normal top-level chat after user confirmation):"}\n${otherLeads.join("\n")}`
       : "",
     group.instructions.trim() ? `Shared instructions for the team. The user manages them for every bot on the team; you can't edit them.\n${group.instructions.trim()}` : "",
   ];

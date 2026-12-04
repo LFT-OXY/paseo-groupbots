@@ -118,6 +118,7 @@ export function useGroupActions() {
         memberBotIds: string[];
         primaryBotId?: string | null;
         autonomyMode?: GroupAutonomyMode;
+        instructions?: string;
       }) => {
         const result = await createRpc(input);
         await cacheCreatedGroupRoom(queryClient, result.snapshot);
@@ -130,6 +131,7 @@ export function useGroupActions() {
         primaryBotId?: string;
         memberStatus?: { botId: string; status: RoomMemberStatus };
         autonomyMode?: GroupAutonomyMode;
+        instructions?: string;
         autoRelayPaused?: boolean;
         pinned?: boolean;
         archived?: boolean;

@@ -37,6 +37,10 @@ async function readDecision(host: BotsHost, sourceAgentId: string, proposalId: s
   return decision;
 }
 
+export async function transferDecision(host: BotsHost, sourceAgentId: string, proposalId: string): Promise<Readonly<TransferProposalCard> | null> {
+  return readDecision(host, sourceAgentId, proposalId);
+}
+
 async function writeDecision(host: BotsHost, decision: TransferProposalCard) {
   const location = decisionLocation(decision.sourceAgentId, decision.proposalId);
   let cache = decisions.get(host);

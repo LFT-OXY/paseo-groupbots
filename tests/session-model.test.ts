@@ -481,7 +481,7 @@ describe("最终收口：本地镜像与分页健壮性", () => {
   it("活跃回合结束会把已读取的 timeline 保存为独立镜像", async () => {
     const f = fixture();
     f.source.timeline.refetch.mockResolvedValue({ entries: [historyEntry(1, "当轮问题"), historyEntry(2, "当轮回答", "assistant_message")], error: null, hasOlder: false, startCursor: null });
-    const host = { ...f.host, paseo: f.paseo, chatOf: async () => ({ botId: f.bot.id, title: "当轮标题", routineId: null }) };
+    const host = { ...f.host, paseo: f.paseo, chatOf: async () => ({ botId: f.bot.id, title: "当轮标题", routineId: null, labels: {} }) };
     await turnEnded(host as unknown as BotsHost, { end: vi.fn() } as never, { finished: vi.fn() }, { agent: { id: "source", title: "当轮标题" }, outcome: { kind: "completed" } } as never);
     await vi.waitFor(async () => {
       const saved = JSON.parse(await readFile(join(historyRoot, "chat-history", f.bot.id, "source.json"), "utf8"));
@@ -493,7 +493,7 @@ describe("最终收口：本地镜像与分页健壮性", () => {
   it("镜像写入失败仅记日志，不中断回合结束", async () => {
     const f = fixture();
     const warning = vi.spyOn(console, "warn").mockImplementation(() => {});
-    const host = { ...f.host, paseo: f.paseo, chatOf: async () => ({ botId: "../invalid", title: "标题", routineId: null }) };
+    const host = { ...f.host, paseo: f.paseo, chatOf: async () => ({ botId: "../invalid", title: "标题", routineId: null, labels: {} }) };
     await turnEnded(host as unknown as BotsHost, { end: vi.fn() } as never, { finished: vi.fn() }, { agent: { id: "source", title: "标题" }, outcome: { kind: "completed" } } as never);
     await vi.waitFor(() => expect(warning).toHaveBeenCalled());
   });

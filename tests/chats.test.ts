@@ -67,7 +67,7 @@ describe("后端会话宿主路由", () => {
     expect(bot).toMatchObject({ provider: "claude", model: "sonnet-4", thinkingOptionId: "medium" });
   });
 
-  it("群主线会话注入 group_delegate 优先引导，1v1 与独立 Thread 不注入", async () => {
+  it("无 groupContext 时不再追加旧群主线兜底，三场景均保留基础提示", async () => {
     const bot = makeBot({ hostId: "local" });
     const host = fakeHost([bot]);
     host.attach({ agents: { ref: () => ({ address: { serverId: "local" } }) } } as never);
@@ -82,8 +82,8 @@ describe("后端会话宿主路由", () => {
       agentId: "agent-main",
     });
     const mainSystemPrompt = vi.mocked(startBotChat).mock.calls[0]?.[1].systemPrompt ?? "";
-    expect(mainSystemPrompt).toContain("group_delegate");
-    expect(mainSystemPrompt).toContain("ask_bot");
+    expect(mainSystemPrompt).toBe("system");
+    expect(systemPrompt).toHaveBeenLastCalledWith(expect.objectContaining({ chatScope: "group_main" }), expect.anything(), expect.anything(), expect.anything());
 
     // 2. 1v1 私聊
     vi.mocked(startBotChat).mockClear();

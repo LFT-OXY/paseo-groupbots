@@ -21,11 +21,13 @@ export function TransferProposalCard({
   compact,
   card,
   onOpenChat,
+  onSettled,
 }: {
   colors: Colors;
   compact: boolean;
   card: TransferProposalData;
   onOpenChat?(botId: string, chatId: string): void;
+  onSettled?(): void;
 }) {
   const { t } = useI18n();
   const toast = useToast();
@@ -76,6 +78,7 @@ export function TransferProposalCard({
       setStatus("accepted");
       setTargetAgentId(result.agentId);
       setTargetTitle(result.title);
+      onSettled?.();
       void queryClient.invalidateQueries({ queryKey: ["paseo-bots", "chats"] });
       toast.show(t("transfer.sentToast", { name: targetName }), { variant: "success" });
       if (openAfter) onOpenChat?.(result.targetBotId, result.agentId);
@@ -99,6 +102,7 @@ export function TransferProposalCard({
         proposalId: card.proposalId,
       });
       setStatus("dismissed");
+      onSettled?.();
     } catch (err) {
       const msg = errorText(err);
       setError(msg);

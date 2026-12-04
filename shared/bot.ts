@@ -6,6 +6,7 @@ import { botToolsPrompt, QUIET_TOOLS, supportsToolGrants, TOOLS_MCP_NAME } from 
 import { PASEO_MCP_NAME, PASEO_TOOLS_PROMPT } from "./paseo-tools";
 import { renderPlaybooks } from "./playbooks";
 import { MAX_MESSAGE_BOOKMARKS, MessageBookmarkSchema } from "./bookmarks";
+import type { ChatScope } from "./groups";
 
 /** Agent label carrying the bot id. Chats are found by filtering on it. */
 export const BOT_LABEL = "paseo-bots.bot";
@@ -505,6 +506,7 @@ export function newRoutineId(): string {
 }
 
 export interface PromptContext {
+  chatScope?: ChatScope;
   /** MEMORY.md, already trimmed to the injection budget. */
   memory: string;
   memoryPath: string | null;
@@ -568,7 +570,7 @@ export function promptSections(bot: Bot, context: PromptContext): PromptSection[
   }
   if (context.playbooks.length > 0) sections.push({ title: "Playbooks", text: renderPlaybooks(context.playbooks) });
   if (context.apps.length > 0) sections.push({ title: "Connected apps", text: appsPrompt(context.apps) });
-  if (context.botTools) sections.push({ title: "Bot tools", text: botToolsPrompt(bot.contactBots !== "off") });
+  if (context.botTools) sections.push({ title: "Bot tools", text: botToolsPrompt(bot.contactBots !== "off", context.chatScope ?? "direct") });
   if (context.paseoTools) sections.push({ title: "Paseo tools", text: PASEO_TOOLS_PROMPT });
   return sections;
 }

@@ -2,7 +2,7 @@ import type { PaseoApi } from "../paseo";
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
 import { foldText, lastTurn } from "../../shared/activity";
-import { BOT_LABEL } from "../../shared/bot";
+import { BOT_LABEL, type Bot } from "../../shared/bot";
 import { ASKED_BY_LABEL, ASKED_IN_LABEL, ASK_NOTIFY_LABEL, HANDOFF_REQUEST_METADATA, type HandoffCard } from "../../shared/handoff";
 import { TRANSFER_PROPOSAL_CARD, type TransferProposalCard } from "../../shared/handoff";
 import { teamOf } from "../../shared/groups";
@@ -220,35 +220,57 @@ export const listDelegations = defineTool({
   },
 });
 
+export async function resolveTransferTarget(caller: ToolCaller, query: string): Promise<Bot> {
+  const others = ((await caller.host.values())?.bots ?? []).filter(entry => entry.id !== caller.bot.id && !entry.archived);
+  const exact = others.find(entry => entry.id === query);
+  const named = others.filter(entry => entry.name.trim().toLowerCase() === query.trim().toLowerCase());
+  if (!exact && named.length > 1) throw new Error(`存在多个名为「${query}」的成员，请使用成员 ID。`);
+  const target = exact ?? named[0];
+  if (!target) throw new Error("目标成员不存在、已归档或是当前成员，无法转交。");
+  if (caller.host.isRemoteHost(target.hostId)) throw new Error("目标成员位于其他宿主，暂不支持跨宿主转交。");
+  return target;
+}
+
+export async function createTransferProposal(
+  { host, bot, agentId }: ToolCaller,
+  target: Bot,
+  { title, summary, include_context }: { title: string; summary: string; include_context: boolean },
+  lifecycle?: { register: (card: TransferProposalCard) => Promise<void>; rollback: (card: TransferProposalCard) => Promise<void> },
+): Promise<TransferProposalCard> {
+  const values = await host.values();
+  const proposalId = `tp-${randomUUID().slice(0, 12)}`;
+  const data: TransferProposalCard = {
+    proposalId, sourceBotId: bot.id, sourceAgentId: agentId, targetBotId: target.id,
+    targetName: target.name.slice(0, 200), targetTeamName: teamOf(target.id, values?.groups ?? [])?.name.slice(0, 200) ?? null,
+    title, summary, includeContext: include_context, status: "pending", createdAt: new Date().toISOString(),
+  };
+  await lifecycle?.register(data);
+  try {
+    await host.requirePaseo().agents.ref(agentId).timeline.append({ type: "plugin", id: `transfer-proposal:${proposalId}`, ...TRANSFER_PROPOSAL_CARD, data });
+  } catch (error) {
+    await lifecycle?.rollback(data);
+    throw error;
+  }
+  return data;
+}
+
+export const TransferInputSchema = z.object({
+  target_bot: z.string().trim().min(1).max(100),
+  title: z.string().trim().min(1).max(200),
+  summary: z.string().trim().min(1).max(20_000),
+  include_context: z.boolean().optional().default(false),
+});
 export const proposeTransfer = defineTool({
   name: "propose_transfer",
   description: "向用户展示转交确认卡片；确认前不会创建目标会话。",
-  input: z.object({
-    target_bot: z.string().trim().min(1).max(100),
-    title: z.string().trim().min(1).max(200),
-    summary: z.string().trim().min(1).max(20_000),
-    include_context: z.boolean().optional().default(false),
-  }),
+  input: TransferInputSchema,
   available: async ({ host, agentId, bot }) => {
     const chat = await host.chatOf(agentId);
     return chat !== null && chat.botId === bot.id && !chat.labels[ASKED_BY_LABEL];
   },
-  async run({ target_bot, title, summary, include_context }, { host, bot, agentId }) {
-    const values = await host.values();
-    const others = (values?.bots ?? []).filter((entry) => entry.id !== bot.id && !entry.archived);
-    const exact = others.find((entry) => entry.id === target_bot);
-    const named = others.filter((entry) => entry.name.trim().toLowerCase() === target_bot.toLowerCase());
-    if (!exact && named.length > 1) throw new Error(`存在多个名为「${target_bot}」的成员，请使用成员 ID。`);
-    const target = exact ?? named[0];
-    if (!target) throw new Error("目标成员不存在、已归档或是当前成员，无法转交。");
-    if (host.isRemoteHost(target.hostId)) throw new Error("目标成员位于其他宿主，暂不支持跨宿主转交。");
-    const proposalId = `tp-${randomUUID().slice(0, 12)}`;
-    const data: TransferProposalCard = {
-      proposalId, sourceBotId: bot.id, sourceAgentId: agentId, targetBotId: target.id,
-      targetName: target.name.slice(0, 200), targetTeamName: teamOf(target.id, values?.groups ?? [])?.name.slice(0, 200) ?? null,
-      title, summary, includeContext: include_context, status: "pending", createdAt: new Date().toISOString(),
-    };
-    await host.requirePaseo().agents.ref(agentId).timeline.append({ type: "plugin", id: `transfer-proposal:${proposalId}`, ...TRANSFER_PROPOSAL_CARD, data });
+  async run(input, caller) {
+    const target = await resolveTransferTarget(caller, input.target_bot);
+    await createTransferProposal(caller, target, input);
     return `已向用户展示转交给「${target.name}」的确认卡片。请等待用户在界面确认或取消；尚未创建目标会话。`;
   },
 });

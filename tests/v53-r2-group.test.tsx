@@ -20,7 +20,7 @@ vi.mock("@getpaseo/plugin/client/ui", () => ({
 vi.mock("../client/ui/Menu", () => ({ useMenu: () => ({ open: vi.fn() }), measureAnchor: async () => ({ x: 0, y: 0, width: 24, height: 24 }), contextMenuProps: () => ({}) }));
 vi.mock("../client/useChat", () => ({ useChat: () => ({ entries: [], loading: false, hasOlder: false }) }));
 vi.mock("../client/chat/Permission", () => ({ PermissionCard: "PermissionCard" }));
-vi.mock("@tanstack/react-query", () => ({ useQuery: () => ({ data: { pendingPermissions: [] } }), useQueries: () => [] }));
+vi.mock("@tanstack/react-query", () => ({ useQuery: () => ({ data: { pendingPermissions: [] } }), useQueries: () => [], useQueryClient: () => ({ invalidateQueries: vi.fn() }) }));
 vi.mock("../client/i18n", () => ({ useI18n: () => ({ t: (key: string) => key, bi: (en: string) => en }) }));
 vi.mock("../client/web", async (original) => ({
   ...await original<object>(), measureWebRowTop: () => null, scrollWebListToEnd: mocks.end, prefersReducedMotion: () => false,

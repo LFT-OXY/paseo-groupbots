@@ -20,7 +20,7 @@ import { atomicWrite, ensureRealDirectory, missingFile, readRegularText } from "
 const MAX_FILE_BYTES = 128 * 1024 * 1024;
 const IndexSchema = z.array(GroupRoomSummarySchema);
 // 运行状态和元数据一起落盘，公开的 room 对象仍严格遵守共享契约。
-const StoredRoomSchema = GroupRoomSchema.extend({ runningBotIds: GroupRoomSnapshotSchema.shape.runningBotIds, pendingInteractionIds: GroupRoomSnapshotSchema.shape.pendingInteractionIds });
+const StoredRoomSchema = GroupRoomSchema.extend({ runningBotIds: GroupRoomSnapshotSchema.shape.runningBotIds, pendingInteractionIds: GroupRoomSnapshotSchema.shape.pendingInteractionIds, pendingProposalIds: GroupRoomSnapshotSchema.shape.pendingProposalIds, pendingTransferProposals: GroupRoomSnapshotSchema.shape.pendingTransferProposals });
 const DeletionSchema = z.object({
   phase: z.enum(["archiving", "removing"]),
   agentIds: z.array(z.string().min(1)),
@@ -119,8 +119,8 @@ export class GroupStore {
       if (text === null) throw new Error(`Missing group data: ${roomId}/${name}.json`);
       return JSON.parse(text) as unknown;
     }));
-    const { runningBotIds, pendingInteractionIds, ...room } = StoredRoomSchema.parse(values[0]);
-    return this.validate({ room, messages: values[1], threads: values[2], library: values[3], runningBotIds, pendingInteractionIds }, roomId);
+    const { runningBotIds, pendingInteractionIds, pendingProposalIds, pendingTransferProposals, ...room } = StoredRoomSchema.parse(values[0]);
+    return this.validate({ room, messages: values[1], threads: values[2], library: values[3], runningBotIds, pendingInteractionIds, pendingProposalIds, pendingTransferProposals }, roomId);
   }
 
   private deletionPath(roomId: string): string {
@@ -156,7 +156,7 @@ export class GroupStore {
   private async writeSnapshot(snapshot: GroupRoomSnapshot): Promise<void> {
     const directory = this.directory(snapshot.room.id);
     await ensureRealDirectory(this.root, directory);
-    await this.writeJson(join(directory, "room.json"), { ...snapshot.room, runningBotIds: snapshot.runningBotIds, pendingInteractionIds: snapshot.pendingInteractionIds });
+    await this.writeJson(join(directory, "room.json"), { ...snapshot.room, runningBotIds: snapshot.runningBotIds, pendingInteractionIds: snapshot.pendingInteractionIds, pendingProposalIds: snapshot.pendingProposalIds, pendingTransferProposals: snapshot.pendingTransferProposals });
     await this.writeJson(join(directory, "messages.json"), snapshot.messages);
     await this.writeJson(join(directory, "threads.json"), snapshot.threads);
     await this.writeJson(join(directory, "library.json"), snapshot.library);

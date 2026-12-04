@@ -1,7 +1,7 @@
 import type { PluginTheme } from "@getpaseo/plugin";
 import { useRpc } from "@getpaseo/plugin/client";
 import { Icon, Modal, ScrollView, SettingsAction, SettingsCard, SettingsRow, TextInput, useToast } from "@getpaseo/plugin/client/ui";
-import { useQuery } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useCallback, useEffect, useMemo, useRef, useState, type RefObject } from "react";
 import {
   ActivityIndicator,
@@ -40,6 +40,9 @@ import {
 import { uploadRpc } from "../../shared/rpc";
 import { AttachmentPill, PendingAttachmentPill } from "../AttachmentPill";
 import { GroupInteractionCard } from "./GroupInteractionCard";
+import { GroupProposalCard } from "./GroupProposalCard";
+import { TransferProposalCard } from "../chat/stream/TransferProposalCard";
+import { groupRoomQueryKey } from "./data";
 import { threadTimelineSummary } from "./timeline";
 import { groupDraftKey, groupDrafts, useGroupDraft } from "./drafts";
 import { PermissionCard } from "../chat/Permission";
@@ -145,6 +148,7 @@ export interface GroupChatPaneProps {
   onStopThread(threadId: string): Promise<void>;
   onContinueLoop(): Promise<void>;
   onChangeAutonomyMode?(mode: GroupAutonomyMode): Promise<void>;
+  onSaveInstructions?(text: string): Promise<void>;
   onToggleAutoRelayPaused?(paused: boolean): Promise<void>;
   onOpenAgentSession?(botId: string, agentId: string): void;
   onOpenNativeAgentSession?(botId: string, agentId: string): void;
@@ -181,6 +185,7 @@ function GroupChatPaneContent({
   onStopThread,
   onContinueLoop,
   onChangeAutonomyMode,
+  onSaveInstructions,
   onToggleAutoRelayPaused,
   onOpenAgentSession,
   onOpenNativeAgentSession,
@@ -190,6 +195,7 @@ function GroupChatPaneContent({
   const toast = useToast();
   const menu = useMenu();
   const upload = useRpc(uploadRpc);
+  const queryClient = useQueryClient();
   const { height: windowHeight } = useWindowDimensions();
   // 遵循用户发送行为偏好（群聊为非阻塞异步路由，桌面端 Enter 发送、Shift+Enter 换行）。
   useSendBehavior();
@@ -797,6 +803,7 @@ function GroupChatPaneContent({
       onClose={() => setDrawer(null)}
       onInviteMembers={() => setInviteOpen(true)}
       onChangeAutonomyMode={onChangeAutonomyMode}
+      onSaveInstructions={onSaveInstructions}
       onSetPrimary={(botId) => void onSetPrimary(botId).catch((err: unknown) => toast.error(errorText(err)))}
       onToggleMemberStatus={(botId, nextStatus) =>
         void onToggleMemberStatus(botId, nextStatus).catch((err: unknown) => toast.error(errorText(err)))
@@ -1315,6 +1322,21 @@ function GroupChatPaneContent({
           {!readOnly ? room.members.filter((member) => member.agentId).map((member) => <AgentPermissions hostId={hostId} key={member.agentId} colors={colors} api={localApi} agentId={member.agentId!} />) : null}
           {!readOnly ? threads.map((thread) => <AgentPermissions hostId={hostId} key={thread.agentId} colors={colors} api={localApi} agentId={thread.agentId} />) : null}
           {!readOnly ? delegations.filter((d) => d.status === "running" || d.status === "permission").map((delegation) => <AgentPermissions hostId={hostId} key={delegation.agentId} colors={colors} api={localApi} agentId={delegation.agentId} />) : null}
+          {!readOnly ? [...new Set(snapshot.pendingProposalIds ?? [])].map((id) => <GroupProposalCard
+            key={id}
+            roomId={roomId}
+            proposalId={id}
+            colors={colors}
+            compact={compact}
+          />) : null}
+          {!readOnly ? [...new Map((snapshot.pendingTransferProposals ?? []).map((card) => [card.proposalId, card])).values()].map((card) => <TransferProposalCard
+            key={card.proposalId}
+            colors={colors}
+            compact={compact}
+            card={card}
+            onOpenChat={(botId, chatId) => (onOpenNativeAgentSession ?? onOpenAgentSession)?.(botId, chatId)}
+            onSettled={() => { void queryClient.invalidateQueries({ queryKey: groupRoomQueryKey(roomId) }); }}
+          />) : null}
           {!readOnly ? [...new Set(snapshot.pendingInteractionIds)].map((id) => <GroupInteractionCard
             key={id}
             id={id}

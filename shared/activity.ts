@@ -69,13 +69,13 @@ export function localTime(date: Date): string {
  * One daily-log line: "- 09:05 · from chat "Title" · reply [tools: a, b]".
  * Null for a turn that finished without saying anything.
  */
-export function logLine(input: { at: Date; chat: string; reply: string; tools: readonly string[]; failure?: string | null }): string | null {
+export function logLine(input: { at: Date; chat: string; reply: string; tools: readonly string[]; failure?: string | null; group?: boolean }): string | null {
   const reply = foldText(redactSecrets(input.reply), REPLY_MAX);
   const failure = input.failure ? `(turn failed: ${foldText(input.failure, 120)})` : "";
   if (!reply && !failure) return null;
   const tools = input.tools.length ? `[tools: ${input.tools.join(", ")}]` : "";
   const text = [reply, tools, failure].filter(Boolean).join(" ");
-  return `- ${localTime(input.at)} · from chat "${foldText(input.chat.replace(/"/g, "'"), TITLE_MAX)}" · ${text}`;
+  return `- ${localTime(input.at)} · from ${input.group ? "group chat" : "chat"} "${foldText(input.chat.replace(/"/g, "'"), TITLE_MAX)}" · ${text}`;
 }
 
 export interface LogEntry {
@@ -83,9 +83,10 @@ export interface LogEntry {
   at: Date;
   chat: string;
   text: string;
+  group: boolean;
 }
 
-const LOG_LINE = /^- (\d{2}):(\d{2}) · from chat "([^"]*)" · (.*)$/;
+const LOG_LINE = /^- (\d{2}):(\d{2}) · from (group )?chat "([^"]*)" · (.*)$/;
 
 /** The lines of one day's log file (YYYY-MM-DD.md); lines the bot wrote in another shape are skipped. */
 export function parseLog(day: string, text: string): LogEntry[] {
@@ -94,7 +95,7 @@ export function parseLog(day: string, text: string): LogEntry[] {
   for (const line of text.split("\n")) {
     const match = LOG_LINE.exec(line.trim());
     if (!match || !year || !month || !date) continue;
-    entries.push({ at: new Date(year, month - 1, date, Number(match[1]), Number(match[2])), chat: match[3]!, text: match[4]! });
+    entries.push({ at: new Date(year, month - 1, date, Number(match[1]), Number(match[2])), group: Boolean(match[3]), chat: match[4]!, text: match[5]! });
   }
   return entries;
 }
@@ -114,7 +115,7 @@ export function recentWork(entries: readonly LogEntry[], now: Date): string[] {
   const since = now.getTime() - BRIEF_HOURS * 3_600_000;
   const newest = new Map<string, LogEntry>();
   for (const entry of entries) {
-    if (entry.at.getTime() < since || entry.text.startsWith("(turn failed")) continue;
+    if (entry.group || entry.at.getTime() < since || entry.text.startsWith("(turn failed")) continue;
     const seen = newest.get(entry.chat);
     if (!seen || seen.at <= entry.at) newest.set(entry.chat, entry);
   }

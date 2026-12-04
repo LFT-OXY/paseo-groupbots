@@ -461,7 +461,7 @@ describe("协作群服务端", () => {
     vi.spyOn(botHome, "ensureBotHome").mockResolvedValue({ root: f.root, path: f.root });
     vi.spyOn(memory, "memoryFolder").mockReturnValue(f.root);
     vi.spyOn(memory, "injectedMemory").mockResolvedValue("长期岗位规则");
-    const logs = vi.spyOn(memory, "recentLogEntries").mockResolvedValue([{ at: new Date(), chat: "其他会话", text: "跨会话秘密摘录" }]);
+    const logs = vi.spyOn(memory, "recentLogEntries").mockResolvedValue([{ at: new Date(), chat: "其他会话", text: "跨会话秘密摘录", group: false }]);
     vi.spyOn(library, "linkBotSkills").mockResolvedValue(new Map());
     const create = vi.spyOn(sharedChat, "startBotChat").mockImplementation(async (_api, input) => input.agentId!);
     const relay = { mountTools: async () => null } as unknown as Relay;
@@ -720,13 +720,22 @@ describe("协作群服务端", () => {
     ).rejects.toThrow("该成员正在回复或等待审批");
     f.agents.get(oldAgentId)!.pendingPermissions = [];
 
+    // 群上下文块含 Review/QA 字样：fork 首条 prompt 带群块时，Playbook 不得因此误命中。
+    (await f.host.bot("lead"))!.playbooks = [{ id: "pb-qa", name: "QA 手册", triggers: ["QA"], instructions: "FORK-PLAYBOOK-MISFIRE" }];
     const leadBotBefore = structuredClone((await f.host.bot("lead"))!);
+    await f.orchestrator.update({ roomId: f.roomId, instructions: "FORK-LATEST-RULE" });
     const forked = await f.orchestrator.setMemberModel({
       roomId: f.roomId,
       botId: "lead",
       modelOverride: { provider: "codex", model: "gpt-5", thinkingOptionId: "high" },
     });
     expect(forked.mode).toBe("forked");
+    const forkInput = f.workspaceCreateAgent.mock.lastCall![0] as unknown as { config: { systemPrompt: string }; prompt: string };
+    expect(JSON.stringify(forkInput.config)).toContain("当前协作群实时上下文");
+    expect(JSON.stringify(forkInput.config)).not.toContain("FORK-LATEST-RULE");
+    expect(forkInput.prompt).toContain("FORK-LATEST-RULE");
+    expect(forkInput.prompt).toMatch(/\bQA\b/);
+    expect(JSON.stringify(forkInput.config)).not.toContain("FORK-PLAYBOOK-MISFIRE");
     const updatedMember = forked.snapshot.room.members.find(m => m.botId === "lead")!;
     expect(updatedMember.agentId).toBeTruthy();
     expect(updatedMember.agentId).not.toBe(oldAgentId);

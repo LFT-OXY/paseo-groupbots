@@ -6,7 +6,7 @@ import { paseoToolsState, type PaseoToolsConfig } from "../shared/paseo-tools";
 import type { AppAccount, PromptApp } from "../shared/apps";
 import { accounts, catalog, readState } from "./composio";
 import { botSkills, composeSystemPrompt, promptSections, type Bot, type BotGroup, type BotSettingsValues, type Library, type PromptContext } from "../shared/bot";
-import { teamOf, teamPrompt } from "../shared/groups";
+import { teamOf, teamPrompt, type ChatScope } from "../shared/groups";
 import { linkBotSkills, skillSha } from "./library";
 import { injectedMemory, MAIN_MEMORY, memoryFolder, recentLogEntries } from "./memory";
 import { localHostId } from "./host";
@@ -30,6 +30,7 @@ async function botApps(bot: Bot): Promise<PromptApp[]> {
 }
 
 export interface ChatStart {
+  chatScope?: ChatScope;
   /** The chat's first message, which picks the playbooks. */
   message?: string;
   /** The bot's team and every bot, when it's on one. */
@@ -46,9 +47,9 @@ export interface ChatStart {
 export async function promptContext(bot: Bot, local: boolean, library: Library, paseoTools: boolean, start: ChatStart = {}): Promise<PromptContext> {
   // Playbooks and teams live in the settings, so they travel with the bot to any host.
   const playbooks = selectPlaybooks(start.message ?? "", bot.playbooks);
-  const team = start.team ? teamPrompt(start.team.group, bot, start.team.bots, start.team.groups, start.localHostId) : null;
+  const team = start.team ? teamPrompt(start.team.group, bot, start.team.bots, start.team.groups, start.localHostId, start.chatScope) : null;
   // Connected apps go through this host's relay, so bots on other hosts can't reach them.
-  if (!local) return { memory: "", memoryPath: null, recentWork: [], playbooks, team, skills: [], paseoTools, botTools: false, apps: [] };
+  if (!local) return { memory: "", memoryPath: null, recentWork: [], playbooks, team, skills: [], paseoTools, botTools: false, apps: [], chatScope: start.chatScope };
   // Only skills whose SKILL.md is still what the user reviewed.
   const skills: typeof library.skills = [];
   for (const skill of botSkills(bot, library)) {
@@ -59,6 +60,7 @@ export async function promptContext(bot: Bot, local: boolean, library: Library, 
     skills.map((skill) => skill.id),
   );
   return {
+    chatScope: start.chatScope,
     memory: await injectedMemory(bot.id),
     memoryPath: join(memoryFolder(bot.id), MAIN_MEMORY),
     recentWork: start.includeRecentWork === false ? [] : recentWork(await recentLogEntries(bot.id, 3), new Date()),
@@ -83,9 +85,9 @@ async function paseoToolsOn(paseo: PaseoApi | null, provider: string): Promise<b
 }
 
 /** The system prompt for a new chat; `settings` supplies the bot's team. */
-export async function systemPrompt({ bot, local, message, includeRecentWork }: { bot: Bot; local: boolean; message?: string; includeRecentWork?: boolean }, library: Library, paseo: PaseoApi | null, settings?: BotSettingsValues | null) {
+export async function systemPrompt({ bot, local, message, includeRecentWork, chatScope }: { bot: Bot; local: boolean; message?: string; includeRecentWork?: boolean; chatScope?: ChatScope }, library: Library, paseo: PaseoApi | null, settings?: BotSettingsValues | null) {
   const group = teamOf(bot.id, settings?.groups ?? []);
-  const start: ChatStart = { includeRecentWork, localHostId: localHostId(paseo), ...(message !== undefined ? { message } : {}), ...(group && settings ? { team: { group, bots: settings.bots, groups: settings.groups } } : {}) };
+  const start: ChatStart = { chatScope, includeRecentWork, localHostId: localHostId(paseo), ...(message !== undefined ? { message } : {}), ...(group && settings ? { team: { group, bots: settings.bots, groups: settings.groups } } : {}) };
   // Another host's config isn't readable from here; Paseo gives agents its tools by default.
   const context = await promptContext(bot, local, library, local ? await paseoToolsOn(paseo, bot.provider) : true, start);
   return { systemPrompt: composeSystemPrompt(bot, context), sections: promptSections(bot, context) };

@@ -1,19 +1,13 @@
 import type { WireAttachment } from "../shared/attachments";
 import { applyModelOverride, type Bot, type ChatModelOverride } from "../shared/bot";
 import { startBotChat } from "../shared/chat";
-import { ROOM_ID_LABEL, ROOM_ROLE_LABEL } from "../shared/group-room";
+import { ROOM_ROLE_LABEL } from "../shared/group-room";
+import { chatScopeOf } from "../shared/groups";
 import { newUuid } from "../shared/uuid";
 import { ensureBotHome } from "./bot-home";
 import type { BotsHost } from "./host";
 import { systemPrompt } from "./prompt";
 import type { Relay } from "./relay";
-
-const GROUP_MAIN_DELEGATION_PROMPT = [
-  "协作群委派指引：",
-  "你当前正处于一个多 Bot 协作群的主线对话中。",
-  "- 当需要将任务委派给同群成员时，优先调用 `group_delegate`，以便在主群折叠卡与右侧 Threads 面板中透明跟踪进度和结果。",
-  "- 当需要委派给不在当前群内的团队专员时，继续使用 `ask_bot`。",
-].join("\n");
 
 /**
  * Starts a chat for a bot on this host, the way the app does: its system
@@ -26,6 +20,7 @@ export async function startChat(
   bot: Bot,
   input: {
     prompt: string;
+    playbookMessage?: string;
     title: string;
     labels: Record<string, string>;
     agentId?: string;
@@ -41,11 +36,9 @@ export async function startChat(
   const library = await host.library();
   const home = await ensureBotHome({ botId: bot.id });
   const effectiveBot = applyModelOverride(bot, input.modelOverride);
-  const isGroupMain = Boolean(input.labels[ROOM_ID_LABEL]) && input.labels[ROOM_ROLE_LABEL] === "main";
-  const { systemPrompt: baseSystem } = await systemPrompt({ bot: effectiveBot, local: true, message: input.prompt, includeRecentWork: input.labels[ROOM_ROLE_LABEL] !== "thread" }, library, paseo, await host.values());
+  const { systemPrompt: baseSystem } = await systemPrompt({ bot: effectiveBot, local: true, message: input.playbookMessage ?? input.prompt, chatScope: chatScopeOf(input.labels), includeRecentWork: input.labels[ROOM_ROLE_LABEL] !== "thread" }, library, paseo, await host.values());
   const trimmedGroupContext = input.groupContext?.trim();
-  const groupAddon = trimmedGroupContext ? trimmedGroupContext : isGroupMain ? GROUP_MAIN_DELEGATION_PROMPT : "";
-  const system = groupAddon ? `${baseSystem}\n\n${groupAddon}` : baseSystem;
+  const system = trimmedGroupContext ? `${baseSystem}\n\n${trimmedGroupContext}` : baseSystem;
   const agentId = input.agentId ?? newUuid();
   return startBotChat(paseo, {
     bot,

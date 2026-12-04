@@ -262,7 +262,7 @@ describe("v6.0 CreateGroupDialog 协作模式选择器", () => {
     expect(fullAutoOption!.props.accessibilityState).toEqual({ checked: false });
 
     // 输入群名称
-    const nameInput = tree!.root.findByType("TextInput" as never);
+    const nameInput = tree!.root.findAllByType("TextInput" as never).find((node) => !node.props.multiline)!;
     await act(async () => {
       nameInput.props.onChangeText("v6 全自动测试群");
     });
@@ -291,6 +291,7 @@ describe("v6.0 CreateGroupDialog 协作模式选择器", () => {
 
     expect(onSubmit).toHaveBeenCalledWith({
       name: "v6 全自动测试群",
+      instructions: "",
       memberBotIds: ["bot-lead"],
       primaryBotId: "bot-lead",
       autonomyMode: "full_auto",

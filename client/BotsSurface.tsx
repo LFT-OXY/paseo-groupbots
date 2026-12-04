@@ -1258,6 +1258,9 @@ function BotsSurfaceContent({ theme, layout, host, navigation, params, screen = 
       onContinueLoop={async () => {
         await groupActions.continueLoop({ roomId: activeGroupRoomId });
       }}
+      onSaveInstructions={async (instructions) => {
+        await groupActions.updateRoom({ roomId: activeGroupRoomId, instructions });
+      }}
       onChangeAutonomyMode={async (autonomyMode) => {
         await groupActions.updateRoom({ roomId: activeGroupRoomId, autonomyMode });
       }}
@@ -1527,8 +1530,8 @@ function BotsSurfaceContent({ theme, layout, host, navigation, params, screen = 
           bots={allBots}
           groups={groups}
           onClose={() => setCreatingGroup(false)}
-          onSubmit={async ({ name, memberBotIds, primaryBotId, autonomyMode }) => {
-            const snapshot = await groupActions.createRoom({ name, memberBotIds, primaryBotId, autonomyMode });
+          onSubmit={async ({ name, memberBotIds, primaryBotId, autonomyMode, instructions }) => {
+            const snapshot = await groupActions.createRoom({ name, memberBotIds, primaryBotId, autonomyMode, instructions });
             selectGroup(snapshot.room.id);
           }}
         />

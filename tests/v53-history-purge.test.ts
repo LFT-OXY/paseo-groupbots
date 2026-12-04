@@ -137,7 +137,7 @@ describe("v5.3 私聊明文镜像永久清理", () => {
     const entered = deferred<void>();
     const page = deferred<{ entries: HistoryTestEntry[]; error: null; hasOlder: false }>();
     const host = {
-      chatOf: async () => ({ botId: "bot-a", title: "删除", routineId: null }),
+      chatOf: async () => ({ botId: "bot-a", title: "删除", routineId: null, labels: {} }),
       paseo: { agents: { ref: () => ({ timeline: { refetch: () => { entered.resolve(); return page.promise; } } }) } },
     } as unknown as BotsHost;
     const ended = turnEnded(host, { end: vi.fn() } as never, { finished: vi.fn() }, {

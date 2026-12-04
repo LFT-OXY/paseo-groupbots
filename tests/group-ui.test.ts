@@ -78,6 +78,7 @@ vi.mock("@tanstack/react-query", async (importOriginal) => {
   return {
     ...actual,
     useQueries: () => [],
+    useQueryClient: () => rpcState.liveQueries ? actual.useQueryClient() : { invalidateQueries: vi.fn() },
     useQuery: (options: Parameters<typeof actual.useQuery>[0]) => rpcState.liveQueries
       ? actual.useQuery(options)
       : { data: { pendingPermissions: [{ id: "approval-1", kind: "tool" }] } },
