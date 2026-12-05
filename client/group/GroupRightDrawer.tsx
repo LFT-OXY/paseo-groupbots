@@ -382,6 +382,8 @@ export function GroupRightDrawer({
     <View
       style={{
         width: compact ? "100%" : 320,
+        // 覆盖层已限定高度，原生布局仍需让抽屉占满父级才能分配正文滚动空间。
+        ...(compact ? { flex: 1 } : {}),
         flexShrink: 0,
         minHeight: 0,
         backgroundColor: tokens.surfaceSidebar,
@@ -658,7 +660,7 @@ function MembersDrawerBody({
   };
 
   return (
-    <ScrollView style={{ flex: 1 }} contentContainerStyle={{ padding: 12, gap: 14 }}>
+    <ScrollView nestedScrollEnabled style={{ flex: 1, minHeight: 0 }} contentContainerStyle={{ padding: 12, gap: 14 }}>
       {/* 当前群协作模式微胶囊切换行 */}
       <View
         style={{
@@ -1458,7 +1460,7 @@ function ThreadsDrawerBody({
   ) : null;
 
   return (
-    <ScrollView style={{ flex: 1 }} contentContainerStyle={{ padding: 12, gap: 14 }}>
+    <ScrollView nestedScrollEnabled style={{ flex: 1, minHeight: 0 }} contentContainerStyle={{ padding: 12, gap: 14 }}>
       {renderGroup(t("group.thread.groupRunning"), grouped.running)}
       {renderGroup(t("group.thread.groupAttention"), grouped.attention)}
       {renderGroup(t("group.thread.groupDone"), grouped.done)}
@@ -1587,7 +1589,7 @@ function LibraryDrawerBody({
           </Text>
         </View>
       ) : (
-        <ScrollView style={{ flex: 1 }} contentContainerStyle={{ padding: 12, gap: 8 }}>
+        <ScrollView nestedScrollEnabled style={{ flex: 1, minHeight: 0 }} contentContainerStyle={{ padding: 12, gap: 8 }}>
           {filtered.map((item) => {
             const expanded = expandedId === item.id;
             const author = item.authorBotId ? botsById.get(item.authorBotId) : null;
@@ -1680,7 +1682,7 @@ export function LibraryPreview({ colors, roomId, itemId }: { colors: Colors; roo
   return <View style={{ marginTop: 4, padding: 8, borderRadius: 8, borderWidth: 1, borderColor: colors.border, backgroundColor: colors.surface0, gap: 8 }}>
     <Text style={{ fontSize: ui(12), fontWeight: "600", color: colors.foreground }}>{title}</Text>
     {preview.error ? <Text style={{ color: colors.foreground }}>{preview.error}</Text> : null}
-    {preview.kind === "url" ? <Text selectable style={{ color: colors.foreground }}>{preview.pathOrUrl}</Text> : <ScrollView style={{ maxHeight: 320 }}><Text selectable style={{ fontSize: ui(12), color: colors.foreground }}>{preview.content}</Text></ScrollView>}
+    {preview.kind === "url" ? <Text selectable style={{ color: colors.foreground }}>{preview.pathOrUrl}</Text> : <ScrollView nestedScrollEnabled style={{ maxHeight: 320 }}><Text selectable style={{ fontSize: ui(12), color: colors.foreground }}>{preview.content}</Text></ScrollView>}
     {preview.truncated ? <Text style={{ color: colors.foregroundMuted }}>{bi("Content truncated; open the file for the full version.", "内容已截断，请打开原文件查看完整版。")}</Text> : null}
     {preview.pathOrUrl ? <Button colors={colors} icon="Copy" label={copyLabel} onPress={copy} /> : null}
     {canOpen ? <Button colors={colors} icon="ExternalLink" label={bi("Open link", "打开链接")} onPress={() => { void Linking.openURL(preview.pathOrUrl).catch((error: unknown) => toast.error(errorText(error))); }} /> : null}

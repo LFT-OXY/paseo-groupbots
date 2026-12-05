@@ -5,6 +5,7 @@ import { createElement } from "react";
 import type { Bot } from "../shared/bot";
 import {
   DEFAULT_GROUP_LOOP_CAP,
+  GroupLibraryItemSchema,
   GroupRoomSnapshotSchema,
   type GroupAutonomyMode,
   type GroupThread,
@@ -633,6 +634,36 @@ describe("P1-01 等待子孙线程的停止入口", () => {
       },
     };
     expect(canStopGroupThread(parent, snapshot.threads, snapshot.room)).toBe(false);
+  });
+});
+
+describe("移动端抽屉高度与滚动回归", () => {
+  it.each([
+    ["members", true], ["threads", true], ["library", true],
+    ["members", false], ["threads", false], ["library", false],
+  ] as const)("%s：compact=%s 时保留对应高度约束与可滚动正文", async (mode, compact) => {
+    await act(async () => {
+      tree = create(createElement(GroupRightDrawer, {
+        colors, mode, compact, room: makeSnapshot().room,
+        threads: [makeThread({ id: "thread-layout", targetBotId: "bot-fe", agentId: "agent-fe" })],
+        library: [GroupLibraryItemSchema.parse({
+          id: "item-layout", roomId: "room-v6", kind: "file", title: "布局回归产出物",
+          createdAt: "2026-12-04T10:00:00.000Z",
+        })],
+        botsById, teamNameByBotId: new Map(), expandedThreadId: null,
+        onClose: vi.fn(), onInviteMembers: vi.fn(), onSetPrimary: vi.fn(),
+        onToggleMemberStatus: vi.fn(), onContinue1v1: vi.fn(), onRemoveMember: vi.fn(),
+        onFocusThread: vi.fn(), onSteerThread: vi.fn(async () => {}), onStopThread: vi.fn(async () => {}),
+      }));
+    });
+    const root = tree!.root.findAllByType("View" as never)[0]!;
+    expect(root.props.style.width).toBe(compact ? "100%" : 320);
+    expect(root.props.style.flex).toBe(compact ? 1 : undefined);
+    expect(root.props.style.flexShrink).toBe(0);
+    expect(root.props.style.borderLeftWidth).toBe(compact ? 0 : 1);
+    const scroll = tree!.root.findByType("ScrollView" as never);
+    expect(scroll.props.style).toMatchObject({ flex: 1, minHeight: 0 });
+    expect(scroll.props.nestedScrollEnabled).toBe(true);
   });
 });
 
