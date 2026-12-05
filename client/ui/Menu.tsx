@@ -1,5 +1,5 @@
 import type { PluginTheme } from "@getpaseo/plugin";
-import { Icon, Modal } from "@getpaseo/plugin/client/ui";
+import { Icon, Modal, ScrollView } from "@getpaseo/plugin/client/ui";
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from "react";
 import { ActivityIndicator, Platform, Pressable, Text, View, type LayoutRectangle } from "react-native";
 import { nativeTokens, useHover } from "../native";
@@ -124,28 +124,55 @@ export function MenuProvider({ colors, compact, children }: { colors: Colors; co
   );
 }
 
+const EDGE = 8;
+const GAP = 4;
+
+/**
+ * 弹层位置：放得下就贴在触发器下方，下方不够而上方够就翻到上方；
+ * 两边都放不下时选空间大的一侧并限高（列表在弹层内滚动），保证每一项都选得到。
+ */
+export function popoverPlacement(anchor: LayoutRectangle, area: { width: number; height: number }, size: { width: number; height: number }, align: "start" | "end" = "start"): { left: number; top: number; maxHeight?: number } {
+  const rawLeft = align === "end" ? anchor.x + anchor.width - size.width : anchor.x;
+  const left = Math.max(EDGE, Math.min(rawLeft, area.width - size.width - EDGE));
+  const below = anchor.y + anchor.height + GAP;
+  const spaceBelow = Math.max(0, area.height - EDGE - below);
+  const spaceAbove = Math.max(0, anchor.y - GAP - EDGE);
+  if (size.height <= spaceBelow) return { left, top: below };
+  if (size.height <= spaceAbove) return { left, top: anchor.y - GAP - size.height };
+  if (spaceBelow >= spaceAbove) return { left, top: below, maxHeight: spaceBelow };
+  return { left, top: EDGE, maxHeight: spaceAbove };
+}
+
 function Popover({ colors, spec, origin, onClose }: { colors: Colors; spec: MenuSpec; origin: LayoutRectangle; onClose(): void }) {
   const tokens = nativeTokens(colors);
+  // 列表自然高度（含上下 4 内边距与 1px 边框），量到之前先隐藏，避免闪一下错误位置。
   const [height, setHeight] = useState(0);
+  const scroll = useRef<{ scrollTo?: (options: { y: number; animated: boolean }) => void } | null>(null);
+  const selectedY = useRef<number | null>(null);
   const width = spec.width ?? 220;
   const anchor = { ...spec.anchor, x: spec.anchor.x - origin.x, y: spec.anchor.y - origin.y };
-  const rawLeft = spec.align === "end" ? anchor.x + anchor.width - width : anchor.x;
-  const left = Math.max(8, Math.min(rawLeft, origin.width - width - 8));
-  const below = anchor.y + anchor.height + 4;
-  const top = height && below + height > origin.height - 8 ? Math.max(8, anchor.y - height - 4) : below;
+  const place = popoverPlacement(anchor, origin, { width, height }, spec.align);
+  const maxHeight = place.maxHeight;
+
+  // 限高时把当前选中项滚到可视区中间，长列表打开就能看到当前值。
+  useEffect(() => {
+    if (!maxHeight || selectedY.current === null) return;
+    scroll.current?.scrollTo?.({ y: Math.max(0, selectedY.current - maxHeight / 2), animated: false });
+  }, [maxHeight]);
+
   return (
     <View style={{ position: "absolute", top: 0, left: 0, right: 0, bottom: 0, zIndex: 1000 }}>
       <Pressable accessibilityLabel="Close menu" onPress={onClose} style={{ position: "absolute", top: 0, left: 0, right: 0, bottom: 0 }} />
       <View
         accessibilityRole="menu"
-        onLayout={(event) => setHeight(event.nativeEvent.layout.height)}
+        testID="menu-popover"
         style={{
           position: "absolute",
-          top,
-          left,
+          top: place.top,
+          left: place.left,
           width,
+          maxHeight,
           opacity: height ? 1 : 0,
-          paddingVertical: 4,
           backgroundColor: colors.surface1,
           borderWidth: 1,
           borderColor: tokens.borderAccent,
@@ -157,13 +184,17 @@ function Popover({ colors, spec, origin, onClose }: { colors: Colors; spec: Menu
           elevation: 8,
         }}
       >
-        <Entries colors={colors} entries={spec.entries} compact={false} onClose={onClose} />
+        <ScrollView ref={scroll as never} testID="menu-scroll" scrollEnabled={!!maxHeight} style={{ flexGrow: 0, maxHeight: maxHeight ? maxHeight - 2 : undefined }}>
+          <View collapsable={false} onLayout={(event) => setHeight(event.nativeEvent.layout.height + 2)} style={{ paddingVertical: 4 }}>
+            <Entries colors={colors} entries={spec.entries} compact={false} onClose={onClose} onSelectedLayout={(y) => (selectedY.current = y)} />
+          </View>
+        </ScrollView>
       </View>
     </View>
   );
 }
 
-function Entries({ colors, entries, compact, onClose }: { colors: Colors; entries: MenuEntry[]; compact: boolean; onClose(): void }) {
+function Entries({ colors, entries, compact, onClose, onSelectedLayout }: { colors: Colors; entries: MenuEntry[]; compact: boolean; onClose(): void; onSelectedLayout?(y: number): void }) {
   const tokens = nativeTokens(colors);
   return (
     <>
@@ -171,14 +202,14 @@ function Entries({ colors, entries, compact, onClose }: { colors: Colors; entrie
         entry.kind === "separator" ? (
           <View key={`sep-${index}`} style={{ height: 1, marginVertical: 4, backgroundColor: tokens.borderAccent }} />
         ) : (
-          <MenuRow key={`${entry.label}-${index}`} colors={colors} entry={entry} compact={compact} onClose={onClose} />
+          <MenuRow key={`${entry.label}-${index}`} colors={colors} entry={entry} compact={compact} onClose={onClose} onLayoutY={entry.selected ? onSelectedLayout : undefined} />
         ),
       )}
     </>
   );
 }
 
-function MenuRow({ colors, entry, compact, onClose }: { colors: Colors; entry: Exclude<MenuEntry, { kind: "separator" }>; compact: boolean; onClose(): void }) {
+function MenuRow({ colors, entry, compact, onClose, onLayoutY }: { colors: Colors; entry: Exclude<MenuEntry, { kind: "separator" }>; compact: boolean; onClose(): void; onLayoutY?(y: number): void }) {
   const { hovered, hoverProps } = useHover();
   const [pending, setPending] = useState(false);
   const tint = entry.destructive ? colors.statusDanger : colors.foreground;
@@ -198,6 +229,7 @@ function MenuRow({ colors, entry, compact, onClose }: { colors: Colors; entry: E
       accessibilityLabel={entry.label}
       accessibilityState={{ disabled: !!entry.disabled || pending, selected: entry.selected }}
       disabled={entry.disabled || pending}
+      onLayout={onLayoutY ? (event) => onLayoutY(event.nativeEvent.layout.y) : undefined}
       onPress={select}
       {...hoverProps}
       style={({ pressed }) => ({

@@ -855,7 +855,7 @@ function MemberCard({
         anchor,
         align: "end",
         width: 210,
-        title: bot?.name ?? member.botId,
+        title: bot?.name ?? t("group.deletedBot"),
         entries,
       });
     });
@@ -953,7 +953,7 @@ function MemberCard({
           <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
             <View style={{ flex: 1, minWidth: 0, flexDirection: "row", alignItems: "center", gap: 5, opacity: workState.kind === "sleeping" ? 0.68 : 1 }}>
               <Text numberOfLines={1} style={{ fontSize: ui(13), fontWeight: "600", color: colors.foreground, flexShrink: 1 }}>
-                {bot?.name ?? member.botId}
+                {bot?.name ?? t("group.deletedBot")}
               </Text>
               {isPrimary ? (
                 <View
@@ -1269,7 +1269,7 @@ function ThreadsDrawerBody({
                     </Text>
                   </View>
                   <Text numberOfLines={1} style={{ fontSize: ui(11), color: colors.foregroundMuted, flexShrink: 1 }}>
-                    {`${requesterBot?.name ?? delegation.requesterBotId} → ${targetBot?.name ?? delegation.targetBotId}`}
+                    {`${requesterBot?.name ?? t("group.deletedBot")} → ${targetBot?.name ?? t("group.deletedBot")}`}
                   </Text>
                 </View>
 
@@ -1343,8 +1343,8 @@ function ThreadsDrawerBody({
                   </View>
                   <Text style={{ fontSize: ui(11), color: colors.foregroundMuted }}>
                     {requesterBot
-                      ? `${requesterBot.name} → ${targetBot?.name ?? thread.targetBotId}`
-                      : targetBot?.name ?? thread.targetBotId}
+                      ? `${requesterBot.name} → ${targetBot?.name ?? t("group.deletedBot")}`
+                      : targetBot?.name ?? t("group.deletedBot")}
                   </Text>
                   {thread.stepCount > 0 ? (
                     <Text style={{ fontSize: ui(10), color: colors.foregroundMuted }}>

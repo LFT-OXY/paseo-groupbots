@@ -525,6 +525,8 @@ function GroupChatPaneContent({
   const permissionBotIds = snapshot.permissionBotIds ?? [];
   const delegations = snapshot.delegations ?? [];
   const readOnly = Boolean(room.archivedAt);
+  // 0 成员群（如唯一成员被删除）：不渲染输入框，避免发出无人接收的消息。
+  const noMembers = room.members.length === 0;
   const threadsById = new Map(threads.map((thread) => [thread.id, thread]));
   const membersById = new Map(room.members.map((member) => [member.botId, member]));
   const primaryBot = room.primaryBotId ? botsById.get(room.primaryBotId) ?? null : null;
@@ -593,7 +595,7 @@ function GroupChatPaneContent({
       anchor,
       align: "start",
       width: 210,
-      title: bot?.name ?? botId,
+      title: bot?.name ?? t("group.deletedBot"),
       entries: [
         {
           label: t("group.member.continue1v1"),
@@ -722,7 +724,7 @@ function GroupChatPaneContent({
 
   const handleSend = () => {
     const trimmed = draft.trim();
-    if ((!trimmed && draftAttachments.length === 0) || sending || pendingAttachments.length > 0 || readOnly) return;
+    if ((!trimmed && draftAttachments.length === 0) || sending || pendingAttachments.length > 0 || readOnly || noMembers) return;
     const parsedFromText = resolveGroupMentions(trimmed, memberDescriptors);
     const presentSet = new Set(parsedFromText);
     const activeExplicit = explicitMentions.filter((id) => presentSet.has(id));
@@ -904,7 +906,7 @@ function GroupChatPaneContent({
               }}
             >
               <Text numberOfLines={1} style={{ fontSize: ui(11), color: colors.foreground }}>
-                {primaryBot ? t("group.primaryLabel", { name: primaryBot.name }) : t("group.noPrimary")}
+                {room.primaryBotId ? t("group.primaryLabel", { name: primaryBot?.name ?? t("group.deletedBot") }) : t("group.noPrimary")}
               </Text>
             </View>
           ) : null}
@@ -1356,7 +1358,25 @@ function GroupChatPaneContent({
         </DelegationOverlayHost>
         </View>
 
-        {!readOnly ? <>
+        {!readOnly && noMembers ? (
+          <View style={{ width: "100%", alignItems: "center", paddingHorizontal: compact ? 12 : 16, paddingTop: 4, paddingBottom: 16 + bottomInset, flexShrink: 0 }}>
+            <View
+              style={{ maxWidth: GROUP_CONTENT_MAX_WIDTH, width: "100%", flexDirection: "row", alignItems: "center", gap: 12, backgroundColor: colors.surface1, borderWidth: 1, borderColor: tokens.borderAccent, borderRadius: 16, paddingVertical: 12, paddingHorizontal: compact ? 12 : 16 }}
+            >
+              <Icon name="UserPlus" size={16} color={colors.foregroundMuted} />
+              <Text style={{ flex: 1, minWidth: 0, fontSize: ui(13), color: colors.foregroundMuted }}>{t("group.noMembersComposer")}</Text>
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel={t("group.inviteTitle")}
+                onPress={() => setInviteOpen(true)}
+                style={({ pressed }) => ({ paddingHorizontal: 12, paddingVertical: 6, borderRadius: 8, backgroundColor: colors.accent, opacity: pressed ? 0.85 : 1 })}
+              >
+                <Text style={{ color: colors.accentForeground, fontSize: ui(12), fontWeight: "600" }}>{t("group.inviteTitle")}</Text>
+              </Pressable>
+            </View>
+          </View>
+        ) : null}
+        {!readOnly && !noMembers ? <>
         {/* 非阻塞智能输入框：运行状态收敛到底部工具栏，不增加独立提示条 */}
         <View
           style={{
@@ -1449,7 +1469,7 @@ function GroupChatPaneContent({
                               mentionItemLayoutsRef.current.set(member.botId, { y, height });
                             }}
                             accessibilityRole="menuitem"
-                            accessibilityLabel={bot?.name ?? member.botId}
+                            accessibilityLabel={bot?.name ?? t("group.deletedBot")}
                             {...webPointerProps}
                             onHoverIn={() => {
                               if (hoverGuardRef.current.canHover()) {
@@ -1476,7 +1496,7 @@ function GroupChatPaneContent({
                                   numberOfLines={1}
                                   style={{ fontSize: ui(14), fontWeight: "500", color: colors.foreground, flexShrink: 1 }}
                                 >
-                                  {bot?.name ?? member.botId}
+                                  {bot?.name ?? t("group.deletedBot")}
                                 </Text>
                                 {isPrimaryMember ? <Icon name="Crown" size={12} color={colors.accent} /> : null}
                               </View>
@@ -1589,7 +1609,7 @@ function GroupChatPaneContent({
                       onPress={() => void openAttachMenu()}
                     />
                     <Text numberOfLines={1} style={{ fontSize: ui(12), color: colors.foregroundMuted, flex: 1, minWidth: 0 }}>
-                      {primaryBot ? t("group.primaryLabel", { name: primaryBot.name }) : t("group.noPrimary")}
+                      {room.primaryBotId ? t("group.primaryLabel", { name: primaryBot?.name ?? t("group.deletedBot") }) : t("group.noPrimary")}
                     </Text>
                     <View style={{ minHeight: 24, justifyContent: "center" }}>
                       {backgroundRunningCount > 0 || needsPermission ? (
@@ -1627,7 +1647,7 @@ function GroupChatPaneContent({
             </View>
           </View>
         </View>
-        </> : <Text style={{ color: colors.foregroundMuted, padding: 12 }}>{t("group.archivedReadOnly")}</Text>}
+        </> : readOnly ? <Text style={{ color: colors.foregroundMuted, padding: 12 }}>{t("group.archivedReadOnly")}</Text> : null}
       </View>
 
       {/* 右侧抽屉：宽屏并排显示，紧凑屏覆盖显示 */}
@@ -1755,7 +1775,7 @@ function BotMessageBubble({
           style={{ flexDirection: "row", alignItems: "center", gap: 6, flexWrap: "wrap" }}
         >
           <Text style={{ fontSize: ui(12), fontWeight: "600", color: colors.foreground }}>
-            {bot?.name ?? message.senderBotId ?? "Bot"}
+            {bot?.name ?? (message.senderBotId ? t("group.deletedBot") : "Bot")}
           </Text>
           {teamName ? (
             <Text style={{ fontSize: ui(11), color: colors.foregroundMuted }}>{`· ${teamName}`}</Text>

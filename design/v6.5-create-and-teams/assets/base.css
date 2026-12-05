@@ -1,0 +1,51 @@
+/* v6.5 小样共享底座：重置、原型控制条、toast、像素头像、动效总开关。
+   各方向的颜色、字体、圆角写在各自页面里，但统一使用 Paseo 语义 token 名：
+   --surface-0..3 / --border / --border-strong / --fg / --fg-2 / --fg-muted / --accent / --accent-fg / --status-* 。
+   这是探索草稿，不是已上线样式。 */
+
+* { box-sizing: border-box; }
+html, body { margin: 0; }
+body {
+  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+  font-size: 14px; line-height: 1.5;
+  -webkit-font-smoothing: antialiased; font-variant-numeric: tabular-nums;
+  overflow-x: hidden;
+}
+button, input, textarea, select { font: inherit; color: inherit; }
+button { background: none; border: 0; padding: 0; margin: 0; cursor: pointer; text-align: left; }
+svg { display: block; flex: none; }
+.px-av { flex: none; }
+
+/* 原型控制条（独立打开时显示，嵌入 index 时隐藏） */
+.proto-bar {
+  position: sticky; top: 0; z-index: 100;
+  display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px;
+  padding: 8px 16px; font-size: 12px;
+  background: #0b0d14; color: #c9cfdb;
+}
+.proto-bar b { font-weight: 500; color: #fff; }
+.proto-bar small { color: #7a8296; margin-right: auto; }
+.pb-seg { display: inline-flex; gap: 2px; padding: 2px; border-radius: 8px; background: rgba(255,255,255,.08); }
+.pb-seg a { padding: 3px 9px; border-radius: 6px; color: #a3a9b8; text-decoration: none; white-space: nowrap; }
+.pb-seg a[aria-current="true"] { background: rgba(255,255,255,.16); color: #fff; }
+.embed .proto-bar { display: none; }
+
+.v65-toast {
+  position: fixed; left: 50%; bottom: 20px; z-index: 200;
+  transform: translate(-50%, 8px); opacity: 0; pointer-events: none;
+  max-width: calc(100vw - 32px); width: max-content;
+  padding: 9px 14px; border-radius: 10px; font-size: 12px;
+  background: #111827; color: #fff; box-shadow: 0 8px 24px rgba(0,0,0,.2);
+  transition: opacity 160ms cubic-bezier(0.22,1,0.36,1), transform 160ms cubic-bezier(0.22,1,0.36,1);
+}
+.v65-toast.show { opacity: 1; transform: translate(-50%, 0); }
+
+/* 动效总开关：系统减少动效或 ?motion=off */
+html.reduce-motion *, html.reduce-motion *::before, html.reduce-motion *::after {
+  animation-duration: 0.001ms !important; animation-delay: 0ms !important; animation-iteration-count: 1 !important;
+  transition-duration: 0.001ms !important; transition-delay: 0ms !important;
+}
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { animation-duration: 0.001ms !important; animation-delay: 0ms !important; transition-duration: 0.001ms !important; }
+}
+.sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }

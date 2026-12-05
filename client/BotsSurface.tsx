@@ -7,14 +7,13 @@ import { useQueryClient } from "@tanstack/react-query";
 import { useEffect, useRef, useState } from "react";
 import { ActivityIndicator, BackHandler, type LayoutRectangle, Platform, Pressable, Text, View } from "react-native";
 import { randomSeed } from "../shared/avatar";
-import { applyDefaults, applyModelOverride, DEFAULT_BOT_DEFAULTS, DEFAULT_BOT_LIST_UI, EMPTY_LIBRARY, newBotId, newGroupId, presetFromBot, pushHistory, type Bot, type BotGroup, type BotListUi, type ChatDensity, type Library } from "../shared/bot";
+import { applyModelOverride, DEFAULT_BOT_DEFAULTS, DEFAULT_BOT_LIST_UI, EMPTY_LIBRARY, newBotId, newGroupId, presetFromBot, pushHistory, type Bot, type BotGroup, type BotListUi, type BotSettingsValues, type ChatDensity, type Library } from "../shared/bot";
 import { saveTeam, tabOf, teamTabs, withoutBot } from "../shared/groups";
 import { addImportedBots } from "../shared/library";
 import { chatTitleKey, isChatDeleted, MAX_TITLE_CHARS, normalizeChatTitle, resolveChatTitle, setChatTitleOverride, startBotChat, syncBotWorkspaceTitle } from "../shared/chat";
 import { moveKey } from "../shared/sidebar";
 import { chatTranscript } from "../shared/transcript";
 import { chatPurgeHistoryRpc, chatForkWithModelRpc, ensureBotHomeRpc, mountRpc, exportBotRpc, importBotRpc, importTeamRpc, systemPromptRpc } from "../shared/rpc";
-import { botFromPreset, newBot } from "../shared/templates";
 import { AvatarTheme } from "./Avatar";
 import { botMenuEntries, chatMenuEntries, ExportDialog, NewBotDialog, RenameDialog } from "./BotDialogs";
 import { BotSidebar, type ChatMenuContext, type MenuSource, type Selection } from "./BotSidebar";
@@ -23,10 +22,12 @@ import { invalidateBotChatQueries, restoreArchivedAgent, useBotHost, useChatInva
 import { takeIntent } from "./intent";
 import { LibraryView } from "./library/LibraryView";
 import { LibraryNavigation, type LibraryTarget } from "./navigation";
-import { chatScreen, chatSelectionKey, libraryScreen as libraryRoute, libraryTarget, startedChat, rememberStartedChat, claimAutomaticChat, retryAutomaticChat, parentScreen, teamMapScreen, type BotScreen } from "./screen-navigation";
+import { chatScreen, chatSelectionKey, libraryScreen as libraryRoute, libraryTarget, startedChat, rememberStartedChat, claimAutomaticChat, retryAutomaticChat, parentScreen, teamMapScreen, talentScreen, markBotDeleted, isDeletedBotRoute, type BotScreen } from "./screen-navigation";
 import { Splash } from "./Splash";
 import { TeamMap } from "./teams/TeamMap";
 import { TeamSheet } from "./teams/TeamSheet";
+import type { ProviderLabelEntry } from "./model-label";
+import { botFromDraft, defaultsFromDraft, joinTeam } from "./new-bot-draft";
 import { TeamFileDialog } from "./teams/TeamFileDialog";
 import { TeamTabsRow, TeamTabSwitcher } from "./teams/TeamTabs";
 import { ResizeHandle, SlideOver } from "./ui/Columns";
@@ -50,7 +51,8 @@ import { beginDraftCreation } from "./chat/composer/draft-creation";
 import { copyOptimisticTo, enqueueOptimistic, optimisticChatKey, recordDraftStarted, removeOptimistic, useDraftStartedChatId } from "./chat/optimistic";
 import { setI18nHostScope, syncLanguagePreference, useI18n } from "./i18n";
 import { applyPendingChatTitles, mergeSidebarUi } from "./ui-state";
-import { DEFAULT_GROUP_LOOP_CAP, groupDeleteRoomRpc, type GroupRoomSummary } from "../shared/group-room";
+import { DEFAULT_GROUP_LOOP_CAP, groupDeleteRoomRpc, groupGetRpc, groupListRpc, type GroupRoomSummary } from "../shared/group-room";
+import { botRoomMemberships, precheckBotRooms, removeBotFromRooms } from "./group/bot-removal";
 import { GROUP_ROOMS_QUERY_KEY, groupRoomQueryKey, useGroupActions, useGroupRoomSnapshot, useGroupRooms } from "./group/data";
 import { StreamSidebar } from "./group/StreamSidebar";
 import { useGroupUnread } from "./group/unread";
@@ -124,6 +126,8 @@ function BotsSurfaceContent({ theme, layout, host, navigation, params, screen = 
     return () => { alive = false; };
   }, [deletionHostSignature, deviceStorage]);
   const deleteGroupRoom = useRpc(groupDeleteRoomRpc);
+  const listGroupRooms = useRpc(groupListRpc);
+  const getGroupRoom = useRpc(groupGetRpc);
   const [memoryReady, setMemoryReady] = useState(false);
   const [viewRestored, setViewRestored] = useState(false);
   const restoredMemory = useRef(false);
@@ -133,6 +137,7 @@ function BotsSurfaceContent({ theme, layout, host, navigation, params, screen = 
   const forkWithModel = useRpc(chatForkWithModelRpc);
   const [archiveUndo, setArchiveUndo] = useState<{ bot: Bot; host: BotHost; chatId: string; title: string } | null>(null);
   const [undoingArchive, setUndoingArchive] = useState(false);
+  const [botArchiveUndo, setBotArchiveUndo] = useState<{ botId: string; name: string } | null>(null);
 
   // v5 会话流模式与协作群状态（经典模式下全部惰性静默）
   const workspaceMode = settings.status === "ready" ? (settings.values.ui?.workspaceMode ?? "classic") : "classic";
@@ -143,7 +148,7 @@ function BotsSurfaceContent({ theme, layout, host, navigation, params, screen = 
       ? { roomId: params.returnGroupId, roomName: params.returnGroupName }
       : null;
   const [returnToGroup, setReturnToGroup] = useState<{ roomId: string; roomName: string } | null>(initialReturnToGroup);
-  const [talentOpen, setTalentOpen] = useState(false);
+  const [talentOpen, setTalentOpen] = useState(() => params.view === "talent");
   const [creatingGroup, setCreatingGroup] = useState(false);
   const [pickingDirectBot, setPickingDirectBot] = useState(false);
   const [promoting, setPromoting] = useState<{ bot: Bot; chatId: string | null; title: string } | null>(null);
@@ -157,6 +162,11 @@ function BotsSurfaceContent({ theme, layout, host, navigation, params, screen = 
     const timer = setTimeout(() => setArchiveUndo(null), 5000);
     return () => clearTimeout(timer);
   }, [archiveUndo]);
+  useEffect(() => {
+    if (!botArchiveUndo) return;
+    const timer = setTimeout(() => setBotArchiveUndo(null), 6000);
+    return () => clearTimeout(timer);
+  }, [botArchiveUndo]);
 
   const routed = layout.compact && !!openScreen;
   const initialSelection = (): Selection | null => params.botId ? { botId: params.botId, chatId: params.chatId || startedChat(host.id, params.draftId), ...(params.prompt ? { prompt: params.prompt, title: params.chatTitle } : {}) } : null;
@@ -184,7 +194,7 @@ function BotsSurfaceContent({ theme, layout, host, navigation, params, screen = 
     setPanel(initialPanel());
     setReturnToGroup(initialReturnToGroup());
     setActiveGroupRoomId(null);
-    setTalentOpen(false);
+    setTalentOpen(params.view === "talent");
     setTeamMap(screen === "bot-teams");
     setLibraryView(screen === "bot-library" || screen === "bot-library-item" ? { target: libraryTarget(params) } : null);
   }, [routeKey]);
@@ -413,6 +423,16 @@ function BotsSurfaceContent({ theme, layout, host, navigation, params, screen = 
     setLastActiveView(host.id, teamMap ? { kind: "teamMap" } : talentOpen ? { kind: "talent" } : activeGroupRoomId ? { kind: "group", roomId: activeGroupRoomId } : selection ? { kind: "direct", botId: selection.botId, chatId: selection.chatId } : null);
   }, [memoryReady, viewRestored, host.id, activeGroupRoomId, selection, talentOpen, teamMap, settings.status]);
 
+  // 选中的 Bot 已不存在（返回栈里的旧路由、其他端删除）：清掉选中态，新模式落到人才库列表。
+  const missingSelectedBot = settings.status === "ready" && !!selection && !settings.values.bots.some((bot) => bot.id === selection.botId);
+  useEffect(() => {
+    if (!missingSelectedBot) return;
+    setSelection(null);
+    setPanel({ open: false, section: null });
+    setReturnToGroup(null);
+    if (isStreamMode) setTalentOpen(true);
+  }, [missingSelectedBot]);
+
   useEffect(() => {
     if (!activeGroupRoomId || !isGroupListSettled(groupRoomsQuery)) return;
     if (!groupRoomsQuery.data?.some((room) => room.id === activeGroupRoomId)) {
@@ -517,7 +537,7 @@ function BotsSurfaceContent({ theme, layout, host, navigation, params, screen = 
     setTeamMap(false);
     if (openScreen) {
       void flush();
-      openScreen(chatScreen(next, bot?.name || "Chat", layout.compact ? undefined : nextPanel, nextReturnToGroup));
+      openScreen(chatScreen(next, bot?.name ?? "", layout.compact ? undefined : nextPanel, nextReturnToGroup));
       return;
     }
     setSelection(next);
@@ -599,7 +619,7 @@ function BotsSurfaceContent({ theme, layout, host, navigation, params, screen = 
 
   const continueGroupIn1v1 = async (roomId: string, targetBotId: string) => {
     const targetBot = allBots.find((b) => b.id === targetBotId);
-    if (!targetBot) return;
+    if (!targetBot) return void toast.show(t("group.botDeletedToast"));
     const botHost = resolveHost(targetBot.hostId);
     const key = composerDraftKey(botHost.key, targetBot.id, null);
     const loading = loadConversationContext(draftStore, key, activeGroupQuery.data?.room.name ?? "", async () => {
@@ -613,7 +633,7 @@ function BotsSurfaceContent({ theme, layout, host, navigation, params, screen = 
   const openPanel = (bot: Bot, section: SectionId | null) => {
     if (routed) {
       void flush();
-      openScreen!({ screenId: section ? "bot-section" : "bot-settings", params: { botId: bot.id, section: section ?? "", title: section ? botSectionTitle(section)! : `${bot.name} settings` } });
+      openScreen!({ screenId: section ? "bot-section" : "bot-settings", params: { botId: bot.id, botName: bot.name, section: section ?? "", ...(section ? { title: botSectionTitle(section)! } : {}) } });
       return;
     }
     if (selection?.botId !== bot.id) select({ botId: bot.id, chatId: null }, { open: true, section });
@@ -621,8 +641,12 @@ function BotsSurfaceContent({ theme, layout, host, navigation, params, screen = 
   };
 
   /** Saves a new bot and opens it with its settings. */
-  const addBot = async (bot: Bot, section: SectionId = "identity") => {
-    const saved = await commit((values) => ({ ...values, bots: [...values.bots, bot] }));
+  const addBot = async (bot: Bot, section: SectionId = "identity", alsoWrite?: (values: BotSettingsValues) => BotSettingsValues) => {
+    // alsoWrite：同一次保存里顺带写入的其它设置（新建弹窗的默认值、团队归属）。
+    const saved = await commit((values) => {
+      const next = { ...values, bots: [...values.bots, bot] };
+      return alsoWrite ? alsoWrite(next) : next;
+    });
     if (saved) {
       if (routed) openPanel(bot, section);
       else {
@@ -630,6 +654,7 @@ function BotsSurfaceContent({ theme, layout, host, navigation, params, screen = 
         setPanel({ open: true, section });
       }
     }
+    return saved;
   };
 
   const defaultProvider = () => {
@@ -662,8 +687,29 @@ function BotsSurfaceContent({ theme, layout, host, navigation, params, screen = 
       bookmarks: values.bookmarks?.filter((entry) => entry.botId !== bot.id),
       groups: withoutBot(values.groups ?? [], bot.id, new Date().toISOString()),
     }));
-    if (!ok) return;
-    if (selection?.botId === bot.id) setSelection(null);
+    if (!ok) return false;
+    markBotDeleted(bot.id);
+    // 读最新选中态（菜单/确认框期间可能已切换）。新模式下不论从哪个入口删除都回到人才库列表；
+    // 经典模式只在删除当前 Bot 时清掉选中态与设置面板。
+    const wasSelected = back.current.selection?.botId === bot.id;
+    if (isStreamMode || wasSelected) {
+      setSelection(null);
+      setPanel({ open: false, section: null });
+      setReturnToGroup(null);
+    }
+    if (isStreamMode) {
+      setActiveGroupRoomId(null);
+      setTeamMap(false);
+      setLibraryView(null);
+      setTalentOpen(true);
+      setLastActiveView(host.id, { kind: "talent" });
+    } else if (wasSelected) {
+      setLastActiveView(host.id, null);
+    }
+    // 当前路由仍指向该 Bot（聊天/设置页）或不在列表页时，换到列表路由，标题与路由参数不再带被删的 Bot。
+    if (openScreen && (params.botId === bot.id || (isStreamMode && screen !== "bots"))) {
+      openScreen(talentScreen(isStreamMode));
+    }
     updateUi((current) => {
       const { [bot.id]: _order, ...chatOrder } = current.chatOrder;
       return {
@@ -673,6 +719,7 @@ function BotsSurfaceContent({ theme, layout, host, navigation, params, screen = 
         chatOrder,
       };
     });
+    return true;
   };
 
   /**
@@ -701,6 +748,108 @@ function BotsSurfaceContent({ theme, layout, host, navigation, params, screen = 
         const order = swap(values.bots.map((entry) => entry.id));
         return { ...values, bots: order.map((id) => values.bots.find((entry) => entry.id === id)!) };
       });
+  };
+
+  /**
+   * 删除 Bot 的唯一入口：侧栏/会话顶栏/人才库菜单与设置面板共用。
+   * 所在未归档协作群需整体预检（任一群仍在执行任务则全部不动），确认后逐群移出，全部成功才删除 Bot。
+   */
+  const confirmRemoveBot = async (bot: Bot) => {
+    const getSnapshot = async (roomId: string) => (await getGroupRoom({ roomId })).snapshot;
+    const loadRooms = async () => botRoomMemberships((await listGroupRooms({ includeArchived: false })).rooms, bot.id).rooms;
+    const busyMessage = (roomName: string) => bi("{name} is working in “{room}”. Stop it before deleting.", "{name} 正在「{room}」中执行任务，请先停止后再删除", { name: bot.name, room: roomName });
+    /** 确认文案：只剩它一个成员的群如实说明删除后没有成员，不计入「其他成员接任主控」。 */
+    const describe = (rooms: readonly GroupRoomSummary[]) => {
+      const base = bi('Delete "{name}"?\n\nIts chats stay on the host and remain in Paseo\'s history.', "确定删除「{name}」？\n\n其历史会话会保留在宿主机与 Paseo 历史记录中。", { name: bot.name });
+      if (!rooms.length) return base;
+      const shared = rooms.filter((room) => room.memberBotIds.some((id) => id !== bot.id));
+      const solo = rooms.filter((room) => !shared.includes(room));
+      const primary = shared.filter((room) => room.primaryBotId === bot.id).length;
+      const groupNote = primary > 0
+        ? bi(
+            "\n\nIt is in {count} group(s) (primary in {primary}). Deleting removes it from these groups; where it is primary, another member takes over.",
+            "\n\n它目前在 {count} 个协作群中（其中 {primary} 个群的主控），删除后会自动移出这些群；如果它是主控，会由群内其他成员接任主控。",
+            { count: rooms.length, primary },
+          )
+        : bi("\n\nIt is in {count} group(s). Deleting removes it from these groups.", "\n\n它目前在 {count} 个协作群中，删除后会自动移出这些群。", { count: rooms.length });
+      const soloNote = solo.map((room) => bi("“{room}” has no other members; after deleting, the group will have no members.", "「{room}」只剩它一个成员，删除后该群将没有成员。", { room: room.name })).join(bi(" ", ""));
+      return base + groupNote + (soloNote ? `\n\n${soloNote}` : "");
+    };
+    let rooms: GroupRoomSummary[];
+    try {
+      rooms = await loadRooms();
+      const precheck = rooms.length ? await precheckBotRooms({ botId: bot.id, rooms, getSnapshot }) : null;
+      if (precheck?.busyRoomName) return void toast.error(busyMessage(precheck.busyRoomName));
+    } catch (error) {
+      return void toast.error(errorText(error));
+    }
+    // 确认后重新拉取群列表；涉及的群（含主控/仅剩一人）有变化时用新文案再确认，最多 3 轮。
+    let message = describe(rooms);
+    for (let round = 0; ; round++) {
+      const confirmed = await confirmDialog({
+        title: bi("Delete bot?", "删除 Bot？"),
+        message,
+        confirmLabel: t("common.delete"),
+        cancelLabel: t("common.cancel"),
+        destructive: true,
+      });
+      if (!confirmed) return;
+      try {
+        rooms = await loadRooms();
+      } catch (error) {
+        return void toast.error(errorText(error));
+      }
+      const next = describe(rooms);
+      if (next === message) break;
+      if (round >= 2) return void toast.error(bi("Its groups keep changing. Try deleting again later.", "它所在的协作群仍在变化，请稍后重试删除"));
+      message = next;
+    }
+    let removedCount = 0;
+    if (rooms.length) {
+      let result: Awaited<ReturnType<typeof removeBotFromRooms>>;
+      try {
+        result = await removeBotFromRooms({ botId: bot.id, rooms, getSnapshot, removeMember: groupActions.removeMember });
+      } catch (error) {
+        return void toast.error(errorText(error));
+      }
+      if (result.kind === "busy") return void toast.error(busyMessage(result.roomName));
+      if (result.kind === "failed") {
+        const removed = result.removedRoomNames.map((name) => `「${name}」`).join("、");
+        return void toast.error(
+          bi(
+            "Couldn't remove {name} from “{room}”: {error}. The bot was not deleted.{done}",
+            "从「{room}」移出 {name} 失败：{error}。Bot 未删除。{done}",
+            {
+              name: bot.name,
+              room: result.roomName,
+              error: errorText(result.error),
+              done: removed ? bi(" Already removed from {rooms}.", "已从{rooms}移出。", { rooms: removed }) : "",
+            },
+          ),
+        );
+      }
+      removedCount = result.removedRoomIds.length;
+    }
+    const deleted = await remove(bot);
+    if (!deleted && removedCount > 0) {
+      // 群已全部移出、Bot 本身没删掉：如实说明，引导重试（此时已不在任何群，重试只会删 Bot）。
+      const transferred = rooms.some((room) => room.primaryBotId === bot.id && room.memberBotIds.some((id) => id !== bot.id));
+      toast.error(
+        transferred
+          ? bi("Removed from {count} group(s) (primary handed over), but saving failed while deleting the bot. Try deleting again.", "已从 {count} 个群移出（主控已转交），但删除 Bot 时保存失败，请重试删除", { count: removedCount })
+          : bi("Removed from {count} group(s), but saving failed while deleting the bot. Try deleting again.", "已从 {count} 个群移出，但删除 Bot 时保存失败，请重试删除", { count: removedCount }),
+      );
+    }
+  };
+
+  /** 归档不弹确认：任何入口归档后都给 6 秒「撤销」；取消归档直接生效。 */
+  const toggleBotArchived = (bot: Bot) => {
+    const archiving = !bot.archived;
+    void updateBot(bot.id, { archived: archiving }).then((saved) => {
+      if (!saved) return;
+      if (archiving) setBotArchiveUndo({ botId: bot.id, name: bot.name });
+      else setBotArchiveUndo((current) => (current?.botId === bot.id ? null : current));
+    });
   };
 
   const copy = (text: string, done: string) =>
@@ -733,17 +882,8 @@ function BotsSurfaceContent({ theme, layout, host, navigation, params, screen = 
           void flush()
             .then(() => commit((values) => ({ ...values, presets: [...(values.presets ?? []), presetFromBot(values.bots.find((entry) => entry.id === bot.id) ?? bot)] })))
             .then((saved) => saved && toast.show(bi("Saved {name} as a preset. It's under New bot.", "已将 {name} 保存为预设，可在「新建 Bot」中使用。", { name: bot.name }), { variant: "success" })),
-        onToggleArchive: () => void updateBot(bot.id, { archived: !bot.archived }),
-        onDelete: async () => {
-          const confirmed = await confirmDialog({
-            title: bi("Delete bot?", "删除 Bot？"),
-            message: bi('Delete "{name}"?\n\nIts chats stay on the host and remain in Paseo\'s history.', "确定删除「{name}」？\n\n其历史会话会保留在宿主机与 Paseo 历史记录中。", { name: bot.name }),
-            confirmLabel: t("common.delete"),
-            cancelLabel: t("common.cancel"),
-            destructive: true,
-          });
-          if (confirmed) await remove(bot);
-        },
+        onToggleArchive: () => toggleBotArchived(bot),
+        onDelete: () => confirmRemoveBot(bot),
       }),
     });
   };
@@ -1160,6 +1300,31 @@ function BotsSurfaceContent({ theme, layout, host, navigation, params, screen = 
 
   const groupLoopCap = persistedUi.groupLoopCap ?? DEFAULT_GROUP_LOOP_CAP;
 
+  const talentDirectory = () => (
+    <TalentDirectoryView
+      colors={colors}
+      providers={localProviders.data as readonly ProviderLabelEntry[] | undefined}
+      bots={allBots}
+      groups={groups}
+      selectedBotId={selection?.botId ?? null}
+      compact={layout.compact}
+      touch={isTouchLayout(layout, hasTouchScreen())}
+      bottomInset={bottomInset}
+      onBack={layout.compact ? () => setTalentOpen(false) : undefined}
+      onNewBot={() => setCreating(true)}
+      onNewTeam={() => setEditingTeam("new")}
+      onEditTeam={setEditingTeam}
+      onOpenTeamMap={() => (routed ? openScreen!(teamMapScreen()) : setTeamMap(true))}
+      onSelectBot={(bot) => {
+        if (routed) return openPanel(bot, "overview");
+        setSelection({ botId: bot.id, chatId: null });
+        setPanel({ open: true, section: "overview" });
+      }}
+      onStartDirectChat={(bot) => select({ botId: bot.id, chatId: null }, { open: false, section: null }, { forceEmbedded: true })}
+      onBotMenu={(bot, anchor) => openBotMenu(bot, anchor, "kebab")}
+    />
+  );
+
   const pane = teamMap ? (
     <TeamMap
       colors={colors}
@@ -1180,25 +1345,7 @@ function BotsSurfaceContent({ theme, layout, host, navigation, params, screen = 
       }}
     />
   ) : isStreamMode && talentOpen ? (
-    <TalentDirectoryView
-      colors={colors}
-      bots={allBots}
-      groups={groups}
-      selectedBotId={selection?.botId ?? null}
-      compact={layout.compact}
-      bottomInset={bottomInset}
-      onBack={layout.compact ? () => setTalentOpen(false) : undefined}
-      onNewBot={() => setCreating(true)}
-      onNewTeam={() => setEditingTeam("new")}
-      onEditTeam={setEditingTeam}
-      onOpenTeamMap={() => (routed ? openScreen!(teamMapScreen()) : setTeamMap(true))}
-      onSelectBot={(bot) => {
-        if (routed) return openPanel(bot, "overview");
-        setSelection({ botId: bot.id, chatId: null });
-        setPanel({ open: true, section: "overview" });
-      }}
-      onStartDirectChat={(bot) => select({ botId: bot.id, chatId: null }, { open: false, section: null }, { forceEmbedded: true })}
-    />
+    talentDirectory()
   ) : isStreamMode && activeGroupRoomId ? (
     <GroupChatPane
       key={JSON.stringify([host.id, activeGroupRoomId])}
@@ -1277,9 +1424,12 @@ function BotsSurfaceContent({ theme, layout, host, navigation, params, screen = 
       }}
       onOpenNativeAgentSession={(botId, agentId) => {
         const bot = allBots.find((entry) => entry.id === botId);
-        if (!bot || !openChatInPaseo(bot, agentId)) toast.error(t("common.hostNotConnected"));
+        if (!bot) return void toast.show(t("group.botDeletedToast"));
+        if (!openChatInPaseo(bot, agentId)) toast.error(t("common.hostNotConnected"));
       }}
       onOpenAgentSession={(botId, agentId) => {
+        // 已删除 Bot 的委派胶囊/执行记录：给出提示，不静默无反应。
+        if (!allBots.some((entry) => entry.id === botId)) return void toast.show(t("group.botDeletedToast"));
         const roomName =
           activeGroupQuery.data?.room.name ??
           groupRoomsQuery.data?.find((r) => r.id === activeGroupRoomId)?.name ??
@@ -1293,6 +1443,9 @@ function BotsSurfaceContent({ theme, layout, host, navigation, params, screen = 
     />
   ) : selectedBot && selection ? (
     selectedChat()
+    ) : isStreamMode && selection ? (
+      // 选中的 Bot 已被删除（旧路由/返回栈）：直接显示人才库，不闪 Splash；状态由 missingSelectedBot 收敛。
+      talentDirectory()
     ) : (
       <Splash colors={colors} />
     );
@@ -1320,6 +1473,8 @@ function BotsSurfaceContent({ theme, layout, host, navigation, params, screen = 
           setPanelVersion((version) => version + 1);
           toast.show(t("chat.restored"), { variant: "success" });
         }}
+        onToggleArchive={() => toggleBotArchived(selectedBot)}
+        onDelete={() => confirmRemoveBot(selectedBot)}
         onSetup={() => select({ botId: selectedBot.id, chatId: null, prompt: SETUP_PROMPT, title: bi("Setup", "初始化设置") })}
         onOpenChat={(chatId) => {
           select({ botId: selectedBot.id, chatId });
@@ -1385,7 +1540,7 @@ function BotsSurfaceContent({ theme, layout, host, navigation, params, screen = 
     >
       {routed ? (
         <View ref={paneRef} collapsable={false} style={{ flex: 1, minHeight: 0, overflow: "hidden" }}>
-          {screen !== "bots" ? <MobileNavigation colors={colors} screen={screen} params={params} openScreen={openScreen!} /> : null}
+          {screen !== "bots" && !isDeletedBotRoute(params) && !missingSelectedBot ? <MobileNavigation colors={colors} screen={screen} params={params} openScreen={openScreen!} /> : null}
           {libraryScreen ?? settingsPanel ?? (selection || teamMap || (isStreamMode && (activeGroupRoomId || talentOpen)) ? pane : (
             <>
               {tabProps ? <TeamTabSwitcher {...tabProps} /> : null}
@@ -1460,16 +1615,22 @@ function BotsSurfaceContent({ theme, layout, host, navigation, params, screen = 
           presets={settings.status === "ready" ? (settings.values.presets ?? []) : []}
           defaults={settings.values.defaults ?? DEFAULT_BOT_DEFAULTS}
           localHost={localHost}
-          onDefaultsChange={(patch) => { void commit((values) => ({ ...values, defaults: { ...(values.defaults ?? DEFAULT_BOT_DEFAULTS), ...patch } })); }}
+          library={library}
+          groups={groups}
+          bots={allBots}
           onDeletePreset={async (preset) => {
             if (await confirmDialog({ title: t("dialog.deletePreset.title"), message: t("dialog.deletePreset.message", { name: preset.name }), confirmLabel: t("common.delete"), destructive: true })) {
               await commit((values) => ({ ...values, presets: (values.presets ?? []).filter((entry) => entry.id !== preset.id) }));
             }
           }}
-          onCreate={(start, defaults) => {
-            setCreating(false);
-            const bot = start?.preset ? botFromPreset(defaultProvider(), start.preset) : newBot(defaultProvider(), start?.template);
-            void addBot(applyDefaults(bot, defaults, defaultProvider()), start ? "overview" : "identity");
+          onCreate={async (draft) => {
+            const bot = botFromDraft(draft, defaultProvider());
+            const now = new Date().toISOString();
+            // 身份、模型、能力、团队归属与「下次沿用」的默认值一次写入；创建后照旧打开新 Bot。
+            // 保存成功才关弹窗：失败时弹窗留着并显示错误，草稿不丢。
+            const saved = await addBot(bot, "overview", (values) => ({ ...values, defaults: defaultsFromDraft(draft), groups: draft.teamId ? joinTeam(values.groups ?? [], draft.teamId, bot.id, now) : values.groups }));
+            if (saved) setCreating(false);
+            return saved;
           }}
           onImport={async (json) => {
             const { bots, teams } = await importTeam({ json });
@@ -1588,7 +1749,7 @@ function BotsSurfaceContent({ theme, layout, host, navigation, params, screen = 
         />
       ) : null}
 
-      {archiveUndo ? (
+      {archiveUndo || botArchiveUndo ? (
         <View
           pointerEvents="box-none"
           style={{
@@ -1597,36 +1758,17 @@ function BotsSurfaceContent({ theme, layout, host, navigation, params, screen = 
             right: 16,
             bottom: 20 + bottomInset,
             alignItems: "center",
+            gap: 8,
             zIndex: 60,
           }}
         >
-          <View
-            style={{
-              flexDirection: "row",
-              alignItems: "center",
-              gap: 12,
-              paddingHorizontal: 14,
-              paddingVertical: 10,
-              borderRadius: 12,
-              borderWidth: 1,
-              borderColor: nativeTokens(colors).borderAccent,
-              backgroundColor: colors.surface1,
-              shadowColor: nativeTokens(colors).dark ? "rgba(0, 0, 0, 0.35)" : "rgba(0, 0, 0, 0.10)",
-              shadowOffset: { width: 0, height: 4 },
-              shadowRadius: 12,
-              elevation: 6,
-              maxWidth: 420,
-            }}
-          >
-            <Icon name="Archive" size={15} color={colors.foregroundMuted} />
-            <Text numberOfLines={1} style={{ color: colors.foreground, fontSize: ui(13), flexShrink: 1 }}>
-              {`${t("archive.toastArchived")} · ${archiveUndo.title}`}
-            </Text>
-            <Pressable
-              accessibilityRole="button"
-              accessibilityLabel={t("archive.undo")}
-              disabled={undoingArchive}
-              onPress={() => {
+          {archiveUndo ? (
+            <UndoToast
+              colors={colors}
+              text={`${t("archive.toastArchived")} · ${archiveUndo.title}`}
+              undoLabel={undoingArchive ? t("archive.restoring") : t("archive.undo")}
+              busy={undoingArchive}
+              onUndo={() => {
                 const pending = archiveUndo;
                 if (!pending || undoingArchive) return;
                 setUndoingArchive(true);
@@ -1639,27 +1781,23 @@ function BotsSurfaceContent({ theme, layout, host, navigation, params, screen = 
                   })
                   .finally(() => setUndoingArchive(false));
               }}
-              style={({ pressed }) => ({
-                paddingHorizontal: 10,
-                paddingVertical: 4,
-                borderRadius: 8,
-                backgroundColor: colors.accent,
-                opacity: undoingArchive ? 0.5 : pressed ? 0.85 : 1,
-              })}
-            >
-              <Text style={{ color: colors.accentForeground, fontSize: ui(12), fontWeight: "600" }}>
-                {undoingArchive ? t("archive.restoring") : t("archive.undo")}
-              </Text>
-            </Pressable>
-            <Pressable
-              accessibilityRole="button"
-              accessibilityLabel={t("common.close")}
-              onPress={() => setArchiveUndo(null)}
-              style={{ padding: 2 }}
-            >
-              <Icon name="X" size={14} color={colors.foregroundMuted} />
-            </Pressable>
-          </View>
+              onClose={() => setArchiveUndo(null)}
+            />
+          ) : null}
+          {botArchiveUndo ? (
+            <UndoToast
+              colors={colors}
+              text={t("talent.archivedToast", { name: botArchiveUndo.name })}
+              undoLabel={t("archive.undo")}
+              busy={false}
+              onUndo={() => {
+                const pending = botArchiveUndo;
+                setBotArchiveUndo(null);
+                void updateBot(pending.botId, { archived: false });
+              }}
+              onClose={() => setBotArchiveUndo(null)}
+            />
+          ) : null}
         </View>
       ) : null}
     </View>
@@ -1669,6 +1807,54 @@ function BotsSurfaceContent({ theme, layout, host, navigation, params, screen = 
 }
 
 /** Always available, including when a phone restores a detail page with no Back history. */
+/** 底部撤销条：会话归档与 Bot 归档共用（宿主 toast 不支持操作按钮）。 */
+function UndoToast({ colors, text, undoLabel, busy, onUndo, onClose }: { colors: Colors; text: string; undoLabel: string; busy: boolean; onUndo(): void; onClose(): void }) {
+  const { t } = useI18n();
+  return (
+    <View
+      style={{
+        flexDirection: "row",
+        alignItems: "center",
+        gap: 12,
+        paddingHorizontal: 14,
+        paddingVertical: 10,
+        borderRadius: 12,
+        borderWidth: 1,
+        borderColor: nativeTokens(colors).borderAccent,
+        backgroundColor: colors.surface1,
+        shadowColor: nativeTokens(colors).dark ? "rgba(0, 0, 0, 0.35)" : "rgba(0, 0, 0, 0.10)",
+        shadowOffset: { width: 0, height: 4 },
+        shadowRadius: 12,
+        elevation: 6,
+        maxWidth: 420,
+      }}
+    >
+      <Icon name="Archive" size={15} color={colors.foregroundMuted} />
+      <Text numberOfLines={1} style={{ color: colors.foreground, fontSize: ui(13), flexShrink: 1 }}>
+        {text}
+      </Text>
+      <Pressable
+        accessibilityRole="button"
+        accessibilityLabel={t("archive.undo")}
+        disabled={busy}
+        onPress={onUndo}
+        style={({ pressed }) => ({
+          paddingHorizontal: 10,
+          paddingVertical: 4,
+          borderRadius: 8,
+          backgroundColor: colors.accent,
+          opacity: busy ? 0.5 : pressed ? 0.85 : 1,
+        })}
+      >
+        <Text style={{ color: colors.accentForeground, fontSize: ui(12), fontWeight: "600" }}>{undoLabel}</Text>
+      </Pressable>
+      <Pressable accessibilityRole="button" accessibilityLabel={t("common.close")} onPress={onClose} style={{ padding: 2 }}>
+        <Icon name="X" size={14} color={colors.foregroundMuted} />
+      </Pressable>
+    </View>
+  );
+}
+
 function MobileNavigation({ colors, screen, params, openScreen }: {
   colors: Colors;
   screen: BotScreen;

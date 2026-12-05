@@ -282,7 +282,9 @@ it("R3: D2/D3 deleting a different chat before device ready must not replace an 
   if (neighbor) {
     await act(async () => neighbor.props.onContextMenu({ nativeEvent: { clientX: 40, clientY: 60 } }));
     const menu = page!.root.findByProps({ accessibilityRole: "menu" });
-    await act(async () => menu.props.onLayout({ nativeEvent: { layout: { height: 200 } } }));
+    // v6.5：弹层改为量列表内容高度（内层 View 的 onLayout），超出可视区时限高滚动。
+    const content = menu.findAll((n) => typeof n.type === "string" && typeof n.props.onLayout === "function")[0]!;
+    await act(async () => content.props.onLayout({ nativeEvent: { layout: { height: 200 } } }));
     const remove = buttons().find(n => n.props.accessibilityLabel === t("menu.deleteChat"));
     if (remove && !remove.props.disabled) {
       await act(async () => { remove.props.onPress(); await delay(0); });

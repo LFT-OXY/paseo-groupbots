@@ -184,13 +184,13 @@ export function DelegationBatch({ colors, entries, botsById, onOpenAgentSession 
     const label = thread.status === "permission" ? t("group.delegation.approve") : thread.status === "error" ? t("group.delegation.reason") : t(thread.status === "running" ? "group.thread.statusRunning" : thread.status === "canceled" ? "group.thread.statusCanceled" : "group.thread.statusFinished");
     const date = new Date(entry.createdAt ?? thread.createdAt);
     const clock = Number.isNaN(date.getTime()) ? "--:--" : `${String(date.getHours()).padStart(2, "0")}:${String(date.getMinutes()).padStart(2, "0")}`;
-    return <Pressable key={entry.key} accessibilityRole="button" accessibilityLabel={`${timed ? `${clock} · ` : ""}${bot?.name ?? thread.targetBotId} · ${thread.title} · ${label}`} disabled={!onOpenAgentSession}
+    return <Pressable key={entry.key} accessibilityRole="button" accessibilityLabel={`${timed ? `${clock} · ` : ""}${bot?.name ?? t("group.deletedBot")} · ${thread.title} · ${label}`} disabled={!onOpenAgentSession}
       onPress={() => { const jump = () => onOpenAgentSession?.(thread.targetBotId, thread.agentId); if (mounted) close(jump); else { close(); jump(); } }}
       style={({ pressed }) => ({ height: 36, width: "100%", minWidth: 0, paddingHorizontal: compact ? 8 : 12, flexDirection: "row", alignItems: "center", gap: compact ? 5 : 8, borderTopWidth: 1, borderTopColor: colors.border, backgroundColor: pressed ? colors.surface2 : attention ? withAlpha(color, tokens.dark ? 0.13 : 0.09) : "transparent" })}>
       {timed ? <Text style={{ width: compact ? 30 : 34, flexShrink: 0, fontSize: ui(10), color: colors.foregroundMuted }}>{clock}</Text> : null}
       {thread.status === "running" ? <ActivityIndicator size="small" animating={!reduced} color={color} style={{ width: 12, height: 12, transform: [{ scale: 0.6 }] }} /> : <Icon name={thread.status === "error" ? "CircleAlert" : thread.status === "permission" ? "ShieldCheck" : thread.status === "canceled" ? "CircleSlash" : "CircleCheck"} size={12} color={color} />}
       {bot ? <Avatar avatar={bot.avatar} size={18} dark={tokens.dark} /> : <Icon name="Bot" size={18} color={colors.foregroundMuted} />}
-      <Text numberOfLines={1} style={{ width: compact ? 54 : 92, flexShrink: 0, fontSize: ui(12), color: colors.foreground }}>{bot?.name ?? thread.targetBotId}</Text>
+      <Text numberOfLines={1} style={{ width: compact ? 54 : 92, flexShrink: 0, fontSize: ui(12), color: colors.foreground }}>{bot?.name ?? t("group.deletedBot")}</Text>
       <Text numberOfLines={1} style={{ flex: 1, minWidth: 0, fontSize: ui(12), color: colors.foregroundMuted }}>{thread.title}</Text>
       <Text numberOfLines={1} style={{ width: compact ? 48 : 64, textAlign: "right", flexShrink: 0, fontSize: ui(11), color }}>{label}</Text>
       {!compact ? <Icon name="ExternalLink" size={12} color={colors.foregroundMuted} /> : null}

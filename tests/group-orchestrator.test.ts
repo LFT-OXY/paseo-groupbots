@@ -988,6 +988,19 @@ describe("协作群服务端", () => {
     await expect(f.orchestrator.delegateThread(caller, { ...input, brief: "不同任务" })).rejects.toThrow("幂等键");
   });
 
+  it("v6.5 AC-D5：移出主控时主控转交给剩余首位成员并写系统消息；成员仍有运行中线程时拒绝且不改群", async () => {
+    const f = await fixture();
+    await f.orchestrator.removeMember({ roomId: f.roomId, botId: "lead" });
+    let s = (await f.store.get(f.roomId))!;
+    expect(s.room.members.map(m => m.botId)).toEqual(["dev", "qa"]);
+    expect(s.room.primaryBotId).toBe("dev");
+    expect(s.messages.at(-1)).toMatchObject({ kind: "system", text: "已移除 总管" });
+    await f.store.mutate(f.roomId, x => { x.threads.push({ id: "th-busy", roomId: f.roomId, targetBotId: "qa", agentId: "ag-busy", requesterBotId: "dev", requesterAgentId: null, parentThreadId: null, batchId: null, relayRound: 0, title: "忙", brief: "", artifactRefs: [], status: "running", summaryReply: "", error: null, stepCount: 0, steerGeneration: 0, sourceMessageId: null, createdAt: "", updatedAt: "", endedAt: null } as never); });
+    await expect(f.orchestrator.removeMember({ roomId: f.roomId, botId: "qa" })).rejects.toThrow("请先停止");
+    s = (await f.store.get(f.roomId))!;
+    expect(s.room.members.map(m => m.botId)).toEqual(["dev", "qa"]);
+  });
+
   it("不共享历史的新主控不接收入群前Thread的自动回流", async () => {
     const f = await fixture(); await f.orchestrator.removeMember({ roomId: f.roomId, botId: "qa" });
     await f.send("开始"); const lead = [...f.agents.values()][0]!;

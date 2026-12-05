@@ -1,0 +1,126 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="light">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>v6.5 新建 Bot / 团队弹窗 · 团队视图 · 3 套方向（探索草稿）</title>
+<style>
+  :root, [data-theme="light"] {
+    --surface-0: #ffffff; --surface-1: #f5f7fa; --surface-2: #eceff4;
+    --border: rgba(17, 24, 39, 0.09); --fg: #111827; --fg-2: #4b5565; --fg-muted: #6b7487;
+    --accent: #2563eb; --accent-fg: #fff; --stage: #e9edf3;
+  }
+  [data-theme="dark"] {
+    --surface-0: #11141c; --surface-1: #0b0d14; --surface-2: #1a1e28;
+    --border: rgba(238, 240, 245, 0.08); --fg: #eef0f5; --fg-2: #a3a9b8; --fg-muted: #7a8296;
+    --accent: #5caaf6; --accent-fg: #0b1220; --stage: #07080d;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; }
+  body {
+    display: flex; flex-direction: column;
+    font: 14px/1.5 -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+    background: var(--surface-1); color: var(--fg); -webkit-font-smoothing: antialiased;
+  }
+  header { flex: none; display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px; padding: 12px 20px; background: var(--surface-0); border-bottom: 1px solid var(--border); }
+  .title { margin-right: auto; min-width: 0; }
+  .title h1 { margin: 0; font-size: 14px; font-weight: 500; }
+  .title p { margin: 0; font-size: 12px; color: var(--fg-muted); }
+  .ctl { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+  .seg { display: inline-flex; padding: 2px; gap: 2px; border-radius: 8px; background: var(--surface-2); border: 1px solid var(--border); }
+  .seg button { height: 28px; padding: 0 10px; border: 0; border-radius: 6px; background: none; color: var(--fg-muted); font: inherit; font-size: 12px; cursor: pointer; white-space: nowrap; transition: background-color 140ms cubic-bezier(0.22,1,0.36,1), color 140ms cubic-bezier(0.22,1,0.36,1); }
+  .seg button:hover { color: var(--fg); }
+  .seg button[aria-pressed="true"] { background: var(--surface-0); color: var(--fg); box-shadow: 0 0 0 1px var(--border), 0 1px 2px rgba(0,0,0,.05); }
+  .seg[hidden] { display: none; }
+  .lbl { font-size: 12px; color: var(--fg-muted); }
+  .note { flex: none; display: flex; flex-wrap: wrap; gap: 4px 16px; align-items: baseline; padding: 8px 20px; font-size: 12px; color: var(--fg-2); border-bottom: 1px solid var(--border); background: var(--surface-0); }
+  .note b { font-weight: 500; color: var(--fg); }
+  .note a { color: var(--accent); text-decoration: none; margin-left: auto; }
+  .note a:hover { text-decoration: underline; }
+  main { flex: 1; min-height: 0; display: flex; justify-content: center; padding: 20px; background: var(--stage); overflow: auto; }
+  .frame { flex: none; width: 1280px; max-width: 100%; height: 100%; min-height: 640px; border: 1px solid var(--border); border-radius: 12px; overflow: hidden; background: var(--surface-0); box-shadow: 0 8px 24px rgba(0,0,0,.06); }
+  .frame.narrow { width: 390px; height: 844px; border-radius: 28px; }
+  iframe { display: block; width: 100%; height: 100%; border: 0; }
+  :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  @media (max-width: 700px) { header, .note { padding: 10px 12px; } main { padding: 0; } .frame, .frame.narrow { width: 100%; height: 100%; border-radius: 0; border: 0; } }
+</style>
+</head>
+<body>
+<header>
+  <div class="title">
+    <h1>v6.5 新建 Bot / 团队弹窗 · 团队视图</h1>
+    <p>3 套视觉方向（探索草稿，不是已上线界面）</p>
+  </div>
+  <div class="ctl">
+    <span class="seg" data-k="opt" role="group" aria-label="方向">
+      <button data-v="a">A 云层</button><button data-v="b">B 轨道</button><button data-v="c">C 名牌</button>
+    </span>
+    <span class="seg" data-k="screen" role="group" aria-label="界面">
+      <button data-v="bot">新建 Bot</button><button data-v="team">团队弹窗</button><button data-v="map">团队视图</button>
+    </span>
+    <span class="seg" data-k="state" data-for="bot" role="group" aria-label="新建 Bot 状态">
+      <button data-v="custom">自定义</button><button data-v="template">选模板</button><button data-v="caps">能力多选</button>
+    </span>
+    <span class="seg" data-k="state" data-for="team" role="group" aria-label="团队弹窗状态">
+      <button data-v="new">新建</button><button data-v="edit">编辑</button>
+    </span>
+    <span class="seg" data-k="motion" data-for="map" role="group" aria-label="动效">
+      <button data-v="on">动效开</button><button data-v="off">减少动效</button>
+    </span>
+    <span class="seg" data-k="theme" role="group" aria-label="主题">
+      <button data-v="light">浅色</button><button data-v="dark">深色</button>
+    </span>
+    <span class="seg" data-k="width" role="group" aria-label="宽度">
+      <button data-v="desktop">桌面</button><button data-v="phone">手机 390</button>
+    </span>
+    <span class="seg" data-k="step" data-for="bot-phone" role="group" aria-label="手机步骤">
+      <button data-v="1">第 1 步</button><button data-v="2">第 2 步</button>
+    </span>
+  </div>
+</header>
+<div class="note"><span id="desc"></span><a id="open" target="_blank" rel="noopener">新窗口打开</a></div>
+<main><div class="frame" id="frame"><iframe id="ifr" title="方向预览"></iframe></div></main>
+<script>
+  const DESC = {
+    a: "<b>A 云层</b>：贴近 Paseo 原生，表面分层 + 钴蓝强调；团队视图是自上而下的组织结构图",
+    b: "<b>B 轨道</b>：冷墨色 + 电光青，便当格配置与芯片多选；团队视图是负责人居中的轨道式布局",
+    c: "<b>C 名牌</b>：冷白 + 墨黑描边 + 柠檬黄高亮，名牌卡片与贴纸多选；团队视图像牌组一样发牌展开",
+  };
+  const q = new URLSearchParams(location.search);
+  const S = {
+    opt: q.get("opt") || "a", screen: q.get("screen") || "bot", state: q.get("state") || "",
+    theme: q.get("theme") || "light", width: q.get("width") || "desktop", step: q.get("step") || "1", motion: q.get("motion") || "on",
+  };
+  const defState = { bot: "template", team: "edit", map: "" };
+  function render() {
+    if (S.screen === "bot" && !["custom", "template", "caps"].includes(S.state)) S.state = defState.bot;
+    if (S.screen === "team" && !["new", "edit"].includes(S.state)) S.state = defState.team;
+    document.documentElement.dataset.theme = S.theme;
+    document.querySelectorAll(".seg").forEach((seg) => {
+      const f = seg.dataset.for;
+      seg.hidden = f ? !(f === S.screen || (f === "bot-phone" && S.screen === "bot" && S.width === "phone")) : false;
+      seg.querySelectorAll("button").forEach((b) => b.setAttribute("aria-pressed", String(S[seg.dataset.k] === b.dataset.v)));
+    });
+    const p = new URLSearchParams({ screen: S.screen, theme: S.theme });
+    if (S.screen !== "map") p.set("state", S.state);
+    if (S.screen === "bot" && S.width === "phone") p.set("step", S.step);
+    if (S.screen === "map") p.set("motion", S.motion);
+    const src = `option-${S.opt}.html?embed=1&${p}`;
+    const ifr = document.getElementById("ifr");
+    if (ifr.getAttribute("src") !== src) ifr.setAttribute("src", src);
+    document.getElementById("open").href = `option-${S.opt}.html?${p}`;
+    document.getElementById("frame").classList.toggle("narrow", S.width === "phone");
+    document.getElementById("desc").innerHTML = DESC[S.opt];
+    const u = new URLSearchParams(S); if (S.screen === "map") u.delete("state");
+    history.replaceState(null, "", "?" + u);
+  }
+  document.querySelectorAll(".seg").forEach((seg) => seg.addEventListener("click", (e) => {
+    const b = e.target.closest("button"); if (!b) return;
+    S[seg.dataset.k] = b.dataset.v;
+    if (seg.dataset.k === "screen") S.state = defState[b.dataset.v];
+    render();
+  }));
+  render();
+</script>
+</body>
+</html>

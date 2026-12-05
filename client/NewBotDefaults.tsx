@@ -1,43 +1,86 @@
-import { SettingsCard, SettingsSection, SettingsSelect } from "@getpaseo/plugin/client/ui";
-import type { ReactNode } from "react";
+import type { PluginTheme } from "@getpaseo/plugin";
+import { Text } from "react-native";
 import type { BotDefaults } from "../shared/bot";
 import { useBotHost, useProviders } from "./data";
 import { useI18n } from "./i18n";
+import { ui } from "./typography";
+import { Card, Dropdown, FieldRow, Segmented, SectionHeader } from "./ui/sheet-controls";
 
-export function NewBotDefaults({ localHost, defaults, onChange, trailing }: { localHost: { id: string; label: string }; defaults: BotDefaults; onChange(patch: Partial<BotDefaults>): void; trailing?: ReactNode }) {
-  const { bi } = useI18n();
+type Colors = PluginTheme["colors"];
+export type ModelValue = Pick<BotDefaults, "provider" | "model" | "modeId" | "thinkingOptionId">;
+
+/**
+ * 新建 Bot 弹窗右栏常驻的「模型」分区：服务商、模型、思考强度（所选模型支持时才显示）、权限模式。
+ * 默认值来自上次创建时的设置（BotDefaults），由调用方在创建时写回。
+ */
+export function NewBotModelSection({ colors, localHost, value, onChange, narrow, meta }: { colors: Colors; localHost: { id: string; label: string }; value: ModelValue; onChange(patch: Partial<ModelValue>): void; narrow?: boolean; meta?: string }) {
+  const { t } = useI18n();
   const providers = useProviders(useBotHost(null, localHost));
-  const provider = providers.data?.find((entry) => entry.provider === defaults.provider);
+  const entries = providers.data ?? [];
+  const provider = entries.find((entry) => entry.provider === value.provider);
   const models = (provider?.models ?? []).filter((model) => model.isSelectable !== false);
-  const thinking = (models.find((model) => model.id === defaults.model) ?? models.find((model) => model.isDefault))?.thinkingOptions ?? [];
+  const thinking = (models.find((model) => model.id === value.model) ?? models.find((model) => model.isDefault))?.thinkingOptions ?? [];
+  const notReady = entries.filter((entry) => entry.status !== "ready");
   return (
-    <SettingsSection title={bi("Defaults for new bots", "新建 Bot 默认配置")} trailing={trailing} info={bi("The agent a new bot starts with, whether it starts blank, from a role or from a preset. Change it per bot under Model and Permissions.", "新建空白 Bot、从模板或预设创建时使用的默认代理配置。创建后可在单个 Bot 的「模型」与「安全与权限」中修改。")}>
-      <SettingsCard>
-        <SettingsSelect
-          label={bi("Provider", "服务商")}
-          hint={defaults.provider ? undefined : bi("Claude when it's ready, otherwise the first ready provider", "优先使用就绪的 Claude，否则使用首个就绪服务商")}
-          value={defaults.provider}
-          options={[{ label: bi("Automatic", "自动"), value: "" }, ...(providers.data ?? []).map((entry) => ({ label: (entry.label ?? entry.provider) + (entry.status === "ready" ? "" : ` (${entry.status})`), value: entry.provider }))]}
-          onValueChange={(value) => onChange({ provider: value, model: null, modeId: null, thinkingOptionId: null })}
-        />
+    <>
+      <SectionHeader colors={colors} title={t("newBot.section.model")} meta={meta} />
+      <Card colors={colors} testID="new-bot-model">
+        <FieldRow colors={colors} label={t("newBot.provider")} narrow={narrow} first>
+          <Segmented
+            colors={colors}
+            label={t("newBot.provider")}
+            value={value.provider}
+            options={[
+              { value: "", label: t("newBot.providerAuto") },
+              ...entries.map((entry) => ({ value: entry.provider, label: entry.label ?? entry.provider, disabled: entry.status !== "ready", note: entry.status === "ready" ? undefined : t("newBot.providerUnavailable") })),
+            ]}
+            onChange={(next) => onChange({ provider: next, model: null, modeId: null, thinkingOptionId: null })}
+          />
+          {!value.provider ? <Hint colors={colors} text={t("newBot.providerAutoHint")} /> : null}
+          {notReady.length ? <Hint colors={colors} text={t("newBot.providerUnavailableHint", { names: notReady.map((entry) => entry.label ?? entry.provider).join(t("newBot.listSeparator")) })} /> : null}
+        </FieldRow>
         {provider ? (
           <>
-            <SettingsSelect label={bi("Model", "模型")} value={defaults.model ?? ""} options={[{ label: bi("Default", "默认"), value: "" }, ...models.map((entry) => ({ label: entry.label, value: entry.id }))]} onValueChange={(value) => onChange({ model: value || null, thinkingOptionId: null })} />
-            <SettingsSelect label={bi("Mode", "权限模式")} value={defaults.modeId ?? ""} options={[{ label: bi("Default", "默认"), value: "" }, ...(provider.modes ?? []).map((mode) => ({ label: mode.label, value: mode.id }))]} onValueChange={(value) => onChange({ modeId: value || null })} />
-            {thinking.length ? <SettingsSelect label={bi("Thinking", "思考强度")} value={defaults.thinkingOptionId ?? ""} options={[{ label: bi("Default", "默认"), value: "" }, ...thinking.map((option) => ({ label: option.label, value: option.id }))]} onValueChange={(value) => onChange({ thinkingOptionId: value || null })} /> : null}
+            <FieldRow colors={colors} label={t("newBot.model")} narrow={narrow}>
+              <Dropdown
+                colors={colors}
+                testID="new-bot-model-select"
+                label={t("newBot.model")}
+                narrow={narrow}
+                value={value.model ?? ""}
+                options={[{ value: "", label: t("newBot.defaultOption") }, ...models.map((model) => ({ value: model.id, label: model.label ?? model.id }))]}
+                onChange={(next) => onChange({ model: next || null, thinkingOptionId: null })}
+              />
+            </FieldRow>
+            {thinking.length ? (
+              <FieldRow colors={colors} label={t("newBot.thinking")} narrow={narrow}>
+                <Segmented
+                  colors={colors}
+                  label={t("newBot.thinking")}
+                  value={value.thinkingOptionId ?? ""}
+                  options={[{ value: "", label: t("newBot.defaultOption") }, ...thinking.map((option) => ({ value: option.id, label: option.label }))]}
+                  onChange={(next) => onChange({ thinkingOptionId: next || null })}
+                />
+              </FieldRow>
+            ) : null}
+            <FieldRow colors={colors} label={t("newBot.mode")} narrow={narrow}>
+              <Dropdown
+                colors={colors}
+                testID="new-bot-mode-select"
+                label={t("newBot.mode")}
+                narrow={narrow}
+                value={value.modeId ?? ""}
+                options={[{ value: "", label: t("newBot.defaultOption") }, ...(provider.modes ?? []).map((mode) => ({ value: mode.id, label: mode.label }))]}
+                onChange={(next) => onChange({ modeId: next || null })}
+              />
+            </FieldRow>
           </>
         ) : null}
-        <SettingsSelect
-          label={bi("Contact other bots", "联系其他 Bot")}
-          value={defaults.contactBots}
-          options={[
-            { label: bi("Ask first", "先询问"), value: "ask" },
-            { label: bi("Allowed", "允许"), value: "allow" },
-            { label: bi("Off", "关闭"), value: "off" },
-          ]}
-          onValueChange={(contactBots) => onChange({ contactBots })}
-        />
-      </SettingsCard>
-    </SettingsSection>
+      </Card>
+    </>
   );
+}
+
+function Hint({ colors, text }: { colors: Colors; text: string }) {
+  return <Text style={{ fontSize: ui(12), lineHeight: 16, color: colors.foregroundMuted }}>{text}</Text>;
 }

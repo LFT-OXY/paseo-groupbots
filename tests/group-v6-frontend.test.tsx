@@ -93,6 +93,7 @@ vi.mock("@tanstack/react-query", async (importOriginal) => {
 import { CreateGroupDialog } from "../client/group/GroupDialogs";
 import { GroupChatPane } from "../client/group/GroupChatPane";
 import { canStopGroupThread, GroupRightDrawer } from "../client/group/GroupRightDrawer";
+import { t } from "../client/i18n";
 
 (globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -744,5 +745,73 @@ describe("v6.0 GroupRightDrawer 成员抽屉协作模式切换", () => {
     expect(readOnlyToggleBtn).toBeUndefined();
     const readOnlyTexts = tree!.root.findAllByType("Text" as never).map((n) => String(n.props.children));
     expect(readOnlyTexts.some((text) => ["Full auto", "全自动"].includes(text))).toBe(true);
+  });
+});
+
+describe("v6.5 AC-D5 已归档群中的已删除 Bot", () => {
+  const DELETED = /^(Deleted bot|已删除的 Bot)$/;
+  const texts = () => tree!.root.findAllByType("Text" as never).map((node) => [node.props.children].flat().join(""));
+
+  function archivedSnapshot() {
+    const thread = makeThread({ id: "t-deleted", targetBotId: "bot-lead", agentId: "ag-deleted", status: "finished", endedAt: "2026-12-04T10:06:00.000Z" });
+    const snapshot = makeSnapshot({ archivedAt: "2026-12-04T11:00:00.000Z", threads: [thread] });
+    snapshot.messages = [
+      { id: "m-bot", roomId: "room-v6", seq: 1, kind: "bot", senderBotId: "bot-lead", text: "历史回复", mentions: [], attachments: [], createdAt: "2026-12-04T10:00:00.000Z" },
+      { id: "m-card", roomId: "room-v6", seq: 2, kind: "thread_card", senderBotId: null, text: "", mentions: [], threadId: thread.id, attachments: [], createdAt: thread.createdAt },
+    ] as typeof snapshot.messages;
+    return snapshot;
+  }
+
+  it("消息发送人、委派卡片、顶栏主控显示「已删除的 Bot」，不露原始 ID", async () => {
+    const snapshot = archivedSnapshot();
+    await act(async () => {
+      tree = create(createElement(GroupChatPane, { ...basePaneProps(snapshot), bots: [botFe] }));
+    });
+    const all = texts();
+    expect(all.filter((text) => DELETED.test(text)).length).toBeGreaterThanOrEqual(2);
+    expect(all.some((text) => /(Primary|主控).*(Deleted bot|已删除的 Bot)/.test(text))).toBe(true);
+    expect(all.some((text) => text.includes("bot-lead"))).toBe(false);
+    const pill = tree!.root.findAllByType("Pressable" as never).find((node) => String(node.props.accessibilityLabel ?? "").includes("t-deleted") || String(node.props.accessibilityLabel ?? "").includes("Thread t-deleted"));
+    expect(pill?.props.accessibilityLabel).toMatch(/^(Deleted bot|已删除的 Bot) · /);
+  });
+
+  it("成员抽屉与线程抽屉显示「已删除的 Bot」", async () => {
+    const snapshot = archivedSnapshot();
+    const drawer = (mode: "members" | "threads") => createElement(GroupRightDrawer, {
+      colors, mode, readOnly: true, compact: false, room: snapshot.room, threads: snapshot.threads, delegations: [], library: [],
+      botsById: new Map([[botFe.id, botFe]]), teamNameByBotId: new Map(), expandedThreadId: null,
+      onClose: vi.fn(), onInviteMembers: vi.fn(), onSetPrimary: vi.fn(), onToggleMemberStatus: vi.fn(), onContinue1v1: vi.fn(), onRemoveMember: vi.fn(),
+      onFocusThread: vi.fn(), onSteerThread: vi.fn(async () => {}), onStopThread: vi.fn(async () => {}),
+    });
+    await act(async () => { tree = create(drawer("members")); });
+    expect(texts().some((text) => DELETED.test(text))).toBe(true);
+    expect(texts().some((text) => text.includes("bot-lead"))).toBe(false);
+    await act(async () => { tree!.update(drawer("threads")); });
+    expect(texts().some((text) => /(Deleted bot|已删除的 Bot)/.test(text))).toBe(true);
+    expect(texts().some((text) => text.includes("bot-lead"))).toBe(false);
+  });
+});
+
+describe("v6.5 P2-2 0 成员群的输入区", () => {
+  const texts = () => tree!.root.findAllByType("Text" as never).map((node) => [node.props.children].flat().join(""));
+
+  it("成员为 0 时不渲染输入框，显示「群里还没有成员，先邀请成员」与邀请入口；有成员时恢复输入框", async () => {
+    const snapshot = makeSnapshot();
+    snapshot.room.members = [];
+    snapshot.room.primaryBotId = null;
+    const props = basePaneProps(snapshot);
+    await act(async () => { tree = create(createElement(GroupChatPane, props)); });
+    expect(texts()).toContain(t("group.noMembersComposer"));
+    expect(tree!.root.findAll((node) => node.props.dataSet?.pbComposerInput === "true")).toHaveLength(0);
+    // 0 成员群不是已归档群，不能出现归档只读提示。
+    expect(texts()).not.toContain(t("group.archivedReadOnly"));
+    const invite = tree!.root.findAll((node) => node.props.accessibilityRole === "button" && node.props.accessibilityLabel === t("group.inviteTitle") && typeof node.props.onPress === "function")[0];
+    expect(invite).toBeDefined();
+    await act(async () => { invite!.props.onPress(); });
+    expect(props.onSendMessage).not.toHaveBeenCalled();
+
+    await act(async () => { tree!.update(createElement(GroupChatPane, basePaneProps(makeSnapshot()))); });
+    expect(texts()).not.toContain(t("group.noMembersComposer"));
+    expect(tree!.root.findAll((node) => node.props.dataSet?.pbComposerInput === "true").length).toBeGreaterThan(0);
   });
 });

@@ -1,16 +1,11 @@
 import type { PluginTheme } from "@getpaseo/plugin";
 import { useRpc } from "@getpaseo/plugin/client";
-import { copyText, Icon, Modal, SettingsAction, SettingsCard, SettingsSection, SettingsSwitch, TextInput, useToast } from "@getpaseo/plugin/client/ui";
-import { useEffect, useRef, useState } from "react";
+import { copyText, Modal, SettingsAction, SettingsCard, SettingsSwitch, TextInput, useToast } from "@getpaseo/plugin/client/ui";
+import { useEffect, useState } from "react";
 import { Pressable, Text, View } from "react-native";
-import type { Bot, BotAvatar, BotDefaults, Preset } from "../shared/bot";
+import type { Bot } from "../shared/bot";
 import { exportBotRpc } from "../shared/rpc";
-import { BOT_TEMPLATES, type BotTemplate } from "../shared/templates";
-import { Avatar } from "./Avatar";
-import { NewBotDefaults } from "./NewBotDefaults";
-import type { LocalHost } from "./data";
-import { errorText, MONO_FONT, MONO_PROPS, nativeTokens, useHover } from "./native";
-import { Button, FormTextArea, SectionLink, SheetActions } from "./panel/controls";
+import { errorText, MONO_FONT, MONO_PROPS, nativeTokens } from "./native";
 import type { MenuEntry } from "./ui/Menu";
 import { code, codeLine, ui } from "./typography";
 import { t, useI18n } from "./i18n";
@@ -19,170 +14,8 @@ type Colors = PluginTheme["colors"];
 
 // ------------------------------------------------------------------ new bot
 
-export function NewBotDialog({
-  colors,
-  presets,
-  defaults,
-  localHost,
-  onDefaultsChange,
-  onDeletePreset,
-  onClose,
-  onCreate,
-  onImport,
-}: {
-  colors: Colors;
-  presets: readonly Preset[];
-  defaults: BotDefaults;
-  localHost: LocalHost;
-  onDefaultsChange(patch: Partial<BotDefaults>): void;
-  onDeletePreset(preset: Preset): Promise<void>;
-  onClose(): void;
-  onCreate(start: { template?: BotTemplate; preset?: Preset } | undefined, defaults: BotDefaults): void;
-  onImport(json: string): Promise<void>;
-}) {
-  const [json, setJson] = useState("");
-  const [importing, setImporting] = useState(false);
-  const [editingDefaults, setEditingDefaults] = useState(false);
-  const [managingPresets, setManagingPresets] = useState(false);
-  const [pendingPreset, setPendingPreset] = useState<string | null>(null);
-  const [draftDefaults, setDraftDefaults] = useState(defaults);
-  const defaultsRef = useRef(defaults);
-  const toast = useToast();
-  const { t: tr, bi } = useI18n();
-  const templateCopy = (template: BotTemplate): { title: string; description: string } => {
-    switch (template.id) {
-      case "assistant":
-        return {
-          title: bi(template.title, "通用助手"),
-          description: bi(template.description, "回答问题、起草文案，处理交办的各类日常任务。"),
-        };
-      case "inbox":
-        return {
-          title: bi(template.title, "邮件分拣"),
-          description: bi(template.description, "阅读收件箱、标出待处理事项，并起草待审批回复。"),
-        };
-      case "research":
-        return {
-          title: bi(template.title, "调研员"),
-          description: bi(template.description, "检索网页与本地资料，输出附带来源的调研简报。"),
-        };
-      case "community":
-        return {
-          title: bi(template.title, "社区巡检"),
-          description: bi(template.description, "定时巡检 Discord、Slack 或论坛动态并汇总重点。"),
-        };
-      case "ops":
-        return {
-          title: bi(template.title, "运营协调"),
-          description: bi(template.description, "跟进日程、待办与催办事项，防止重要任务遗漏。"),
-        };
-      default:
-        return { title: template.title, description: template.description };
-    }
-  };
-  return (
-    <Modal title={tr("dialog.newBot.title")} open onOpenChange={(open) => !open && onClose()}>
-      <Modal.Content>
-        <SettingsSection title={tr("dialog.newBot.startFrom")}>
-          <SettingsCard>
-            <StartRow colors={colors} label={tr("dialog.newBot.blank")} hint={tr("dialog.newBot.blankHint")} onPress={() => onCreate(undefined, defaultsRef.current)} />
-            {BOT_TEMPLATES.map((template) => {
-              const copy = templateCopy(template);
-              return <StartRow key={template.id} colors={colors} label={copy.title} hint={copy.description} avatar={{ seed: template.avatarSeed }} onPress={() => onCreate({ template }, defaultsRef.current)} />;
-            })}
-          </SettingsCard>
-        </SettingsSection>
-        {presets.length ? (
-          <SettingsSection title={tr("dialog.newBot.presets")} info={tr("dialog.newBot.presetsInfo")} trailing={<SectionLink colors={colors} label={managingPresets ? tr("common.done") : tr("common.manage")} icon={managingPresets ? "Check" : "Pencil"} onPress={() => setManagingPresets(!managingPresets)} />}>
-            <SettingsCard>
-              {presets.map((preset) => (
-                managingPresets ? <SettingsAction key={preset.id} label={preset.name} hint={preset.title || preset.description} actionLabel={pendingPreset === preset.id ? tr("common.deleting") : tr("common.delete")} disabled={pendingPreset !== null} onPress={() => {
-                  if (pendingPreset) return;
-                  setPendingPreset(preset.id);
-                  void onDeletePreset(preset).catch((error: unknown) => toast.error(errorText(error))).finally(() => setPendingPreset(null));
-                }} /> : <StartRow key={preset.id} colors={colors} label={preset.name} hint={preset.title || preset.description} avatar={preset.avatar} onPress={() => onCreate({ preset }, defaultsRef.current)} />
-              ))}
-            </SettingsCard>
-          </SettingsSection>
-        ) : null}
-        {editingDefaults ? <NewBotDefaults localHost={localHost} defaults={draftDefaults} trailing={<SectionLink colors={colors} label={tr("common.done")} icon="Check" onPress={() => setEditingDefaults(false)} />} onChange={(patch) => {
-          defaultsRef.current = { ...defaultsRef.current, ...patch };
-          setDraftDefaults(defaultsRef.current);
-          onDefaultsChange(patch);
-        }} /> : <SettingsCard><SettingsAction label={tr("dialog.newBot.defaults")} hint={tr("dialog.newBot.defaultsHint")} actionLabel={tr("dialog.newBot.configure")} onPress={() => setEditingDefaults(true)} /></SettingsCard>}
-        <SettingsSection title={tr("dialog.newBot.import")} info={tr("dialog.newBot.importInfo")}>
-          <FormTextArea
-            colors={colors}
-            monospace
-            accessibilityLabel={tr("dialog.newBot.importLabel")}
-            value={json}
-            onChangeText={setJson}
-            autoCapitalize="none"
-            autoCorrect={false}
-            minHeight={120}
-            placeholder='{"format": "paseo-bots", …}'
-          />
-          <SheetActions>
-            <Button
-              colors={colors}
-              variant="default"
-              label={importing ? tr("common.importing") : tr("common.import")}
-              loading={importing}
-              disabled={!json.trim()}
-              onPress={() => {
-                setImporting(true);
-                void onImport(json)
-                  .catch((error: unknown) => toast.error(errorText(error)))
-                  .finally(() => setImporting(false));
-              }}
-            />
-          </SheetActions>
-        </SettingsSection>
-      </Modal.Content>
-    </Modal>
-  );
-}
-
-/** A whole-row pressable settings row (settings card geometry: 16 padding, 14/12 text). */
-function StartRow({ colors, label, hint, avatar, onPress }: { colors: Colors; label: string; hint: string; avatar?: Partial<BotAvatar> & { seed: string }; onPress(): void }) {
-  const { hovered, hoverProps } = useHover();
-  return (
-    <Pressable
-      accessibilityRole="button"
-      accessibilityLabel={`Create ${label}`}
-      accessibilityHint={hint}
-      onPress={onPress}
-      {...hoverProps}
-      style={({ pressed }) => ({
-        flexDirection: "row",
-        alignItems: "center",
-        gap: 12,
-        paddingVertical: 16,
-        paddingHorizontal: 16,
-        backgroundColor: pressed || hovered ? colors.surface2 : "transparent",
-      })}
-    >
-      {avatar ? (
-        <Avatar avatar={avatar} size={28} dark={nativeTokens(colors).dark} />
-      ) : (
-        <View style={{ width: 28, height: 28, borderRadius: 14, alignItems: "center", justifyContent: "center", backgroundColor: colors.surface2 }}>
-          <Icon name="Plus" size={14} color={colors.foregroundMuted} />
-        </View>
-      )}
-      <View style={{ flex: 1, minWidth: 0 }}>
-        <Text numberOfLines={1} style={{ fontSize: ui(14), color: colors.foreground }}>
-          {label}
-        </Text>
-        {hint ? (
-          <Text numberOfLines={2} style={{ marginTop: 4, fontSize: ui(12), color: colors.foregroundMuted }}>
-            {hint}
-          </Text>
-        ) : null}
-      </View>
-      <Icon name="ChevronRight" size={14} color={hovered ? colors.foreground : colors.foregroundMuted} />
-    </Pressable>
-  );
-}
+// 新建 Bot 弹窗（v6.5 宽浮层两栏）实现在 NewBotDialog.tsx。
+export { NewBotDialog, type NewBotDialogProps } from "./NewBotDialog";
 
 // ------------------------------------------------------------------ rename
 

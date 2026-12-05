@@ -709,7 +709,7 @@ export class GroupOrchestrator {
         if (agentId && !runtime(s).retiredAgentIds.includes(agentId)) runtime(s).retiredAgentIds.push(agentId);
         s.room.members = s.room.members.filter(m => m.botId !== input.botId);
         if (s.room.primaryBotId === input.botId) s.room.primaryBotId = s.room.members[0]?.botId ?? null;
-        this.store.append(s, { kind: "system", text: `已移除 ${bots.find(bot => bot.id === input.botId)?.name ?? input.botId}` });
+        this.store.append(s, { kind: "system", text: `已移除 ${bots.find(bot => bot.id === input.botId)?.name ?? "已删除的 Bot"}` });
       });
       return { snapshot: await this.snapshot(input.roomId) };
     });

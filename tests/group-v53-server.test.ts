@@ -98,7 +98,7 @@ describe("v5.3 群聊系统提示与永久删除", () => {
     ]);
   });
 
-  it("Bot 已不在配置中时系统提示回退 ID", async () => {
+  it("Bot 已不在配置中时系统提示回退 ID；移出成员提示回退「已删除的 Bot」（v6.5 P2-3）", async () => {
     const f = await fixture();
     const values = await f.host.values();
     if (!values) throw new Error("测试配置未初始化");
@@ -106,7 +106,7 @@ describe("v5.3 群聊系统提示与永久删除", () => {
     await f.orchestrator.update({ roomId: f.roomId, primaryBotId: "bot-dev", memberStatus: { botId: "bot-dev", status: "sleeping" } });
     await f.orchestrator.removeMember({ roomId: f.roomId, botId: "bot-dev" });
     expect((await f.store.get(f.roomId))!.messages.map(message => message.text)).toEqual([
-      "主控人已切换为 bot-dev", "已休眠 bot-dev", "已移除 bot-dev",
+      "主控人已切换为 bot-dev", "已休眠 bot-dev", "已移除 已删除的 Bot",
     ]);
   });
 

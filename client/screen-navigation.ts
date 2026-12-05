@@ -1,17 +1,19 @@
 import type { PluginOpenScreenInput, PluginScreenLocation, PluginScreenParams } from "@getpaseo/plugin/client";
 import type { LibraryTarget } from "./navigation";
 import { newUuid } from "../shared/uuid";
+import type { MessageKey } from "../shared/i18n";
 
 export type BotScreen = "bots" | "bot-chat" | "bot-settings" | "bot-section" | "bot-library" | "bot-library-item" | "bot-teams";
 
-export const BOT_SCREENS: { id: BotScreen; title: string }[] = [
-  { id: "bots", title: "Bots" },
-  { id: "bot-chat", title: "Chat" },
-  { id: "bot-settings", title: "Bot settings" },
-  { id: "bot-section", title: "Bot settings" },
-  { id: "bot-library", title: "Skills & Tools" },
-  { id: "bot-library-item", title: "Skills & Tools" },
-  { id: "bot-teams", title: "Team map" },
+// titleKey：宿主标题栏的页面标题走 i18n（手机上宿主直接显示它）；title 保留英文原文作兜底。
+export const BOT_SCREENS: { id: BotScreen; title: string; titleKey: MessageKey }[] = [
+  { id: "bots", title: "Bots", titleKey: "common.bots" },
+  { id: "bot-chat", title: "Chat", titleKey: "screen.chat" },
+  { id: "bot-settings", title: "Bot settings", titleKey: "screen.botSettings" },
+  { id: "bot-section", title: "Bot settings", titleKey: "screen.botSettings" },
+  { id: "bot-library", title: "Skills & Tools", titleKey: "screen.library" },
+  { id: "bot-library-item", title: "Skills & Tools", titleKey: "screen.library" },
+  { id: "bot-teams", title: "Team map", titleKey: "screen.teamMap" },
 ];
 
 /** Layout changes rebuild selection objects but must not invalidate the same in-flight draft. */
@@ -30,7 +32,7 @@ export function chatScreen(
     screenId: "bot-chat",
     params: {
       botId: selection.botId,
-      title,
+      ...(title ? { title } : {}),
       ...(selection.chatId ? { chatId: selection.chatId } : { draftId: newUuid() }),
       ...(selection.prompt ? { prompt: selection.prompt, chatTitle: selection.title ?? "" } : {}),
       ...(panel?.open ? { panel: "open", ...(panel.section ? { section: panel.section } : {}) } : {}),
@@ -57,10 +59,25 @@ export function resolveBotScreen(screen: BotScreen, params: PluginScreenParams):
   return screen === "bot-teams" && params.navigationSession !== navigationSession ? "bots" : screen;
 }
 
+// 本次会话中已删除的 Bot：宿主返回栈里残留的旧路由（botId 指向它）标题回退为 Bots，界面落到人才库。
+const deletedBotIds = new Set<string>();
+export function markBotDeleted(botId: string) {
+  deletedBotIds.add(botId);
+}
+export function isDeletedBotRoute(params: PluginScreenParams): boolean {
+  return !!params.botId && deletedBotIds.has(params.botId);
+}
+
+/** 删除 Bot 后的落点：新模式回到人才库列表，经典模式回到 Bot 列表。 */
+export function talentScreen(streamMode: boolean): PluginOpenScreenInput {
+  return streamMode ? { screenId: "bots", params: { view: "talent" } } : { screenId: "bots" };
+}
+
 export function parentScreen(screen: BotScreen, params: PluginScreenParams): { label: string; target: PluginOpenScreenInput } | null {
   if (screen === "bots") return null;
   if (screen === "bot-section" && params.botId) {
-    return { label: "Bot settings", target: { screenId: "bot-settings", params: { botId: params.botId, title: "Bot settings" } } };
+    // 不带英文 title，标题交给 screenTitle 按当前语言生成。
+    return { label: "Bot settings", target: { screenId: "bot-settings", params: { botId: params.botId, ...(params.botName ? { botName: params.botName } : {}) } } };
   }
   if (screen === "bot-library-item") return { label: "Skills & Tools", target: { screenId: "bot-library" } };
   return { label: "Bots", target: { screenId: "bots" } };
@@ -70,8 +87,20 @@ export function libraryScreen(target: LibraryTarget | null, title?: string): Plu
   if (!target) return { screenId: "bot-library" };
   return {
     screenId: "bot-library-item",
-    params: { kind: target.kind, ...("id" in target ? { itemId: target.id } : {}), title: title || (target.kind === "apps" ? "Connected apps" : "id" in target ? target.id : "Skills & Tools") },
+    params: { kind: target.kind, ...("id" in target ? { itemId: target.id } : {}), ...(title || "id" in target ? { title: title || (target as { id: string }).id } : {}) },
   };
+}
+
+/**
+ * 宿主标题栏的页面标题：路由参数里只放数据（Bot 名称、条目 ID），文案按当前语言生成，
+ * 避免参数里写死的英文覆盖 titleKey。
+ */
+export function screenTitle(screen: BotScreen, params: PluginScreenParams, tr: (key: MessageKey, vars?: Record<string, string | number>) => string): string {
+  if (resolveBotScreen(screen, params) === "bots" || isDeletedBotRoute(params)) return tr("common.bots");
+  if (screen === "bot-settings" && params.botName) return tr("screen.botSettingsOf", { name: params.botName });
+  if (params.title) return params.title;
+  if (screen === "bot-library-item" && params.kind === "apps") return tr("library.apps");
+  return tr(BOT_SCREENS.find((entry) => entry.id === screen)!.titleKey);
 }
 
 export function libraryTarget(params: PluginScreenParams): LibraryTarget | null {

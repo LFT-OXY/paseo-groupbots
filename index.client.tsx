@@ -6,7 +6,7 @@ import { BotsSurface } from "./client/BotsSurface";
 import { BotsSettingsScreen } from "./client/SettingsScreen";
 import { bindPluginI18n, getResolvedLocale, subscribeI18n, syncLanguagePreference, t, useHostI18nScope, useI18n } from "./client/i18n";
 import type { MessageKey } from "./shared/i18n";
-import { BOT_SCREENS, resolveBotScreen } from "./client/screen-navigation";
+import { BOT_SCREENS, resolveBotScreen, screenTitle } from "./client/screen-navigation";
 import { NativeConnectCard } from "./client/chat/stream/ConnectCard";
 import { ProposalCard } from "./client/chat/stream/ProposalCard";
 import { RoutineRunCard } from "./client/chat/stream/RoutineRunCard";
@@ -63,7 +63,7 @@ function BotsPage({ props, titleKey, onBack, children }: { props: PluginScreenPr
 }
 
 function registerBotScreen(client: PluginClientContext, definition: typeof BOT_SCREENS[number]) {
-  const { id, title } = definition;
+  const { id } = definition;
   function BotScreenPage(props: PluginScreenProps) {
     const screen = resolveBotScreen(id, props.params);
     return (
@@ -78,7 +78,7 @@ function registerBotScreen(client: PluginClientContext, definition: typeof BOT_S
   }
   client.addScreen({
     id,
-    title: (params) => resolveBotScreen(id, params) === "bots" ? t("common.bots") : params.title || title,
+    title: (params) => screenTitle(id, params, t),
     Component: BotScreenPage,
   });
 }

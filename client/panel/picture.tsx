@@ -10,7 +10,7 @@ type Colors = PluginTheme["colors"];
 
 /** Pictures are stored with the bot or team, so they're scaled down to this many pixels. */
 export const PICTURE_SIZE = 192;
-const IMAGE_URL = /^(https?:\/\/\S+|data:image\/\S+)$/i;
+export const IMAGE_URL = /^(https?:\/\/\S+|data:image\/\S+)$/i;
 const MAX_UPLOAD = 20 * 1024 * 1024;
 
 /** Picks an image file (web) and returns it as a square data URL; null when nothing was picked. */

@@ -111,6 +111,10 @@ interface BotPanelProps extends PanelProps {
   /** The home indicator on phones. */
   bottomInset: number;
   hostHeader?: boolean;
+  /** 「危险操作」区：归档 / 取消归档。 */
+  onToggleArchive?: () => void;
+  /** 「危险操作」区：删除 Bot（由主容器负责二次确认与删除）。 */
+  onDelete?: () => Promise<void>;
 }
 
 /**
@@ -177,6 +181,9 @@ export function BotPanel(props: BotPanelProps) {
             </View>
           ))
         )}
+        {!needle && (props.onToggleArchive || props.onDelete) ? (
+          <DangerZone colors={colors} compact={compact} archived={!!bot.archived} onToggleArchive={props.onToggleArchive} onDelete={props.onDelete} />
+        ) : null}
       </ScrollView>
       {sheet ? (
         <Modal title={zh ? sheet.labelZh : sheet.label} open onOpenChange={(next) => !next && setSheet(null)}>
@@ -253,6 +260,66 @@ function SectionRow({ colors, compact, entry, label, hint, onPress }: { colors: 
         ) : null}
       </View>
       {entry.modal ? null : <Icon name="ChevronRight" size={14} color={colors.foregroundMuted} />}
+    </Pressable>
+  );
+}
+
+/** 设置列表最底部的「危险操作」区：归档 / 取消归档与删除 Bot。 */
+function DangerZone({ colors, compact, archived, onToggleArchive, onDelete }: { colors: Colors; compact: boolean; archived: boolean; onToggleArchive?: () => void; onDelete?: () => Promise<void> }) {
+  const { t } = useI18n();
+  const [deleting, setDeleting] = useState(false);
+  return (
+    <View style={{ marginTop: 8, marginHorizontal: 8, paddingTop: 8, paddingHorizontal: 0, gap: 2, borderTopWidth: 1, borderTopColor: colors.border }}>
+      <Text style={{ fontSize: ui(14), color: nativeTokens(colors).foregroundExtraMuted, paddingHorizontal: 8, paddingVertical: 4 }}>{t("panel.dangerZone")}</Text>
+      {onToggleArchive ? (
+        <DangerRow colors={colors} compact={compact} icon={archived ? "ArchiveRestore" : "Archive"} label={archived ? t("menu.unarchiveBot") : t("menu.archiveBot")} onPress={onToggleArchive} />
+      ) : null}
+      {onDelete ? (
+        <DangerRow
+          colors={colors}
+          compact={compact}
+          icon="Trash2"
+          destructive
+          disabled={deleting}
+          label={deleting ? t("common.deleting") : t("menu.deleteBot")}
+          onPress={() => {
+            setDeleting(true);
+            // 删除成功后面板随 Bot 一起卸载；取消或失败时恢复按钮。
+            void onDelete().finally(() => setDeleting(false));
+          }}
+        />
+      ) : null}
+    </View>
+  );
+}
+
+function DangerRow({ colors, compact, icon, label, destructive, disabled, onPress }: { colors: Colors; compact: boolean; icon: string; label: string; destructive?: boolean; disabled?: boolean; onPress(): void }) {
+  const { hovered, hoverProps } = useHover();
+  const tint = destructive ? colors.statusDanger : hovered ? colors.foreground : colors.foregroundMuted;
+  return (
+    <Pressable
+      accessibilityRole="button"
+      accessibilityLabel={label}
+      accessibilityState={{ disabled: !!disabled }}
+      disabled={disabled}
+      onPress={onPress}
+      {...hoverProps}
+      style={({ pressed }) => ({
+        flexDirection: "row",
+        alignItems: "center",
+        gap: 8,
+        minHeight: compact ? 36 : 28,
+        paddingVertical: 4,
+        paddingHorizontal: 8,
+        borderRadius: 8,
+        opacity: disabled ? 0.6 : 1,
+        backgroundColor: hovered || pressed ? colors.surface1 : "transparent",
+      })}
+    >
+      <Icon name={icon} size={16} color={tint} />
+      <Text numberOfLines={1} style={{ flex: 1, minWidth: 0, fontSize: ui(14), color: tint }}>
+        {label}
+      </Text>
     </Pressable>
   );
 }
